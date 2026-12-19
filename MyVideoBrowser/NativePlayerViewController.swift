@@ -51,6 +51,11 @@ final class NativePlayerViewController: UIViewController {
     private let controlsView = PlayerControlsView()
     private let statusLabel = UILabel()
     private let playerTitle: String?
+    /// Film page URL for watch history (never the stream URL).
+    private let pageURL: String?
+    /// Saved position resumed from, 0 = no resume banner.
+    private let resumeBannerSeconds: Double
+    private var lastHistorySaveTime: CFTimeInterval = 0
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 1
@@ -67,7 +72,9 @@ final class NativePlayerViewController: UIViewController {
         fallbackOrigin: String? = nil,
         startTime: Double,
         rate: Double,
-        title: String? = nil
+        title: String? = nil,
+        pageURL: String? = nil,
+        resumeBannerSeconds: Double = 0
     ) {
         self.streamURL = streamURL
         self.referer = referer
@@ -79,6 +86,8 @@ final class NativePlayerViewController: UIViewController {
         self.startTime = max(0, startTime)
         self.desiredRate = Float(rate > 0 ? rate : 1)
         self.playerTitle = title
+        self.pageURL = pageURL
+        self.resumeBannerSeconds = resumeBannerSeconds
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         if let index = rates.firstIndex(where: { abs($0 - desiredRate) < 0.01 }) {
@@ -264,6 +273,12 @@ final class NativePlayerViewController: UIViewController {
         )
         center.addObserver(
             self,
+            selector: #selector(appWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
             selector: #selector(appWillEnterForeground),
             name: UIApplication.willEnterForegroundNotification,
             object: nil
@@ -284,6 +299,10 @@ final class NativePlayerViewController: UIViewController {
         player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         player.play()
         player.rate = desiredRate
+    }
+
+    @objc private func appWillResignActive() {
+        saveHistoryNow()
     }
 
     @objc private func appWillEnterForeground() {
@@ -337,9 +356,43 @@ final class NativePlayerViewController: UIViewController {
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24)
         ])
         controlsView.resetForPresentation()
+        if resumeBannerSeconds > 0 {
+            controlsView.showResumeBanner(seconds: resumeBannerSeconds) { [weak self] in
+                self?.player.seek(
+                    to: .zero, toleranceBefore: .zero, toleranceAfter: .zero
+                )
+            }
+        }
     }
 
     // MARK: - UI updates
+
+    /// Throttled (5s) watch-history save from the periodic observer.
+    private func saveHistoryThrottled(current: Double, duration: Double) {
+        let now = CACurrentMediaTime()
+        guard now - lastHistorySaveTime >= 5 else { return }
+        lastHistorySaveTime = now
+        saveHistory(current: current, duration: duration)
+    }
+
+    private func saveHistoryNow() {
+        guard let player else { return }
+        lastHistorySaveTime = CACurrentMediaTime()
+        saveHistory(
+            current: player.currentTime().seconds,
+            duration: player.currentItem?.duration.seconds ?? 0
+        )
+    }
+
+    private func saveHistory(current: Double, duration: Double) {
+        guard let pageURL, !pageURL.isEmpty else { return }
+        WatchHistoryManager.shared.save(
+            url: pageURL,
+            title: playerTitle,
+            currentTime: current,
+            duration: duration
+        )
+    }
 
     private func updateTimeUI(currentSeconds: Double) {
         let durationSeconds = player.currentItem?.duration.seconds ?? 0
@@ -350,6 +403,9 @@ final class NativePlayerViewController: UIViewController {
             paused: player.rate == 0,
             rate: Double(desiredRate)
         )
+        if player.rate != 0 {
+            saveHistoryThrottled(current: currentSeconds, duration: duration)
+        }
     }
 
     private func updatePlayPauseButton() {
@@ -367,6 +423,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
             player.rate = desiredRate
         } else {
             player.pause()
+            saveHistoryNow()
         }
         updatePlayPauseButton()
     }
@@ -425,6 +482,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         controlsView.cancelSleepTimer()
         OrientationManager.force(.portrait, on: self)
         let position = player.currentTime().seconds
+        saveHistoryNow()
         player.pause()
         dismiss(animated: true) { [weak self] in
             self?.onClose?(position.isFinite ? position : 0)
@@ -444,6 +502,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     }
 
     func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView) {
+        saveHistoryNow()
         player.pause()
         updatePlayPauseButton()
     }

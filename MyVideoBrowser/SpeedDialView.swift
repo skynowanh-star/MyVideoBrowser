@@ -1,19 +1,22 @@
 import UIKit
 
-/// Glass speed-dial home screen shown over the web view frame:
-/// 4-column shortcut grid (+ add / long-press edit-delete) and a
-/// horizontal "Đang xem dở" row from watch history.
+/// KinoX home: gradient backdrop, brand header, 4-column pinned grid,
+/// "Lần duyệt web trước" card and a horizontal "Đang xem dở" row.
 final class SpeedDialView: UIView {
 
     var onSelectItem: ((SpeedDialItem) -> Void)?
     var onSelectHistory: ((WatchHistoryItem) -> Void)?
+    var onSelectLastVisited: ((String) -> Void)?
 
-    private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
+    private let gradientLayer = CAGradientLayer()
     private let scrollView = UIScrollView()
     private let stack = UIStackView()
     private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
     private let collectionView: UICollectionView
     private var collectionHeight: NSLayoutConstraint?
+    private let lastVisitedCard = UIControl()
+    private let lastVisitedURLLabel = UILabel()
     private let continueLabel = UILabel()
     private let continueScroll = UIScrollView()
     private let continueStack = UIStackView()
@@ -22,10 +25,10 @@ final class SpeedDialView: UIView {
     override init(frame: CGRect) {
         let layout = UICollectionViewFlowLayout()
         layout.minimumInteritemSpacing = 12
-        layout.minimumLineSpacing = 12
+        layout.minimumLineSpacing = 14
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(frame: frame)
-        backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
+        layer.insertSublayer(gradientLayer, at: 0)
         setupSubviews()
         refresh()
     }
@@ -37,12 +40,31 @@ final class SpeedDialView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        gradientLayer.frame = bounds
+        updateGradientColors()
         updateCollectionHeight()
     }
 
-    /// Reload shortcuts + continue-watching row.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateGradientColors()
+        lastVisitedCard.layer.borderColor = ThemeManager.cardBorder.cgColor
+        collectionView.reloadData()
+        rebuildContinueRow()
+    }
+
+    private func updateGradientColors() {
+        gradientLayer.colors = [
+            ThemeManager.homeGradientTop.resolvedColor(with: traitCollection).cgColor,
+            ThemeManager.homeGradientBottom.resolvedColor(with: traitCollection).cgColor
+        ]
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
+    }
+
     func refresh() {
         collectionView.reloadData()
+        refreshLastVisited()
         rebuildContinueRow()
         setNeedsLayout()
     }
@@ -54,14 +76,31 @@ final class SpeedDialView: UIView {
         addSubview(scrollView)
 
         stack.axis = .vertical
-        stack.spacing = 18
+        stack.spacing = 20
         stack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(stack)
 
         titleLabel.text = "KinoX"
-        titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 30, weight: .bold)
+        titleLabel.textColor = ThemeManager.primaryText
+        titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
+        titleLabel.textAlignment = .center
+        titleLabel.attributedText = NSAttributedString(
+            string: "KinoX",
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 28, weight: .bold),
+                .foregroundColor: ThemeManager.primaryText,
+                .kern: 0.5
+            ]
+        )
         stack.addArrangedSubview(titleLabel)
+
+        subtitleLabel.text = "Trình duyệt xem phim không quảng cáo"
+        subtitleLabel.textColor = ThemeManager.secondaryText
+        subtitleLabel.font = .systemFont(ofSize: 12)
+        subtitleLabel.textAlignment = .center
+        stack.addArrangedSubview(subtitleLabel)
+        stack.setCustomSpacing(4, after: titleLabel)
+        stack.setCustomSpacing(26, after: subtitleLabel)
 
         collectionView.backgroundColor = .clear
         collectionView.isScrollEnabled = false
@@ -70,11 +109,14 @@ final class SpeedDialView: UIView {
         collectionView.register(SpeedDialCell.self, forCellWithReuseIdentifier: "cell")
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(collectionView)
-        collectionHeight = collectionView.heightAnchor.constraint(equalToConstant: 120)
+        collectionHeight = collectionView.heightAnchor.constraint(equalToConstant: 90)
         collectionHeight?.isActive = true
 
+        setupLastVisitedCard()
+        stack.addArrangedSubview(lastVisitedCard)
+
         continueLabel.text = "Đang xem dở"
-        continueLabel.textColor = .white
+        continueLabel.textColor = ThemeManager.primaryText
         continueLabel.font = .systemFont(ofSize: 17, weight: .bold)
         stack.addArrangedSubview(continueLabel)
 
@@ -99,18 +141,18 @@ final class SpeedDialView: UIView {
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             stack.topAnchor.constraint(
-                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 22
+                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 32
             ),
             stack.leadingAnchor.constraint(
-                equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 18
+                equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 16
             ),
             stack.trailingAnchor.constraint(
-                equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -18
+                equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -16
             ),
             stack.bottomAnchor.constraint(
                 equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28
             ),
-            continueScroll.heightAnchor.constraint(equalToConstant: 92),
+            continueScroll.heightAnchor.constraint(equalToConstant: 96),
             continueStack.topAnchor.constraint(
                 equalTo: continueScroll.contentLayoutGuide.topAnchor
             ),
@@ -129,10 +171,100 @@ final class SpeedDialView: UIView {
         ])
     }
 
+    private func setupLastVisitedCard() {
+        lastVisitedCard.backgroundColor = ThemeManager.cardSurface
+        lastVisitedCard.layer.cornerRadius = 16
+        lastVisitedCard.layer.borderWidth = 0.5
+        lastVisitedCard.layer.borderColor = ThemeManager.cardBorder.cgColor
+        lastVisitedCard.translatesAutoresizingMaskIntoConstraints = false
+        lastVisitedCard.addTarget(
+            self, action: #selector(lastVisitedTapped), for: .touchUpInside
+        )
+
+        let icon = UIImageView(
+            image: UIImage(systemName: "clock.arrow.circlepath")
+        )
+        icon.tintColor = ThemeManager.accent
+        icon.contentMode = .scaleAspectFit
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = UILabel()
+        title.text = "Lần duyệt web trước"
+        title.textColor = ThemeManager.primaryText
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        lastVisitedURLLabel.textColor = ThemeManager.accent
+        lastVisitedURLLabel.font = .systemFont(ofSize: 13)
+        lastVisitedURLLabel.lineBreakMode = .byTruncatingTail
+        lastVisitedURLLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right"))
+        chevron.tintColor = ThemeManager.secondaryText
+        chevron.contentMode = .scaleAspectFit
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+
+        lastVisitedCard.addSubview(icon)
+        lastVisitedCard.addSubview(title)
+        lastVisitedCard.addSubview(lastVisitedURLLabel)
+        lastVisitedCard.addSubview(chevron)
+        NSLayoutConstraint.activate([
+            lastVisitedCard.heightAnchor.constraint(equalToConstant: 62),
+            icon.leadingAnchor.constraint(
+                equalTo: lastVisitedCard.leadingAnchor, constant: 16
+            ),
+            icon.centerYAnchor.constraint(equalTo: lastVisitedCard.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 26),
+            icon.heightAnchor.constraint(equalToConstant: 26),
+            title.topAnchor.constraint(
+                equalTo: lastVisitedCard.topAnchor, constant: 11
+            ),
+            title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 12),
+            title.trailingAnchor.constraint(
+                equalTo: chevron.leadingAnchor, constant: -8
+            ),
+            lastVisitedURLLabel.topAnchor.constraint(
+                equalTo: title.bottomAnchor, constant: 2
+            ),
+            lastVisitedURLLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            lastVisitedURLLabel.trailingAnchor.constraint(equalTo: title.trailingAnchor),
+            chevron.trailingAnchor.constraint(
+                equalTo: lastVisitedCard.trailingAnchor, constant: -14
+            ),
+            chevron.centerYAnchor.constraint(equalTo: lastVisitedCard.centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: 12),
+            chevron.heightAnchor.constraint(equalToConstant: 18)
+        ])
+    }
+
+    private func refreshLastVisited() {
+        let url = UserDefaults.standard.string(forKey: "last_visited_url") ?? ""
+        lastVisitedCard.isHidden = url.isEmpty
+        lastVisitedURLLabel.text = Self.shortURL(url)
+    }
+
+    @objc private func lastVisitedTapped() {
+        guard let url = UserDefaults.standard.string(forKey: "last_visited_url"),
+              !url.isEmpty else { return }
+        if let item = WatchHistoryManager.shared.item(for: url) {
+            onSelectHistory?(item)
+        } else {
+            onSelectLastVisited?(url)
+        }
+    }
+
+    private static func shortURL(_ raw: String) -> String {
+        var text = raw
+        for prefix in ["https://", "http://"] where text.hasPrefix(prefix) {
+            text = String(text.dropFirst(prefix.count))
+        }
+        return text
+    }
+
     private func cellSize() -> CGSize {
-        let width = max(bounds.width - 36, 200)
+        let width = max(bounds.width - 32, 240)
         let side = floor((width - 36) / 4)
-        return CGSize(width: side, height: side + 22)
+        return CGSize(width: side, height: 58 + 20)
     }
 
     private func updateCollectionHeight() {
@@ -141,7 +273,7 @@ final class SpeedDialView: UIView {
         let rows = Int(ceil(Double(count) / 4.0))
         let size = cellSize()
         collectionHeight?.constant = CGFloat(rows) * size.height
-            + CGFloat(max(rows - 1, 0)) * 12
+            + CGFloat(max(rows - 1, 0)) * 14
     }
 
     // MARK: - Continue watching
@@ -158,28 +290,28 @@ final class SpeedDialView: UIView {
 
     private func makeContinueCard(_ item: WatchHistoryItem) -> UIView {
         let card = UIView()
-        card.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        card.backgroundColor = ThemeManager.cardSurface
         card.layer.cornerRadius = 16
-        card.layer.borderWidth = 0.8
-        card.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
+        card.layer.borderWidth = 0.5
+        card.layer.borderColor = ThemeManager.cardBorder.cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
 
         let title = UILabel()
         title.text = item.title
-        title.textColor = .white
+        title.textColor = ThemeManager.primaryText
         title.font = .systemFont(ofSize: 14, weight: .medium)
         title.numberOfLines = 2
         title.translatesAutoresizingMaskIntoConstraints = false
 
         let time = UILabel()
         time.text = "\(Self.formatTime(item.currentTime)) / \(Self.formatTime(item.duration))"
-        time.textColor = UIColor.white.withAlphaComponent(0.55)
+        time.textColor = ThemeManager.secondaryText
         time.font = .systemFont(ofSize: 12)
         time.translatesAutoresizingMaskIntoConstraints = false
 
         let progress = UIProgressView(progressViewStyle: .bar)
-        progress.progressTintColor = accentCyan
-        progress.trackTintColor = UIColor.white.withAlphaComponent(0.15)
+        progress.progressTintColor = ThemeManager.accent
+        progress.trackTintColor = ThemeManager.separator
         progress.progress = item.duration > 0
             ? Float(min(max(item.currentTime / item.duration, 0), 1))
             : 0
@@ -224,7 +356,7 @@ final class SpeedDialView: UIView {
         onSelectHistory?(item)
     }
 
-    // MARK: - Add / edit / delete
+    // MARK: - Add / edit / unpin
 
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
         guard recognizer.state == .began else { return }
@@ -236,7 +368,7 @@ final class SpeedDialView: UIView {
         sheet.addAction(UIAlertAction(title: "Sửa", style: .default) { [weak self] _ in
             self?.presentEditAlert(item: item)
         })
-        sheet.addAction(UIAlertAction(title: "Xóa", style: .destructive) { [weak self] _ in
+        sheet.addAction(UIAlertAction(title: "Bỏ ghim", style: .destructive) { [weak self] _ in
             SpeedDialManager.shared.delete(id: item.id)
             self?.refresh()
         })
@@ -370,7 +502,7 @@ extension SpeedDialView: UICollectionViewDataSource, UICollectionViewDelegateFlo
               let host = URL(string: item.url)?.host
                 ?? URL(string: "https://\(item.url)")?.host,
               let faviconURL = URL(
-                string: "https://www.google.com/s2/favicons?domain=\(host)&sz=64"
+                string: "https://www.google.com/s2/favicons?domain=\(host)&sz=128"
               ) else { return }
         let itemURL = item.url
         URLSession.shared.dataTask(with: faviconURL) { [weak self, weak cell] data, _, _ in
@@ -392,48 +524,70 @@ private final class SpeedDialCell: UICollectionViewCell {
     private(set) var representedURL: String?
     private let tile = UIView()
     private let letterLabel = UILabel()
+    private let plusImage = UIImageView()
     private let imageView = UIImageView()
     private let titleLabel = UILabel()
+    private let dashLayer = CAShapeLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        tile.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        tile.backgroundColor = ThemeManager.cardSurface
         tile.layer.cornerRadius = 16
-        tile.layer.borderWidth = 0.8
-        tile.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
+        tile.layer.borderWidth = 0.5
+        tile.layer.borderColor = ThemeManager.cardBorder.cgColor
         tile.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(tile)
+        tile.layer.addSublayer(dashLayer)
+        dashLayer.fillColor = UIColor.clear.cgColor
+        dashLayer.lineWidth = 1
+        dashLayer.lineDashPattern = [5, 4]
+        dashLayer.isHidden = true
 
-        letterLabel.textColor = .white
-        letterLabel.font = .systemFont(ofSize: 26, weight: .bold)
+        letterLabel.textColor = ThemeManager.primaryText
+        letterLabel.font = .systemFont(ofSize: 24, weight: .bold)
         letterLabel.textAlignment = .center
         letterLabel.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(letterLabel)
 
+        plusImage.image = UIImage(
+            systemName: "plus",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .light)
+        )
+        plusImage.tintColor = ThemeManager.secondaryText
+        plusImage.contentMode = .scaleAspectFit
+        plusImage.isHidden = true
+        plusImage.translatesAutoresizingMaskIntoConstraints = false
+        tile.addSubview(plusImage)
+
         imageView.contentMode = .scaleAspectFit
+        imageView.layer.cornerRadius = 8
+        imageView.clipsToBounds = true
         imageView.isHidden = true
         imageView.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(imageView)
 
-        titleLabel.textColor = .white
+        titleLabel.textColor = ThemeManager.primaryText
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         titleLabel.textAlignment = .center
+        titleLabel.numberOfLines = 1
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(titleLabel)
 
         NSLayoutConstraint.activate([
             tile.topAnchor.constraint(equalTo: contentView.topAnchor),
-            tile.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            tile.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            tile.heightAnchor.constraint(equalTo: tile.widthAnchor),
+            tile.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            tile.widthAnchor.constraint(equalToConstant: 58),
+            tile.heightAnchor.constraint(equalToConstant: 58),
             letterLabel.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
             letterLabel.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
+            plusImage.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
+            plusImage.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
             imageView.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
-            imageView.widthAnchor.constraint(equalToConstant: 36),
-            imageView.heightAnchor.constraint(equalToConstant: 36),
-            titleLabel.topAnchor.constraint(equalTo: tile.bottomAnchor, constant: 4),
+            imageView.widthAnchor.constraint(equalToConstant: 30),
+            imageView.heightAnchor.constraint(equalToConstant: 30),
+            titleLabel.topAnchor.constraint(equalTo: tile.bottomAnchor, constant: 5),
             titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             titleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
@@ -445,8 +599,28 @@ private final class SpeedDialCell: UICollectionViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        dashLayer.frame = tile.bounds
+        dashLayer.path = UIBezierPath(
+            roundedRect: tile.bounds.insetBy(dx: 0.5, dy: 0.5),
+            cornerRadius: 16
+        ).cgPath
+        dashLayer.strokeColor = ThemeManager.secondaryText
+            .resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        tile.layer.borderColor = ThemeManager.cardBorder.cgColor
+        setNeedsLayout()
+    }
+
     func configure(item: SpeedDialItem, favicon: UIImage?) {
         representedURL = item.url
+        dashLayer.isHidden = true
+        tile.layer.borderWidth = 0.5
+        plusImage.isHidden = true
         letterLabel.text = String(item.title.prefix(1)).uppercased()
         titleLabel.text = item.title
         if let favicon {
@@ -460,11 +634,13 @@ private final class SpeedDialCell: UICollectionViewCell {
 
     func configureAdd() {
         representedURL = nil
-        letterLabel.text = "+"
+        dashLayer.isHidden = false
+        tile.layer.borderWidth = 0
+        letterLabel.isHidden = true
+        plusImage.isHidden = false
         titleLabel.text = "Thêm"
         imageView.image = nil
         imageView.isHidden = true
-        letterLabel.isHidden = false
     }
 
     func setFavicon(_ image: UIImage) {

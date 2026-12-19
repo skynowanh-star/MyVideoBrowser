@@ -332,8 +332,10 @@ final class BrowserViewController: UIViewController {
             }
             return
         }
-        webView.evaluateJavaScript(script, in: frame, in: .page) { _, error in
-            if let error {
+        // The in-frame variant's completion handler receives a Result,
+        // unlike the main-frame variant's (Any?, Error?) pair.
+        webView.evaluateJavaScript(script, in: frame, in: .page) { result in
+            if case .failure(let error) = result {
                 NSLog("MyVideoBrowser: player script failed: %@", error.localizedDescription)
             }
         }

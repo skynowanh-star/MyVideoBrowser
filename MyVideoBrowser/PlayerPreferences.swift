@@ -20,4 +20,13 @@ final class PlayerPreferences {
         }
         set { defaults.set(newValue, forKey: "pref_long_press_speed") }
     }
+
+    /// Seconds skipped by the player's intro-skip pill (default 90).
+    var introSkipSeconds: Int {
+        get {
+            let v = defaults.integer(forKey: "pref_intro_skip_seconds")
+            return v > 0 ? v : 90
+        }
+        set { defaults.set(newValue, forKey: "pref_intro_skip_seconds") }
+    }
 }

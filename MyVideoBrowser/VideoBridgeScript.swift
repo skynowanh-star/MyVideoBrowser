@@ -299,6 +299,27 @@ enum VideoBridgeScript {
         window.__myVideoTheater = null;
         window.__myVideoSyncTimer = null;
 
+        // Push state every 500ms even while paused/buffering so the
+        // native slider/time labels never sit stale at 0:00. Restarted
+        // on theater entry and on resume so the tick can never be lost.
+        window.__myBrowserStartSyncTimer = function () {
+            clearInterval(window.__myVideoSyncTimer);
+            window.__myVideoSyncTimer = setInterval(function () {
+                // Re-resolve the video every tick: web players often
+                // swap the <video> element after seek/resume, and a
+                // captured stale element freezes the native time UI.
+                var current = window.__activeVideo ||
+                    document.querySelector('video');
+                if (current) {
+                    window.__activeVideo = current;
+                    activeVideo = current;
+                }
+                if (typeof window.__sendVideoState === 'function') {
+                    window.__sendVideoState(current);
+                }
+            }, 500);
+        };
+
         window.__myBrowserEnterVideoTheater = function () {
             var v = window.__activeVideo || document.querySelector('video');
             if (!v || window.__myVideoTheater) { return; }
@@ -339,14 +360,7 @@ enum VideoBridgeScript {
                 'object-fit:contain!important;';
             window.__myVideoTheater = saved;
             theaterEnabled = true;
-            // Push state every 500ms even while paused/buffering so the
-            // native slider/time labels never sit stale at 0:00.
-            clearInterval(window.__myVideoSyncTimer);
-            window.__myVideoSyncTimer = setInterval(function () {
-                if (typeof window.__sendVideoState === 'function') {
-                    window.__sendVideoState(v);
-                }
-            }, 500);
+            window.__myBrowserStartSyncTimer();
             send('theaterOn', v);
         };
 
@@ -635,6 +649,33 @@ enum VideoBridgeScript {
                 if (!video) { return; }
                 video.currentTime = clampTime(video, seconds);
                 send('seeked', video);
+            },
+            // Resume from history: seek (seconds < 0 = keep position)
+            // then play; if unmuted autoplay is blocked, retry muted.
+            resumeAt: function (seconds) {
+                var v = window.__activeVideo ||
+                    document.querySelector('video') || currentVideo();
+                if (!v) { return; }
+                activeVideo = v;
+                window.__activeVideo = v;
+                prepare(v);
+                if (seconds >= 0) {
+                    v.currentTime = clampTime(v, seconds);
+                }
+                var promise = v.play();
+                if (promise && promise.catch) {
+                    promise.catch(function () {
+                        v.muted = true;
+                        var retry = v.play();
+                        if (retry && retry.catch) {
+                            retry.catch(function () {});
+                        }
+                    });
+                }
+                if (theaterEnabled) {
+                    window.__myBrowserStartSyncTimer();
+                }
+                send('seeked', v);
             },
             setRate: function (rate) {
                 var video = currentVideo();

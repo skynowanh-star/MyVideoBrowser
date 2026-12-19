@@ -16,48 +16,39 @@ enum AddressBarPosition: String {
     }
 }
 
-/// Dark glass settings sheet: address bar position, anti-blocking
-/// (DPI / free proxy / manual proxy) and privacy data clearing.
-/// All side effects are delegated back to the browser via closures.
+/// iOS inset-grouped settings: appearance, viewing experience,
+/// anti-blocking and privacy. Changes apply immediately.
 final class BrowserSettingsViewController: UIViewController {
 
     var onAddressPositionChange: ((AddressBarPosition) -> Void)?
-    /// Called after bypass settings were saved; browser applies + reloads.
     var onApplyBypass: (() -> Void)?
-    /// (label, since) — since nil means clear everything.
     var onClearData: ((String, Date?) -> Void)?
-    /// Hunt a different free proxy; browser owns the async work.
     var onHuntFreeProxy: (() -> Void)?
-    /// Ad-block toggle changed; browser applies rules + reloads.
     var onAdBlockChange: ((Bool) -> Void)?
-
-    private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
-    private let dangerRed = UIColor(red: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1)
 
     private let scrollView = UIScrollView()
     private let stack = UIStackView()
 
+    private let themeSegment = UISegmentedControl(items: ["Tối", "Sáng", "Hệ thống"])
     private let positionSegment = UISegmentedControl(items: ["Mép trên", "Mép dưới"])
+    private let adBlockSwitch = UISwitch()
+    private let introSegment = UISegmentedControl(items: ["60s", "85s", "90s", "120s"])
     private let bypassSegment = UISegmentedControl(items: ["Tắt", "DPI", "Proxy Free", "Nhập tay"])
     private let autoFallbackSwitch = UISwitch()
-    private let huntButton = UIButton(type: .system)
+    private let huntRow = UIControl()
     private let manualTypeSegment = UISegmentedControl(items: ["SOCKS5", "HTTP"])
     private let manualHostField = UITextField()
     private let manualPortField = UITextField()
     private let manualUserField = UITextField()
     private let manualPassField = UITextField()
     private let manualStack = UIStackView()
-    private let applyButton = UIButton(type: .system)
-    private let clearButton = UIButton(type: .system)
-    private let adBlockSwitch = UISwitch()
-    private let introSegment = UISegmentedControl(items: ["60s", "85s", "90s", "120s"])
+    private let saveManualButton = UIButton(type: .system)
+    private let clearRow = UIControl()
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
+        view.backgroundColor = ThemeManager.background
         title = "Cài đặt"
-        navigationController?.navigationBar.titleTextAttributes = [.foregroundColor: UIColor.white]
-        navigationController?.navigationBar.tintColor = .white
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .close, target: self, action: #selector(closeTapped)
         )
@@ -65,7 +56,7 @@ final class BrowserSettingsViewController: UIViewController {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollView)
         stack.axis = .vertical
-        stack.spacing = 14
+        stack.spacing = 22
         stack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -73,76 +64,110 @@ final class BrowserSettingsViewController: UIViewController {
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 18),
-            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -18),
-            stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28)
+            stack.topAnchor.constraint(
+                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 18
+            ),
+            stack.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16
+            ),
+            stack.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16
+            ),
+            stack.bottomAnchor.constraint(
+                equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28
+            )
         ])
 
-        buildPositionSection()
-        buildPlayerSection()
-        buildBypassSection()
-        buildPrivacySection()
+        buildAppearanceCard()
+        buildExperienceCard()
+        buildBypassCard()
+        buildPrivacyCard()
         refreshFromPreferences()
     }
 
-    // MARK: - Sections
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        view.backgroundColor = ThemeManager.background
+        refreshCardBorders(in: view)
+    }
 
-    private func buildPositionSection() {
-        stack.addArrangedSubview(sectionLabel("Vị trí thanh địa chỉ"))
+    private func refreshCardBorders(in root: UIView) {
+        if root.layer.cornerRadius == 16, root.layer.borderWidth == 0.5 {
+            root.layer.borderColor = ThemeManager.cardBorder.cgColor
+        }
+        root.subviews.forEach { refreshCardBorders(in: $0) }
+    }
+
+    // MARK: - Cards
+
+    private func buildAppearanceCard() {
+        styleSegment(themeSegment)
+        themeSegment.addTarget(self, action: #selector(themeChanged), for: .valueChanged)
         styleSegment(positionSegment)
         positionSegment.addTarget(self, action: #selector(positionChanged), for: .valueChanged)
-        stack.addArrangedSubview(positionSegment)
+        addCard(title: "GIAO DIỆN", rows: [
+            makeRow(
+                icon: "paintbrush.fill",
+                color: ThemeManager.accent,
+                label: "Chế độ hiển thị",
+                control: themeSegment
+            ),
+            makeRow(
+                icon: "rectangle.topthird.inset.filled",
+                color: UIColor(red: 59 / 255, green: 130 / 255, blue: 246 / 255, alpha: 1),
+                label: "Thanh địa chỉ",
+                control: positionSegment
+            )
+        ])
     }
 
-    private func buildPlayerSection() {
-        stack.addArrangedSubview(sectionLabel("Trình phát & Quảng cáo"))
-        let adBlockRow = UIStackView()
-        adBlockRow.axis = .horizontal
-        adBlockRow.alignment = .center
-        adBlockRow.spacing = 10
-        let adBlockLabel = bodyLabel("Chặn quảng cáo & Pop-up")
-        adBlockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        adBlockSwitch.onTintColor = accentCyan
+    private func buildExperienceCard() {
+        adBlockSwitch.onTintColor = ThemeManager.accent
         adBlockSwitch.addTarget(self, action: #selector(adBlockChanged), for: .valueChanged)
-        adBlockRow.addArrangedSubview(adBlockLabel)
-        adBlockRow.addArrangedSubview(adBlockSwitch)
-        stack.addArrangedSubview(adBlockRow)
-
-        stack.addArrangedSubview(bodyLabel("Nhảy Intro"))
         styleSegment(introSegment)
         introSegment.addTarget(self, action: #selector(introChanged), for: .valueChanged)
-        stack.addArrangedSubview(introSegment)
+        addCard(title: "TRẢI NGHIỆM XEM", rows: [
+            makeRow(
+                icon: "hand.raised.fill",
+                color: UIColor(red: 168 / 255, green: 85 / 255, blue: 247 / 255, alpha: 1),
+                label: "Chặn quảng cáo & Pop-up",
+                control: adBlockSwitch
+            ),
+            makeRow(
+                icon: "forward.end.fill",
+                color: UIColor(red: 34 / 255, green: 197 / 255, blue: 94 / 255, alpha: 1),
+                label: "Nhảy Intro",
+                control: introSegment
+            )
+        ])
     }
 
-    private func buildBypassSection() {
-        stack.addArrangedSubview(sectionLabel("Vượt chặn"))
-        if #unavailable(iOS 17.0) {
-            stack.addArrangedSubview(noteLabel(
-                "Vượt chặn yêu cầu iOS 17 trở lên. Thiết bị hiện tại chỉ lưu được cài đặt."
-            ))
-        }
+    private func buildBypassCard() {
         styleSegment(bypassSegment)
         bypassSegment.addTarget(self, action: #selector(bypassModeChanged), for: .valueChanged)
-        stack.addArrangedSubview(bypassSegment)
+        autoFallbackSwitch.onTintColor = ThemeManager.accent
+        autoFallbackSwitch.addTarget(
+            self, action: #selector(autoFallbackChanged), for: .valueChanged
+        )
 
-        let fallbackRow = UIStackView()
-        fallbackRow.axis = .horizontal
-        fallbackRow.alignment = .center
-        fallbackRow.spacing = 10
-        let fallbackLabel = bodyLabel("DPI lỗi thì tự săn Proxy Free")
-        fallbackLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        autoFallbackSwitch.onTintColor = accentCyan
-        autoFallbackSwitch.addTarget(self, action: #selector(autoFallbackChanged), for: .valueChanged)
-        fallbackRow.addArrangedSubview(fallbackLabel)
-        fallbackRow.addArrangedSubview(autoFallbackSwitch)
-        stack.addArrangedSubview(fallbackRow)
-
-        huntButton.setTitle("Đổi Proxy Free khác", for: .normal)
-        huntButton.setTitleColor(accentCyan, for: .normal)
-        huntButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
-        huntButton.addTarget(self, action: #selector(huntTapped), for: .touchUpInside)
-        stack.addArrangedSubview(huntButton)
+        let huntLabel = rowLabel("Đổi Proxy Free khác")
+        huntLabel.textColor = ThemeManager.accent
+        huntRow.addTarget(self, action: #selector(huntTapped), for: .touchUpInside)
+        let huntContent = makeRowContent(
+            icon: "arrow.triangle.2.circlepath",
+            color: ThemeManager.accent,
+            labelView: huntLabel,
+            control: nil
+        )
+        huntContent.isUserInteractionEnabled = false
+        huntContent.translatesAutoresizingMaskIntoConstraints = false
+        huntRow.addSubview(huntContent)
+        NSLayoutConstraint.activate([
+            huntContent.topAnchor.constraint(equalTo: huntRow.topAnchor),
+            huntContent.leadingAnchor.constraint(equalTo: huntRow.leadingAnchor),
+            huntContent.trailingAnchor.constraint(equalTo: huntRow.trailingAnchor),
+            huntContent.bottomAnchor.constraint(equalTo: huntRow.bottomAnchor)
+        ])
 
         manualStack.axis = .vertical
         manualStack.spacing = 10
@@ -158,77 +183,250 @@ final class BrowserSettingsViewController: UIViewController {
         manualStack.addArrangedSubview(manualPortField)
         manualStack.addArrangedSubview(manualUserField)
         manualStack.addArrangedSubview(manualPassField)
-        stack.addArrangedSubview(manualStack)
+        saveManualButton.setTitle("Lưu & kết nối", for: .normal)
+        saveManualButton.setTitleColor(ThemeManager.accent, for: .normal)
+        saveManualButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        saveManualButton.addTarget(self, action: #selector(applyTapped), for: .touchUpInside)
+        manualStack.addArrangedSubview(saveManualButton)
 
-        applyButton.setTitle("Áp dụng", for: .normal)
-        applyButton.setTitleColor(.black, for: .normal)
-        applyButton.backgroundColor = accentCyan
-        applyButton.layer.cornerRadius = 12
-        applyButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold)
-        applyButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
-        applyButton.addTarget(self, action: #selector(applyTapped), for: .touchUpInside)
-        stack.addArrangedSubview(applyButton)
+        var rows: [UIView] = [
+            makeRow(
+                icon: "shield.lefthalf.filled",
+                color: UIColor(red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1),
+                label: "Chế độ",
+                control: bypassSegment
+            ),
+            makeRow(
+                icon: "arrow.triangle.2.circlepath",
+                color: ThemeManager.accent,
+                label: "Tự săn Proxy khi DPI lỗi",
+                control: autoFallbackSwitch
+            ),
+            huntRow
+        ]
+        let manualContainer = UIView()
+        manualStack.translatesAutoresizingMaskIntoConstraints = false
+        manualContainer.addSubview(manualStack)
+        NSLayoutConstraint.activate([
+            manualStack.topAnchor.constraint(equalTo: manualContainer.topAnchor, constant: 10),
+            manualStack.leadingAnchor.constraint(
+                equalTo: manualContainer.leadingAnchor, constant: 14
+            ),
+            manualStack.trailingAnchor.constraint(
+                equalTo: manualContainer.trailingAnchor, constant: -14
+            ),
+            manualStack.bottomAnchor.constraint(
+                equalTo: manualContainer.bottomAnchor, constant: -12
+            )
+        ])
+        rows.append(manualContainer)
+        if #unavailable(iOS 17.0) {
+            let note = UILabel()
+            note.text = "Tính năng vượt chặn yêu cầu iOS 17+"
+            note.textColor = ThemeManager.secondaryText
+            note.font = .systemFont(ofSize: 12)
+            note.numberOfLines = 0
+            let noteContainer = UIView()
+            note.translatesAutoresizingMaskIntoConstraints = false
+            noteContainer.addSubview(note)
+            NSLayoutConstraint.activate([
+                note.topAnchor.constraint(equalTo: noteContainer.topAnchor, constant: 8),
+                note.leadingAnchor.constraint(equalTo: noteContainer.leadingAnchor, constant: 14),
+                note.trailingAnchor.constraint(equalTo: noteContainer.trailingAnchor, constant: -14),
+                note.bottomAnchor.constraint(equalTo: noteContainer.bottomAnchor, constant: -10)
+            ])
+            rows.append(noteContainer)
+        }
+        addCard(title: "VƯỢT CHẶN MẠNG (iOS 17+)", rows: rows)
+        // Keep references for visibility toggling.
+        manualContainer.tag = 901
     }
 
-    private func buildPrivacySection() {
-        stack.addArrangedSubview(sectionLabel("Quyền riêng tư"))
-        clearButton.setTitle("Xóa lịch sử & dữ liệu web", for: .normal)
-        clearButton.setTitleColor(.white, for: .normal)
-        clearButton.backgroundColor = dangerRed
-        clearButton.layer.cornerRadius = 12
-        clearButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold)
-        clearButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
-        clearButton.addTarget(self, action: #selector(clearTapped), for: .touchUpInside)
-        stack.addArrangedSubview(clearButton)
+    private func buildPrivacyCard() {
+        let label = rowLabel("Xóa lịch sử & dữ liệu web")
+        label.textColor = UIColor(
+            red: 255 / 255, green: 69 / 255, blue: 58 / 255, alpha: 1
+        )
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right"))
+        chevron.tintColor = ThemeManager.secondaryText
+        chevron.contentMode = .scaleAspectFit
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        chevron.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        chevron.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        clearRow.addTarget(self, action: #selector(clearTapped), for: .touchUpInside)
+        let content = makeRowContent(
+            icon: "trash.fill",
+            color: UIColor(red: 255 / 255, green: 69 / 255, blue: 58 / 255, alpha: 1),
+            labelView: label,
+            control: chevron
+        )
+        content.isUserInteractionEnabled = false
+        content.translatesAutoresizingMaskIntoConstraints = false
+        clearRow.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: clearRow.topAnchor),
+            content.leadingAnchor.constraint(equalTo: clearRow.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: clearRow.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: clearRow.bottomAnchor)
+        ])
+        addCard(title: "QUYỀN RIÊNG TƯ & DỮ LIỆU", rows: [clearRow])
     }
 
-    // MARK: - Styling helpers
+    // MARK: - Row / card builders
 
-    private func sectionLabel(_ text: String) -> UILabel {
+    private func addCard(title: String, rows: [UIView]) {
+        let header = UILabel()
+        header.text = title
+        header.textColor = ThemeManager.secondaryText
+        header.font = .systemFont(ofSize: 12, weight: .semibold)
+        stack.addArrangedSubview(header)
+        stack.setCustomSpacing(8, after: header)
+
+        let card = UIView()
+        card.backgroundColor = ThemeManager.cardSurface
+        card.layer.cornerRadius = 16
+        card.layer.borderWidth = 0.5
+        card.layer.borderColor = ThemeManager.cardBorder.cgColor
+        card.clipsToBounds = true
+
+        let cardStack = UIStackView()
+        cardStack.axis = .vertical
+        cardStack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(cardStack)
+        NSLayoutConstraint.activate([
+            cardStack.topAnchor.constraint(equalTo: card.topAnchor),
+            cardStack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            cardStack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            cardStack.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+        ])
+        for (index, row) in rows.enumerated() {
+            if index > 0 {
+                let hairline = UIView()
+                hairline.backgroundColor = ThemeManager.separator
+                hairline.translatesAutoresizingMaskIntoConstraints = false
+                hairline.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+                let inset = UIView()
+                inset.addSubview(hairline)
+                NSLayoutConstraint.activate([
+                    hairline.leadingAnchor.constraint(
+                        equalTo: inset.leadingAnchor, constant: 56
+                    ),
+                    hairline.trailingAnchor.constraint(equalTo: inset.trailingAnchor),
+                    hairline.topAnchor.constraint(equalTo: inset.topAnchor),
+                    hairline.bottomAnchor.constraint(equalTo: inset.bottomAnchor)
+                ])
+                cardStack.addArrangedSubview(inset)
+            }
+            cardStack.addArrangedSubview(row)
+        }
+        stack.addArrangedSubview(card)
+    }
+
+    private func rowLabel(_ text: String) -> UILabel {
         let label = UILabel()
         label.text = text
-        label.textColor = .white
-        label.font = .systemFont(ofSize: 17, weight: .bold)
-        return label
-    }
-
-    private func bodyLabel(_ text: String) -> UILabel {
-        let label = UILabel()
-        label.text = text
-        label.textColor = .white
+        label.textColor = ThemeManager.primaryText
         label.font = .systemFont(ofSize: 15)
-        label.numberOfLines = 0
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return label
     }
 
-    private func noteLabel(_ text: String) -> UILabel {
-        let label = bodyLabel(text)
-        label.textColor = UIColor.white.withAlphaComponent(0.55)
-        label.font = .systemFont(ofSize: 13)
-        return label
+    private func makeRow(
+        icon: String,
+        color: UIColor,
+        label: String,
+        control: UIView?
+    ) -> UIView {
+        makeRowContent(icon: icon, color: color, labelView: rowLabel(label), control: control)
+    }
+
+    private func makeRowContent(
+        icon: String,
+        color: UIColor,
+        labelView: UILabel,
+        control: UIView?
+    ) -> UIView {
+        let row = UIView()
+        let iconBox = UIView()
+        iconBox.backgroundColor = color.withAlphaComponent(0.18)
+        iconBox.layer.cornerRadius = 7
+        iconBox.translatesAutoresizingMaskIntoConstraints = false
+        let iconView = UIImageView(
+            image: UIImage(
+                systemName: icon,
+                withConfiguration: UIImage.SymbolConfiguration(
+                    pointSize: 14, weight: .semibold
+                )
+            )
+        )
+        iconView.tintColor = color
+        iconView.contentMode = .scaleAspectFit
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconBox.addSubview(iconView)
+
+        labelView.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(iconBox)
+        row.addSubview(labelView)
+        var constraints = [
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 50),
+            iconBox.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+            iconBox.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            iconBox.widthAnchor.constraint(equalToConstant: 28),
+            iconBox.heightAnchor.constraint(equalToConstant: 28),
+            iconView.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor),
+            labelView.leadingAnchor.constraint(equalTo: iconBox.trailingAnchor, constant: 12),
+            labelView.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+        ]
+        if let control {
+            control.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(control)
+            constraints += [
+                control.leadingAnchor.constraint(
+                    greaterThanOrEqualTo: labelView.trailingAnchor, constant: 10
+                ),
+                control.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+                control.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+            ]
+        } else {
+            constraints.append(
+                labelView.trailingAnchor.constraint(
+                    lessThanOrEqualTo: row.trailingAnchor, constant: -14
+                )
+            )
+        }
+        NSLayoutConstraint.activate(constraints)
+        return row
     }
 
     private func styleSegment(_ segment: UISegmentedControl) {
-        segment.selectedSegmentTintColor = accentCyan
+        segment.selectedSegmentTintColor = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.22)
+                : UIColor.white
+        }
         segment.setTitleTextAttributes(
-            [.foregroundColor: UIColor.white], for: .normal
+            [.foregroundColor: ThemeManager.secondaryText], for: .normal
         )
         segment.setTitleTextAttributes(
-            [.foregroundColor: UIColor.black], for: .selected
+            [.foregroundColor: ThemeManager.primaryText], for: .selected
         )
-        segment.backgroundColor = UIColor.white.withAlphaComponent(0.09)
-        segment.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        segment.backgroundColor = ThemeManager.pillSurface
+        segment.heightAnchor.constraint(equalToConstant: 32).isActive = true
     }
 
     private func styleField(_ field: UITextField, placeholder: String) {
         field.borderStyle = .none
-        field.backgroundColor = UIColor.white.withAlphaComponent(0.09)
+        field.backgroundColor = ThemeManager.pillSurface
         field.layer.cornerRadius = 10
-        field.textColor = .white
-        field.tintColor = accentCyan
+        field.textColor = ThemeManager.primaryText
+        field.tintColor = ThemeManager.accent
         field.attributedPlaceholder = NSAttributedString(
             string: placeholder,
-            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.45)]
+            attributes: [.foregroundColor: ThemeManager.secondaryText]
         )
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
@@ -240,6 +438,8 @@ final class BrowserSettingsViewController: UIViewController {
     // MARK: - State
 
     private func refreshFromPreferences() {
+        themeSegment.selectedSegmentIndex =
+            AppTheme.allCases.firstIndex(of: ThemeManager.shared.theme) ?? 0
         positionSegment.selectedSegmentIndex = AddressBarPosition.current == .top ? 0 : 1
         adBlockSwitch.isOn = AdBlockManager.shared.isEnabled
         let introOptions = [60, 85, 90, 120]
@@ -259,8 +459,12 @@ final class BrowserSettingsViewController: UIViewController {
 
     private func updateBypassVisibility() {
         let mode = BypassMode.allCases[max(0, bypassSegment.selectedSegmentIndex)]
-        huntButton.isHidden = mode != .autoProxy
-        manualStack.isHidden = mode != .manualProxy
+        huntRow.isHidden = mode != .autoProxy
+        view.viewWithTag(901)?.isHidden = mode != .manualProxy
+    }
+
+    private func haptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     // MARK: - Actions
@@ -269,35 +473,54 @@ final class BrowserSettingsViewController: UIViewController {
         dismiss(animated: true)
     }
 
+    @objc private func themeChanged() {
+        let theme = AppTheme.allCases[max(0, themeSegment.selectedSegmentIndex)]
+        ThemeManager.shared.theme = theme
+        haptic()
+    }
+
     @objc private func positionChanged() {
         let position: AddressBarPosition = positionSegment.selectedSegmentIndex == 0 ? .top : .bottom
         AddressBarPosition.current = position
         onAddressPositionChange?(position)
+        haptic()
     }
 
     @objc private func adBlockChanged() {
         onAdBlockChange?(adBlockSwitch.isOn)
+        haptic()
     }
 
     @objc private func introChanged() {
         let introOptions = [60, 85, 90, 120]
         let index = max(0, min(introSegment.selectedSegmentIndex, introOptions.count - 1))
         PlayerPreferences.shared.introSkipSeconds = introOptions[index]
+        haptic()
     }
 
     @objc private func bypassModeChanged() {
         updateBypassVisibility()
+        haptic()
+        // Immediate apply for non-manual modes; manual waits for
+        // "Lưu & kết nối" so half-typed hosts are not applied.
+        let mode = BypassMode.allCases[max(0, bypassSegment.selectedSegmentIndex)]
+        if mode != .manualProxy {
+            saveBypassSettings()
+            onApplyBypass?()
+        }
     }
 
     @objc private func autoFallbackChanged() {
         BypassManager.shared.autoFallbackToProxy = autoFallbackSwitch.isOn
+        haptic()
     }
 
     @objc private func huntTapped() {
+        haptic()
         onHuntFreeProxy?()
     }
 
-    @objc private func applyTapped() {
+    private func saveBypassSettings() {
         let manager = BypassManager.shared
         manager.mode = BypassMode.allCases[max(0, bypassSegment.selectedSegmentIndex)]
         manager.autoFallbackToProxy = autoFallbackSwitch.isOn
@@ -308,7 +531,12 @@ final class BrowserSettingsViewController: UIViewController {
         manager.manualProxyPort = Int(manualPortField.text ?? "") ?? 0
         manager.manualProxyUsername = manualUserField.text ?? ""
         manager.manualProxyPassword = manualPassField.text ?? ""
+    }
+
+    @objc private func applyTapped() {
+        saveBypassSettings()
         view.endEditing(true)
+        haptic()
         onApplyBypass?()
     }
 
@@ -336,8 +564,8 @@ final class BrowserSettingsViewController: UIViewController {
         }
         sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel))
         if let popover = sheet.popoverPresentationController {
-            popover.sourceView = clearButton
-            popover.sourceRect = clearButton.bounds
+            popover.sourceView = clearRow
+            popover.sourceRect = clearRow.bounds
         }
         present(sheet, animated: true)
     }

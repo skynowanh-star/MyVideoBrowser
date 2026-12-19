@@ -421,7 +421,8 @@ final class BrowserViewController: UIViewController {
                 httpHeaders: makeHeaders(referer: primaryReferer),
                 fallbackHTTPHeaders: fallbackReferer.map { makeHeaders(referer: $0) },
                 startTime: startTime,
-                rate: rate
+                rate: rate,
+                title: self.webView.title
             )
             player.onClose = { [weak self] position in
                 // Sync the web video back to where the native player stopped.
@@ -495,6 +496,7 @@ final class BrowserViewController: UIViewController {
             "window.__playerControl && window.__playerControl.announceVideoIframe();"
         )
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
+        overlayView.setTitle(webView.title)
         overlayView.show()
     }
 
@@ -662,5 +664,9 @@ extension BrowserViewController: VideoOverlayViewDelegate {
 
     func overlayDidTapExit(_ overlay: VideoOverlayView) {
         exitTheaterFallback()
+    }
+
+    func overlayDidTapRotate(_ overlay: VideoOverlayView) {
+        togglePlayerOrientation()
     }
 }

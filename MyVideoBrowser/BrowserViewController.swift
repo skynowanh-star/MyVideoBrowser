@@ -22,16 +22,22 @@ final class BrowserViewController: UIViewController {
 
     private static let homeURL = URL(string: "https://www.google.com")!
 
-    private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
-    /// Address bar container (URL pill + progress), dockable top/bottom.
-    private let addressContainer = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
-    )
+    /// Address bar container (transparent; holds the floating pill).
+    private let addressContainer = UIView()
     /// Bottom navigation toolbar, always docked at the bottom.
     private let navToolbar = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+        effect: UIBlurEffect(style: .systemUltraThinMaterial)
     )
+    private let navHairline = UIView()
     private let urlPill = UIView()
+    private let searchIcon = UIImageView()
+    private let pinButton = UIButton(type: .system)
+    private let reloadButton = UIButton(type: .system)
+    private let suggestionPanel = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterial)
+    )
+    private let suggestionStack = UIStackView()
+    private var suggestionURLs: [String] = []
     private let navigationStack = UIStackView()
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
@@ -53,7 +59,7 @@ final class BrowserViewController: UIViewController {
     private var toastHideTask: DispatchWorkItem?
     private var lastAutoFallbackURL: String?
     private let blockedBanner = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+        effect: UIBlurEffect(style: .systemUltraThinMaterial)
     )
     private let blockedBannerLabel = UILabel()
     private let blockedBannerButton = UIButton(type: .system)
@@ -98,7 +104,7 @@ final class BrowserViewController: UIViewController {
     private var autoPlayTimeoutTask: DispatchWorkItem?
     private var autoPlayOpenTask: DispatchWorkItem?
     private let historyToast = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+        effect: UIBlurEffect(style: .systemUltraThinMaterial)
     )
     private let historyToastLabel = UILabel()
 
@@ -110,11 +116,13 @@ final class BrowserViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { isTheaterActive }
 
-    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        traitCollection.userInterfaceStyle == .dark ? .lightContent : .darkContent
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
+        view.backgroundColor = ThemeManager.background
         configureAudioSession()
         setupWebView()
         setupGlassBrowserUI()
@@ -141,6 +149,15 @@ final class BrowserViewController: UIViewController {
         }
         // Home screen is the speed dial, not a web page.
         showSpeedDial()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        urlPill.layer.borderColor = ThemeManager.cardBorder.cgColor
+        suggestionPanel.layer.borderColor = ThemeManager.cardBorder.cgColor
+        blockedBanner.layer.borderColor = ThemeManager.cardBorder.cgColor
+        historyToast.layer.borderColor = ThemeManager.cardBorder.cgColor
+        setNeedsStatusBarAppearanceUpdate()
     }
 
     deinit {
@@ -244,56 +261,80 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    private func styleGlassBar(_ bar: UIVisualEffectView) {
-        bar.layer.cornerRadius = 20
-        bar.clipsToBounds = true
-        bar.layer.borderWidth = 0.8
-        bar.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bar)
-    }
-
     private func setupGlassBrowserUI() {
-        // Address container and nav toolbar are separate glass bars so
-        // the address bar can dock at the top or above the toolbar.
-        styleGlassBar(addressContainer)
-        styleGlassBar(navToolbar)
+        // Safari-style: transparent address container with one floating
+        // glass pill; toolbar is edge-to-edge blur with a hairline.
+        addressContainer.backgroundColor = .clear
+        addressContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(addressContainer)
+        navToolbar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(navToolbar)
+        navHairline.backgroundColor = ThemeManager.separator
+        navHairline.translatesAutoresizingMaskIntoConstraints = false
+        navToolbar.contentView.addSubview(navHairline)
 
-        urlPill.backgroundColor = UIColor.white.withAlphaComponent(0.09)
-        urlPill.layer.cornerRadius = 18
-        urlPill.layer.borderWidth = 0.6
-        urlPill.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
-        urlPill.clipsToBounds = true
+        urlPill.backgroundColor = ThemeManager.pillSurface
+        urlPill.layer.cornerRadius = 21
+        urlPill.layer.borderWidth = 0.5
+        urlPill.layer.borderColor = ThemeManager.cardBorder.cgColor
+        urlPill.layer.shadowColor = UIColor.black.cgColor
+        urlPill.layer.shadowOpacity = 0.12
+        urlPill.layer.shadowRadius = 10
+        urlPill.layer.shadowOffset = CGSize(width: 0, height: 3)
         urlPill.translatesAutoresizingMaskIntoConstraints = false
-        addressContainer.contentView.addSubview(urlPill)
+        addressContainer.addSubview(urlPill)
+
+        searchIcon.image = UIImage(
+            systemName: "magnifyingglass",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        )
+        searchIcon.tintColor = ThemeManager.secondaryText
+        searchIcon.contentMode = .scaleAspectFit
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
+        urlPill.addSubview(searchIcon)
 
         urlTextField.borderStyle = .none
-        urlTextField.textColor = .white
-        urlTextField.tintColor = accentCyan
+        urlTextField.textColor = ThemeManager.primaryText
+        urlTextField.tintColor = ThemeManager.accent
+        urlTextField.font = .systemFont(ofSize: 15)
         urlTextField.attributedPlaceholder = NSAttributedString(
-            string: "Nhập địa chỉ hoặc tìm kiếm...",
-            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.45)]
+            string: "Tìm kiếm hoặc nhập URL",
+            attributes: [.foregroundColor: ThemeManager.secondaryText]
         )
         urlTextField.keyboardType = .URL
         urlTextField.autocapitalizationType = .none
         urlTextField.autocorrectionType = .no
-        urlTextField.clearButtonMode = .whileEditing
+        urlTextField.clearButtonMode = .never
         urlTextField.returnKeyType = .go
         urlTextField.delegate = self
+        urlTextField.addTarget(
+            self, action: #selector(urlTextChanged), for: .editingChanged
+        )
         urlTextField.translatesAutoresizingMaskIntoConstraints = false
         urlPill.addSubview(urlTextField)
 
-        progressView.progressTintColor = accentCyan
+        pinButton.tintColor = ThemeManager.secondaryText
+        pinButton.translatesAutoresizingMaskIntoConstraints = false
+        pinButton.addTarget(self, action: #selector(pinTapped), for: .touchUpInside)
+        urlPill.addSubview(pinButton)
+
+        reloadButton.tintColor = ThemeManager.secondaryText
+        reloadButton.translatesAutoresizingMaskIntoConstraints = false
+        reloadButton.addTarget(self, action: #selector(reloadTapped), for: .touchUpInside)
+        urlPill.addSubview(reloadButton)
+        updatePillButtons()
+
+        progressView.progressTintColor = ThemeManager.accent
         progressView.trackTintColor = .clear
         progressView.isHidden = true
         progressView.translatesAutoresizingMaskIntoConstraints = false
-        addressContainer.contentView.addSubview(progressView)
+        addressContainer.addSubview(progressView)
 
-        configureBarButton(backButton, symbol: "chevron.backward", action: #selector(backTapped))
-        configureBarButton(forwardButton, symbol: "chevron.forward", action: #selector(forwardTapped))
+        configureBarButton(backButton, symbol: "chevron.left", action: #selector(backTapped))
+        configureBarButton(forwardButton, symbol: "chevron.right", action: #selector(forwardTapped))
         configureBarButton(homeButton, symbol: "house", action: #selector(homeTapped))
-        configureBarButton(historyButton, symbol: "clock.arrow.circlepath", action: #selector(historyTapped))
-        configureBarButton(shieldButton, symbol: "shield.lefthalf.filled", action: #selector(shieldTapped))
+        configureBarButton(historyButton, symbol: "clock", action: #selector(historyTapped))
+        configureBarButton(shieldButton, symbol: "shield", action: #selector(shieldTapped))
         configureBarButton(settingsButton, symbol: "gearshape", action: #selector(settingsTapped))
 
         navigationStack.axis = .horizontal
@@ -308,22 +349,221 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(settingsButton)
         navToolbar.contentView.addSubview(navigationStack)
         setupBlockedBanner()
+        setupSuggestionPanel()
+    }
+
+    private func setupSuggestionPanel() {
+        suggestionPanel.layer.cornerRadius = 16
+        suggestionPanel.clipsToBounds = true
+        suggestionPanel.layer.borderWidth = 0.5
+        suggestionPanel.layer.borderColor = ThemeManager.cardBorder.cgColor
+        suggestionPanel.isHidden = true
+        suggestionPanel.translatesAutoresizingMaskIntoConstraints = false
+        suggestionStack.axis = .vertical
+        suggestionStack.translatesAutoresizingMaskIntoConstraints = false
+        suggestionPanel.contentView.addSubview(suggestionStack)
+        NSLayoutConstraint.activate([
+            suggestionStack.topAnchor.constraint(
+                equalTo: suggestionPanel.contentView.topAnchor
+            ),
+            suggestionStack.leadingAnchor.constraint(
+                equalTo: suggestionPanel.contentView.leadingAnchor
+            ),
+            suggestionStack.trailingAnchor.constraint(
+                equalTo: suggestionPanel.contentView.trailingAnchor
+            ),
+            suggestionStack.bottomAnchor.constraint(
+                equalTo: suggestionPanel.contentView.bottomAnchor
+            )
+        ])
+        view.addSubview(suggestionPanel)
+    }
+
+    /// Pin / reload / clear buttons inside the URL pill.
+    private func updatePillButtons() {
+        let editing = urlTextField.isFirstResponder
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        reloadButton.setImage(
+            UIImage(
+                systemName: editing ? "xmark.circle.fill" : "arrow.clockwise",
+                withConfiguration: config
+            ),
+            for: .normal
+        )
+        pinButton.isHidden = editing
+        let pinned = currentPageIsPinned()
+        pinButton.setImage(
+            UIImage(
+                systemName: pinned ? "pin.fill" : "pin",
+                withConfiguration: config
+            ),
+            for: .normal
+        )
+        pinButton.tintColor = pinned ? ThemeManager.accent : ThemeManager.secondaryText
+    }
+
+    private func currentPageIsPinned() -> Bool {
+        guard let url = webView?.url?.absoluteString else { return false }
+        let normalized = WatchHistoryManager.normalized(url)
+        return SpeedDialManager.shared.items.contains {
+            WatchHistoryManager.normalized(
+                Self.normalizedURL(from: $0.url).absoluteString
+            ) == normalized
+        }
+    }
+
+    @objc private func pinTapped() {
+        guard let url = webView.url?.absoluteString, !url.isEmpty else { return }
+        let normalized = WatchHistoryManager.normalized(url)
+        if let existing = SpeedDialManager.shared.items.first(where: {
+            WatchHistoryManager.normalized(
+                Self.normalizedURL(from: $0.url).absoluteString
+            ) == normalized
+        }) {
+            SpeedDialManager.shared.delete(id: existing.id)
+            showToast("Đã bỏ ghim khỏi Home", seconds: 1.5)
+        } else {
+            let title = (webView.title?.isEmpty == false)
+                ? webView.title!
+                : (webView.url?.host ?? url)
+            SpeedDialManager.shared.add(title: title, url: url)
+            showToast("Đã ghim ra Home", seconds: 1.5)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        updatePillButtons()
+        if !speedDialView.isHidden { speedDialView.refresh() }
+    }
+
+    @objc private func reloadTapped() {
+        if urlTextField.isFirstResponder {
+            urlTextField.text = ""
+            updateSuggestions()
+        } else {
+            webView.reload()
+        }
+    }
+
+    @objc private func urlTextChanged() {
+        updateSuggestions()
+    }
+
+    /// "Gợi ý & lịch sử" panel while typing: matches from watch
+    /// history + pinned shortcuts, tap to open.
+    private func updateSuggestions() {
+        let query = (urlTextField.text ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        suggestionStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        suggestionURLs = []
+        guard urlTextField.isFirstResponder, !query.isEmpty else {
+            suggestionPanel.isHidden = true
+            return
+        }
+        var matches: [(title: String, url: String, icon: String)] = []
+        for item in WatchHistoryManager.shared.allItems()
+        where item.title.lowercased().contains(query)
+            || item.url.lowercased().contains(query) {
+            matches.append((item.title, item.url, "clock"))
+        }
+        for item in SpeedDialManager.shared.items
+        where item.title.lowercased().contains(query)
+            || item.url.lowercased().contains(query) {
+            if !matches.contains(where: { $0.url == item.url }) {
+                matches.append((item.title, item.url, "bookmark"))
+            }
+        }
+        matches = Array(matches.prefix(5))
+        guard !matches.isEmpty else {
+            suggestionPanel.isHidden = true
+            return
+        }
+        let header = UILabel()
+        header.text = "GỢI Ý & LỊCH SỬ"
+        header.textColor = ThemeManager.secondaryText
+        header.font = .systemFont(ofSize: 11, weight: .semibold)
+        header.translatesAutoresizingMaskIntoConstraints = false
+        let headerRow = UIView()
+        headerRow.addSubview(header)
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: headerRow.topAnchor, constant: 10),
+            header.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor, constant: 14),
+            header.bottomAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: -6)
+        ])
+        suggestionStack.addArrangedSubview(headerRow)
+        for (index, match) in matches.enumerated() {
+            suggestionURLs.append(match.url)
+            let row = UIControl()
+            row.tag = index
+            row.addTarget(
+                self, action: #selector(suggestionTapped(_:)), for: .touchUpInside
+            )
+            let icon = UIImageView(image: UIImage(systemName: match.icon))
+            icon.tintColor = ThemeManager.secondaryText
+            icon.contentMode = .scaleAspectFit
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            let title = UILabel()
+            title.text = match.title
+            title.textColor = ThemeManager.primaryText
+            title.font = .systemFont(ofSize: 15, weight: .medium)
+            title.lineBreakMode = .byTruncatingTail
+            title.translatesAutoresizingMaskIntoConstraints = false
+            let subtitle = UILabel()
+            subtitle.text = match.url
+            subtitle.textColor = ThemeManager.secondaryText
+            subtitle.font = .systemFont(ofSize: 12)
+            subtitle.lineBreakMode = .byTruncatingTail
+            subtitle.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(icon)
+            row.addSubview(title)
+            row.addSubview(subtitle)
+            NSLayoutConstraint.activate([
+                row.heightAnchor.constraint(equalToConstant: 48),
+                icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+                icon.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 18),
+                icon.heightAnchor.constraint(equalToConstant: 18),
+                title.topAnchor.constraint(equalTo: row.topAnchor, constant: 7),
+                title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 12),
+                title.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+                subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
+                subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+                subtitle.trailingAnchor.constraint(equalTo: title.trailingAnchor)
+            ])
+            suggestionStack.addArrangedSubview(row)
+        }
+        suggestionPanel.isHidden = false
+        view.bringSubviewToFront(suggestionPanel)
+        view.bringSubviewToFront(addressContainer)
+    }
+
+    @objc private func suggestionTapped(_ sender: UIControl) {
+        guard suggestionURLs.indices.contains(sender.tag) else { return }
+        let url = suggestionURLs[sender.tag]
+        urlTextField.resignFirstResponder()
+        suggestionPanel.isHidden = true
+        if WatchHistoryManager.shared.item(for: url) != nil {
+            openHistoryURL(url)
+        } else {
+            hideSpeedDial()
+            cancelAutoPlayFromHistory()
+            webView.load(URLRequest(url: Self.normalizedURL(from: url)))
+        }
     }
 
     private func setupBlockedBanner() {
         blockedBanner.layer.cornerRadius = 16
         blockedBanner.clipsToBounds = true
         blockedBanner.layer.borderWidth = 0.8
-        blockedBanner.layer.borderColor = accentCyan.withAlphaComponent(0.6).cgColor
+        blockedBanner.layer.borderColor = ThemeManager.cardBorder.cgColor
         blockedBanner.alpha = 0
         blockedBanner.isHidden = true
         blockedBanner.translatesAutoresizingMaskIntoConstraints = false
         blockedBannerLabel.text = "Trang bị chặn sâu?"
-        blockedBannerLabel.textColor = .white
+        blockedBannerLabel.textColor = ThemeManager.primaryText
         blockedBannerLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         blockedBannerLabel.translatesAutoresizingMaskIntoConstraints = false
         blockedBannerButton.setTitle("Săn Proxy Free", for: .normal)
-        blockedBannerButton.setTitleColor(accentCyan, for: .normal)
+        blockedBannerButton.setTitleColor(ThemeManager.accent, for: .normal)
         blockedBannerButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
         blockedBannerButton.translatesAutoresizingMaskIntoConstraints = false
         blockedBannerButton.addTarget(self, action: #selector(blockedBannerTapped), for: .touchUpInside)
@@ -351,8 +591,16 @@ final class BrowserViewController: UIViewController {
     }
 
     private func configureBarButton(_ button: UIButton, symbol: String, action: Selector) {
-        button.setImage(UIImage(systemName: symbol), for: .normal)
-        button.tintColor = .white
+        button.setImage(
+            UIImage(
+                systemName: symbol,
+                withConfiguration: UIImage.SymbolConfiguration(
+                    pointSize: 18, weight: .medium
+                )
+            ),
+            for: .normal
+        )
+        button.tintColor = ThemeManager.primaryText
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
     }
@@ -361,13 +609,13 @@ final class BrowserViewController: UIViewController {
         historyToast.layer.cornerRadius = 18
         historyToast.clipsToBounds = true
         historyToast.layer.borderWidth = 0.8
-        historyToast.layer.borderColor = accentCyan.withAlphaComponent(0.6).cgColor
+        historyToast.layer.borderColor = ThemeManager.cardBorder.cgColor
         historyToast.alpha = 0
         historyToast.isHidden = true
         historyToast.isUserInteractionEnabled = false
         historyToast.translatesAutoresizingMaskIntoConstraints = false
         historyToastLabel.text = "Đang mở lại video..."
-        historyToastLabel.textColor = .white
+        historyToastLabel.textColor = ThemeManager.primaryText
         historyToastLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         historyToastLabel.translatesAutoresizingMaskIntoConstraints = false
         historyToast.contentView.addSubview(historyToastLabel)
@@ -459,7 +707,7 @@ final class BrowserViewController: UIViewController {
         pillBlur.layer.cornerRadius = 20
         pillBlur.clipsToBounds = true
         pillBlur.layer.borderWidth = 1.2
-        pillBlur.layer.borderColor = accentCyan.withAlphaComponent(0.85).cgColor
+        pillBlur.layer.borderColor = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 0.85).cgColor
         pillBlur.translatesAutoresizingMaskIntoConstraints = false
         floatingPlayerButton.insertSubview(pillBlur, at: 0)
         NSLayoutConstraint.activate([
@@ -490,6 +738,12 @@ final class BrowserViewController: UIViewController {
         speedDialView.onSelectHistory = { [weak self] item in
             self?.openHistoryURL(item.url)
         }
+        speedDialView.onSelectLastVisited = { [weak self] url in
+            guard let self else { return }
+            self.hideSpeedDial()
+            self.cancelAutoPlayFromHistory()
+            self.webView.load(URLRequest(url: Self.normalizedURL(from: url)))
+        }
         // Above the web view, below floating button / overlay / bars.
         view.insertSubview(speedDialView, aboveSubview: webView)
     }
@@ -519,7 +773,7 @@ final class BrowserViewController: UIViewController {
             navToolbar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             urlPill.topAnchor.constraint(
-                equalTo: addressContainer.contentView.topAnchor, constant: 10
+                equalTo: addressContainer.topAnchor, constant: 8
             ),
             urlPill.leadingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
@@ -527,17 +781,41 @@ final class BrowserViewController: UIViewController {
             urlPill.trailingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
             ),
-            urlPill.heightAnchor.constraint(equalToConstant: 36),
+            urlPill.heightAnchor.constraint(equalToConstant: 42),
             urlPill.bottomAnchor.constraint(
-                equalTo: addressContainer.contentView.bottomAnchor, constant: -10
+                equalTo: addressContainer.bottomAnchor, constant: -8
             ),
 
+            searchIcon.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor, constant: 14),
+            searchIcon.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
+            searchIcon.widthAnchor.constraint(equalToConstant: 16),
+            searchIcon.heightAnchor.constraint(equalToConstant: 16),
             urlTextField.topAnchor.constraint(equalTo: urlPill.topAnchor),
             urlTextField.bottomAnchor.constraint(equalTo: urlPill.bottomAnchor),
-            urlTextField.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor, constant: 14),
-            urlTextField.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor, constant: -8),
+            urlTextField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
+            urlTextField.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -4),
+            pinButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
+            pinButton.widthAnchor.constraint(equalToConstant: 34),
+            pinButton.heightAnchor.constraint(equalToConstant: 34),
+            pinButton.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor),
+            reloadButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
+            reloadButton.widthAnchor.constraint(equalToConstant: 34),
+            reloadButton.heightAnchor.constraint(equalToConstant: 34),
+            reloadButton.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor, constant: -6),
 
-            progressView.bottomAnchor.constraint(equalTo: addressContainer.contentView.bottomAnchor),
+            navHairline.topAnchor.constraint(equalTo: navToolbar.contentView.topAnchor),
+            navHairline.leadingAnchor.constraint(equalTo: navToolbar.leadingAnchor),
+            navHairline.trailingAnchor.constraint(equalTo: navToolbar.trailingAnchor),
+            navHairline.heightAnchor.constraint(equalToConstant: 0.5),
+
+            suggestionPanel.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
+            ),
+            suggestionPanel.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
+            ),
+
+            progressView.bottomAnchor.constraint(equalTo: addressContainer.bottomAnchor),
             progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
@@ -583,16 +861,32 @@ final class BrowserViewController: UIViewController {
             webView.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
-            floatingPlayerButton.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14)
+            floatingPlayerButton.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
+            suggestionPanel.topAnchor.constraint(
+                equalTo: addressContainer.bottomAnchor, constant: 8
+            )
         ]
-        // Bottom mode: address directly above the nav toolbar.
+        // Bottom mode: address above the nav toolbar normally, but the
+        // keyboard layout guide wins while typing (Safari behavior).
+        let keyboardConstraint = addressContainer.bottomAnchor.constraint(
+            lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -8
+        )
+        keyboardConstraint.priority = .required
+        let dockConstraint = addressContainer.bottomAnchor.constraint(
+            equalTo: navToolbar.topAnchor
+        )
+        dockConstraint.priority = .defaultHigh
         bottomModeConstraints = [
-            addressContainer.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
+            keyboardConstraint,
+            dockConstraint,
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             webView.bottomAnchor.constraint(equalTo: addressContainer.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
-            floatingPlayerButton.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14)
+            floatingPlayerButton.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
+            suggestionPanel.bottomAnchor.constraint(
+                equalTo: addressContainer.topAnchor, constant: -8
+            )
         ]
         theaterConstraints = [
             webView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -605,13 +899,10 @@ final class BrowserViewController: UIViewController {
         NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
         switch position {
         case .top:
-            addressContainer.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             NSLayoutConstraint.activate(topModeConstraints)
         case .bottom:
-            addressContainer.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
             NSLayoutConstraint.activate(bottomModeConstraints)
         }
-        navToolbar.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         if animated {
             UIView.animate(withDuration: 0.25) {
                 self.view.layoutIfNeeded()
@@ -720,18 +1011,18 @@ final class BrowserViewController: UIViewController {
         }
         let navigation = UINavigationController(rootViewController: settings)
         navigation.modalPresentationStyle = .pageSheet
-        navigation.navigationBar.backgroundColor = UIColor(
-            red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1
-        )
+        navigation.navigationBar.backgroundColor = ThemeManager.background
         present(navigation, animated: true)
     }
 
     private func updateShieldButton() {
         switch BypassManager.shared.mode {
         case .off:
-            shieldButton.tintColor = .white
+            shieldButton.tintColor = ThemeManager.primaryText
         case .dpi:
-            shieldButton.tintColor = accentCyan
+            shieldButton.tintColor = UIColor(
+                red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1
+            )
         case .autoProxy, .manualProxy:
             shieldButton.tintColor = UIColor(
                 red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1
@@ -804,6 +1095,9 @@ final class BrowserViewController: UIViewController {
         } else {
             WatchHistoryManager.shared.clearAll()
             URLCache.shared.removeAllCachedResponses()
+            UserDefaults.standard.removeObject(forKey: "last_visited_url")
+            UserDefaults.standard.removeObject(forKey: "last_visited_title")
+            speedDialView.refresh()
         }
         let store = webView.configuration.websiteDataStore
         store.removeData(
@@ -857,9 +1151,7 @@ final class BrowserViewController: UIViewController {
         }
         let navigation = UINavigationController(rootViewController: history)
         navigation.modalPresentationStyle = .pageSheet
-        navigation.navigationBar.backgroundColor = UIColor(
-            red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1
-        )
+        navigation.navigationBar.backgroundColor = ThemeManager.background
         present(navigation, animated: true)
     }
 
@@ -1139,7 +1431,7 @@ final class BrowserViewController: UIViewController {
         saveHistoryNow()
         didResumeCurrentSession = false
         isTheaterActive = false
-        view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
+        view.backgroundColor = ThemeManager.background
         OrientationManager.force(.portrait, on: self)
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
@@ -1156,6 +1448,20 @@ final class BrowserViewController: UIViewController {
 // MARK: - UITextFieldDelegate
 
 extension BrowserViewController: UITextFieldDelegate {
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        updatePillButtons()
+        updateSuggestions()
+        if AddressBarPosition.current == .bottom {
+            UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 0 }
+        }
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        suggestionPanel.isHidden = true
+        updatePillButtons()
+        UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 1 }
+    }
+
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         loadAddress(textField.text ?? "")
         textField.resignFirstResponder()
@@ -1175,6 +1481,11 @@ extension BrowserViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         progressView.isHidden = true
         updateNavigationButtons()
+        updatePillButtons()
+        if let url = webView.url?.absoluteString, url.hasPrefix("http") {
+            UserDefaults.standard.set(url, forKey: "last_visited_url")
+            UserDefaults.standard.set(webView.title ?? "", forKey: "last_visited_title")
+        }
         if hasDetectedVideo {
             scheduleAutoOpenFromHistory(event: "videoDetected", duration: lastDuration)
         }

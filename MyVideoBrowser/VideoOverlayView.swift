@@ -36,6 +36,7 @@ final class VideoOverlayView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        overrideUserInterfaceStyle = .dark
         backgroundColor = .clear
         isHidden = true
         controlsView.delegate = self

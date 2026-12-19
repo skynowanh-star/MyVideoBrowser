@@ -65,6 +65,13 @@ final class PlayerControlsView: UIView {
     private let longPressMenuButton = UIButton(type: .system)
     private let seekIntervalMenuButton = UIButton(type: .system)
     private let hudLabel = UILabel()
+    private let resumeBanner = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    )
+    private let resumeLabel = UILabel()
+    private let resumeRestartButton = UIButton(type: .system)
+    private var resumeRestartAction: (() -> Void)?
+    private var resumeHideWorkItem: DispatchWorkItem?
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
     private var loopGlass: UIVisualEffectView?
@@ -156,6 +163,7 @@ final class PlayerControlsView: UIView {
         updateMenuTitles()
         setSideMenuOpen(false, animated: false)
         unlockGlass?.isHidden = true
+        hideResumeBanner()
         // showControls() also (re)starts the 3-second auto-hide timer,
         // so controls always fade out after the player opens.
         showControls()
@@ -175,6 +183,36 @@ final class PlayerControlsView: UIView {
     func cancelAutoHide() {
         hideWorkItem?.cancel()
         hideWorkItem = nil
+    }
+
+    /// Glass resume banner above the bottom bar, auto-hides after 4s.
+    func showResumeBanner(seconds: Double, onRestart: @escaping () -> Void) {
+        resumeLabel.text = "Đã tiếp tục từ \(Self.formatTime(seconds))"
+        resumeRestartAction = onRestart
+        resumeHideWorkItem?.cancel()
+        resumeBanner.isHidden = false
+        UIView.animate(withDuration: 0.2) { self.resumeBanner.alpha = 1 }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.hideResumeBanner()
+        }
+        resumeHideWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: workItem)
+    }
+
+    func hideResumeBanner() {
+        resumeHideWorkItem?.cancel()
+        resumeHideWorkItem = nil
+        UIView.animate(withDuration: 0.2, animations: {
+            self.resumeBanner.alpha = 0
+        }, completion: { _ in
+            self.resumeBanner.isHidden = true
+        })
+    }
+
+    @objc private func resumeRestartTapped() {
+        hideResumeBanner()
+        resumeRestartAction?()
+        resumeRestartAction = nil
     }
 
     func update(currentTime: Double, duration: Double, paused: Bool, rate: Double) {
@@ -384,7 +422,40 @@ final class PlayerControlsView: UIView {
         hudLabel.alpha = 0
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        // Resume banner: glass pill above the bottom bar.
+        resumeBanner.layer.cornerRadius = 20
+        resumeBanner.clipsToBounds = true
+        resumeBanner.layer.borderWidth = 0.8
+        resumeBanner.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        resumeBanner.alpha = 0
+        resumeBanner.isHidden = true
+        resumeBanner.translatesAutoresizingMaskIntoConstraints = false
+        resumeLabel.textColor = .white
+        resumeLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        resumeLabel.translatesAutoresizingMaskIntoConstraints = false
+        resumeRestartButton.setTitle("Xem từ đầu", for: .normal)
+        resumeRestartButton.setTitleColor(
+            UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1),
+            for: .normal
+        )
+        resumeRestartButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        resumeRestartButton.translatesAutoresizingMaskIntoConstraints = false
+        resumeRestartButton.addTarget(self, action: #selector(resumeRestartTapped), for: .touchUpInside)
+        let resumeStack = UIStackView(arrangedSubviews: [resumeLabel, resumeRestartButton])
+        resumeStack.axis = .horizontal
+        resumeStack.alignment = .center
+        resumeStack.spacing = 14
+        resumeStack.translatesAutoresizingMaskIntoConstraints = false
+        resumeBanner.contentView.addSubview(resumeStack)
+        NSLayoutConstraint.activate([
+            resumeStack.topAnchor.constraint(equalTo: resumeBanner.contentView.topAnchor, constant: 10),
+            resumeStack.bottomAnchor.constraint(equalTo: resumeBanner.contentView.bottomAnchor, constant: -10),
+            resumeStack.leadingAnchor.constraint(equalTo: resumeBanner.contentView.leadingAnchor, constant: 16),
+            resumeStack.trailingAnchor.constraint(equalTo: resumeBanner.contentView.trailingAnchor, constant: -16)
+        ])
+
         addSubview(centerControlsStack)
+        addSubview(resumeBanner)
         addSubview(unlock)
         addSubview(sideMenuView)
         addSubview(hudLabel)
@@ -463,7 +534,12 @@ final class PlayerControlsView: UIView {
             hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
             hudLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
             hudLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            hudLabel.heightAnchor.constraint(equalToConstant: 44)
+            hudLabel.heightAnchor.constraint(equalToConstant: 44),
+
+            resumeBanner.centerXAnchor.constraint(equalTo: centerXAnchor),
+            resumeBanner.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -12),
+            resumeBanner.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            resumeBanner.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -12)
         ])
     }
 
@@ -1083,7 +1159,7 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
         // belongs to those controls — never turn it into
         // tap/double-tap/pan/long-press gestures (dragging the slider
         // must not become a seek swipe, and buttons must receive taps).
-        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) { return false }
+        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) || view.isDescendant(of: resumeBanner) { return false }
         return true
     }
 }

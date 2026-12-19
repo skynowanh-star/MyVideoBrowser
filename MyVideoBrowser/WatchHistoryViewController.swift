@@ -6,16 +6,16 @@ final class WatchHistoryViewController: UIViewController {
 
     var onSelectURL: ((String) -> Void)?
 
-    private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
+    private let accentCyan = ThemeManager.accent
     private let tableView = UITableView(frame: .zero, style: .plain)
     private var items: [WatchHistoryItem] = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
+        view.backgroundColor = ThemeManager.background
         title = "Lịch sử xem"
         navigationController?.navigationBar.titleTextAttributes = [.foregroundColor: UIColor.white]
-        navigationController?.navigationBar.tintColor = .white
+        navigationController?.navigationBar.tintColor = ThemeManager.primaryText
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "Xóa hết",
             style: .plain,
@@ -139,17 +139,17 @@ private final class HistoryCell: UITableViewCell {
         contentView.backgroundColor = .clear
         selectionStyle = .default
 
-        titleLabel.textColor = .white
+        titleLabel.textColor = ThemeManager.primaryText
         titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
         titleLabel.numberOfLines = 2
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        detailLabel.textColor = UIColor.white.withAlphaComponent(0.55)
+        detailLabel.textColor = ThemeManager.secondaryText
         detailLabel.font = .systemFont(ofSize: 12, weight: .regular)
         detailLabel.numberOfLines = 1
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        progressView.trackTintColor = UIColor.white.withAlphaComponent(0.15)
+        progressView.trackTintColor = ThemeManager.separator
         progressView.translatesAutoresizingMaskIntoConstraints = false
 
         contentView.addSubview(titleLabel)

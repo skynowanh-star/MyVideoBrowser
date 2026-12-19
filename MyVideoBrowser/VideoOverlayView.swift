@@ -58,6 +58,7 @@ final class VideoOverlayView: UIView {
 
     func hide() {
         controlsView.cancelAutoHide()
+        controlsView.cancelSleepTimer()
         isHidden = true
     }
 

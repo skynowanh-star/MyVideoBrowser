@@ -78,6 +78,15 @@ final class BrowserViewController: UIViewController {
     private var failedNativeHosts: Set<String> = []
     private var lastHistorySaveTime: CFTimeInterval = 0
     private var didResumeCurrentSession = false
+    /// One-tap history reopen: after loading a history URL, the first
+    /// real video detection auto-opens the player and resumes.
+    private var shouldAutoPlayFromHistory = false
+    private var autoPlayTimeoutTask: DispatchWorkItem?
+    private var autoPlayOpenTask: DispatchWorkItem?
+    private let historyToast = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    )
+    private let historyToastLabel = UILabel()
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         OrientationManager.lockMask
@@ -95,6 +104,7 @@ final class BrowserViewController: UIViewController {
         configureAudioSession()
         setupWebView()
         setupGlassBrowserUI()
+        setupHistoryToast()
         setupFloatingButton()
         setupOverlay()
         layoutViews()
@@ -266,6 +276,86 @@ final class BrowserViewController: UIViewController {
         button.addTarget(self, action: action, for: .touchUpInside)
     }
 
+    private func setupHistoryToast() {
+        historyToast.layer.cornerRadius = 18
+        historyToast.clipsToBounds = true
+        historyToast.layer.borderWidth = 0.8
+        historyToast.layer.borderColor = accentCyan.withAlphaComponent(0.6).cgColor
+        historyToast.alpha = 0
+        historyToast.isHidden = true
+        historyToast.isUserInteractionEnabled = false
+        historyToast.translatesAutoresizingMaskIntoConstraints = false
+        historyToastLabel.text = "Đang mở lại video..."
+        historyToastLabel.textColor = .white
+        historyToastLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        historyToastLabel.translatesAutoresizingMaskIntoConstraints = false
+        historyToast.contentView.addSubview(historyToastLabel)
+        NSLayoutConstraint.activate([
+            historyToastLabel.topAnchor.constraint(
+                equalTo: historyToast.contentView.topAnchor, constant: 9
+            ),
+            historyToastLabel.bottomAnchor.constraint(
+                equalTo: historyToast.contentView.bottomAnchor, constant: -9
+            ),
+            historyToastLabel.leadingAnchor.constraint(
+                equalTo: historyToast.contentView.leadingAnchor, constant: 16
+            ),
+            historyToastLabel.trailingAnchor.constraint(
+                equalTo: historyToast.contentView.trailingAnchor, constant: -16
+            )
+        ])
+        view.addSubview(historyToast)
+    }
+
+    private func showHistoryToast() {
+        historyToast.isHidden = false
+        UIView.animate(withDuration: 0.2) { self.historyToast.alpha = 1 }
+    }
+
+    private func hideHistoryToast() {
+        UIView.animate(withDuration: 0.2, animations: {
+            self.historyToast.alpha = 0
+        }, completion: { _ in
+            self.historyToast.isHidden = true
+        })
+    }
+
+    /// Cancels a pending history auto-open (timeout, manual navigation,
+    /// or after it already fired).
+    private func cancelAutoPlayFromHistory() {
+        shouldAutoPlayFromHistory = false
+        autoPlayTimeoutTask?.cancel()
+        autoPlayTimeoutTask = nil
+        autoPlayOpenTask?.cancel()
+        autoPlayOpenTask = nil
+        hideHistoryToast()
+    }
+
+    /// A real video was detected while reopening from history: open the
+    /// player exactly like tapping the floating button. A short delay
+    /// lets the stream sniffer report a clean .m3u8/.mp4 first so the
+    /// native player wins over Theater when possible.
+    private func scheduleAutoOpenFromHistory(event: String, duration: Double) {
+        guard shouldAutoPlayFromHistory,
+              !isTheaterActive, !isNativePlayerPresented else { return }
+        let triggerEvents: Set<String> = [
+            "videoDetected", "streamDetected", "loadedmetadata", "play"
+        ]
+        guard triggerEvents.contains(event) else { return }
+        // Known-short media is an ad/preview: keep waiting for the film.
+        if duration > 0, duration <= 30 { return }
+        guard autoPlayOpenTask == nil else { return }
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.shouldAutoPlayFromHistory,
+                  !self.isTheaterActive, !self.isNativePlayerPresented
+            else { return }
+            self.cancelAutoPlayFromHistory()
+            self.floatingPlayerTapped(autoPlay: true)
+        }
+        autoPlayOpenTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: task)
+    }
+
     private func setupFloatingButton() {
         var configuration = UIButton.Configuration.plain()
         configuration.title = "▶ Trình phát"
@@ -362,6 +452,11 @@ final class BrowserViewController: UIViewController {
                 equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4
             ),
 
+            historyToast.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            historyToast.bottomAnchor.constraint(
+                equalTo: bottomGlassBar.topAnchor, constant: -14
+            ),
+
             floatingPlayerButton.trailingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14
             ),
@@ -384,6 +479,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func loadAddress(_ rawText: String) {
+        cancelAutoPlayFromHistory()
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let url = Self.normalizedURL(from: text)
@@ -422,25 +518,57 @@ final class BrowserViewController: UIViewController {
     }
 
     @objc private func backTapped() {
+        cancelAutoPlayFromHistory()
         if webView.canGoBack { webView.goBack() }
     }
 
     @objc private func forwardTapped() {
+        cancelAutoPlayFromHistory()
         if webView.canGoForward { webView.goForward() }
     }
 
     @objc private func reloadTapped() {
+        cancelAutoPlayFromHistory()
         webView.reload()
     }
 
     @objc private func homeTapped() {
+        cancelAutoPlayFromHistory()
         loadHome()
     }
 
     @objc private func historyTapped() {
         let history = WatchHistoryViewController()
-        history.onSelectURL = { [weak self] url in
-            self?.webView.load(URLRequest(url: url))
+        history.onSelectURL = { [weak self] urlString in
+            guard let self else { return }
+            let encoded = urlString.addingPercentEncoding(
+                withAllowedCharacters: .urlFragmentAllowed
+            ) ?? urlString
+            guard let url = URL(string: urlString) ?? URL(string: encoded)
+            else { return }
+            self.urlTextField.text = url.absoluteString
+            // Clear stale video/stream state so the next player open
+            // re-detects the stream and resumes from WatchHistory.
+            self.resetVideoState()
+            self.didResumeCurrentSession = false
+            // One tap: when the page reports a real video, auto-open
+            // the player and resume. Timeout guards against a broken
+            // page or the user wandering off to another page.
+            self.shouldAutoPlayFromHistory = true
+            self.autoPlayTimeoutTask?.cancel()
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.cancelAutoPlayFromHistory()
+            }
+            self.autoPlayTimeoutTask = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+            self.showHistoryToast()
+            self.webView.stopLoading()
+            // Force a fresh load even when the URL matches the page
+            // already open (tapping the current episode in history).
+            self.webView.load(URLRequest(
+                url: url,
+                cachePolicy: .reloadIgnoringLocalCacheData
+            ))
         }
         let navigation = UINavigationController(rootViewController: history)
         navigation.modalPresentationStyle = .pageSheet
@@ -521,11 +649,15 @@ final class BrowserViewController: UIViewController {
     // MARK: - Opening the dedicated player (hybrid)
 
     @objc private func floatingPlayerTapped() {
+        floatingPlayerTapped(autoPlay: false)
+    }
+
+    private func floatingPlayerTapped(autoPlay: Bool) {
         if let streamURL = detectedStreamURL,
            !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
             openNativePlayer(streamURL: streamURL)
         } else {
-            enterTheaterFallback()
+            enterTheaterFallback(autoPlay: autoPlay)
         }
     }
 
@@ -652,7 +784,7 @@ final class BrowserViewController: UIViewController {
     /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
     /// theater: hide browser chrome, stretch the iframe (main frame) and
     /// the video inside it (video frame), show the native overlay controls.
-    private func enterTheaterFallback(resume: Bool = true) {
+    private func enterTheaterFallback(resume: Bool = true, autoPlay: Bool = false) {
         isTheaterActive = true
         // Black backdrop + web view cover the ENTIRE screen (topAnchor to
         // bottomAnchor, no safe-area gap) so the website header cannot
@@ -687,14 +819,28 @@ final class BrowserViewController: UIViewController {
         overlayView.show()
         if resume, let position = resumePosition() {
             didResumeCurrentSession = true
+            // Seek + play in the video frame (muted retry inside JS if
+            // the browser blocks unmuted autoplay), then move the
+            // native slider/labels immediately instead of waiting for
+            // the next 500ms sync tick.
             evaluateInVideoFrame(
-                "window.__playerControl && window.__playerControl.seekTo(\(position));"
+                "window.__playerControl && window.__playerControl.resumeAt(\(position));"
+            )
+            overlayView.update(
+                currentTime: position,
+                duration: lastDuration,
+                paused: false,
+                rate: lastRate
             )
             overlayView.showResumeBanner(seconds: position) { [weak self] in
                 self?.evaluateInVideoFrame(
                     "window.__playerControl && window.__playerControl.seekTo(0);"
                 )
             }
+        } else if autoPlay {
+            evaluateInVideoFrame(
+                "window.__playerControl && window.__playerControl.resumeAt(-1);"
+            )
         }
     }
 
@@ -739,6 +885,9 @@ extension BrowserViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         progressView.isHidden = true
         updateNavigationButtons()
+        if hasDetectedVideo {
+            scheduleAutoOpenFromHistory(event: "videoDetected", duration: lastDuration)
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -865,6 +1014,7 @@ extension BrowserViewController: WKScriptMessageHandler {
         if event == "ended" {
             isVideoPlaying = false
         }
+        scheduleAutoOpenFromHistory(event: event, duration: duration)
         updateFloatingButtonVisibility()
     }
 

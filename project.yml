@@ -23,7 +23,7 @@ targets:
     info:
       path: MyVideoBrowser/Info.plist
       properties:
-        CFBundleDisplayName: MyVideoBrowser
+        CFBundleDisplayName: KinoX
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

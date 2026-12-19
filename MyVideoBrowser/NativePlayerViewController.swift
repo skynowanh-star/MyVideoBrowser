@@ -322,7 +322,14 @@ final class NativePlayerViewController: UIViewController {
         guard !didSeekToStartTime, startTime > 1 else { return }
         didSeekToStartTime = true
         let target = CMTime(seconds: startTime, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        // Resume must actually play once the seek lands, not sit paused
+        // on the saved frame.
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            guard let self, finished, !self.isClosing else { return }
+            self.player.play()
+            self.player.rate = self.desiredRate
+            self.updatePlayPauseButton()
+        }
     }
 
     // MARK: - Controls setup

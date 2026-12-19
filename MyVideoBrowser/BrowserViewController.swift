@@ -44,7 +44,11 @@ final class BrowserViewController: UIViewController {
     /// command must be evaluated in this frame or it silently does nothing.
     private var activeVideoFrame: WKFrameInfo?
     private var detectedStreamURL: URL?
+    /// document.referrer of the video frame (usually the parent film page).
     private var streamReferrer: String?
+    /// window.location.href of the frame that owns the video (the player
+    /// iframe URL). Preferred as the primary Referer for the CDN.
+    private var streamFrameURL: String?
     private var streamUserAgent: String?
     private var lastCurrentTime: Double = 0
     private var lastDuration: Double = 0
@@ -296,6 +300,7 @@ final class BrowserViewController: UIViewController {
         activeVideoFrame = nil
         detectedStreamURL = nil
         streamReferrer = nil
+        streamFrameURL = nil
         streamUserAgent = nil
         lastCurrentTime = 0
         lastDuration = 0
@@ -344,6 +349,16 @@ final class BrowserViewController: UIViewController {
         }
     }
 
+    /// JSON-encodes a string into a safe JavaScript string literal.
+    static func javaScriptStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let json = String(data: data, encoding: .utf8),
+              json.count >= 2 else {
+            return "\"\""
+        }
+        return String(json.dropFirst().dropLast())
+    }
+
     // MARK: - Opening the dedicated player (hybrid)
 
     @objc private func floatingPlayerTapped() {
@@ -360,32 +375,51 @@ final class BrowserViewController: UIViewController {
         // double up with the native player.
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
 
-        let referrer = streamReferrer ?? webView.url?.absoluteString
+        // Primary Referer: the player iframe URL itself (most film CDNs
+        // check the embedded player's domain). Retry Referer: the parent
+        // page (document.referrer of the video frame, else the main URL).
+        let primaryReferer = streamFrameURL
+            ?? activeVideoFrame?.request.url?.absoluteString
+        var fallbackReferer = streamReferrer
+        if fallbackReferer == nil || fallbackReferer?.isEmpty == true {
+            fallbackReferer = webView.url?.absoluteString
+        }
+        if fallbackReferer == primaryReferer {
+            fallbackReferer = webView.url?.absoluteString
+            if fallbackReferer == primaryReferer { fallbackReferer = nil }
+        }
         let userAgent = streamUserAgent
         let startTime = lastCurrentTime
         let rate = lastRate
+        let parentURL = webView.url?.absoluteString
 
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self else { return }
-            var headers: [String: String] = [:]
-            if let userAgent, !userAgent.isEmpty {
-                headers["User-Agent"] = userAgent
-            }
-            if let referrer, !referrer.isEmpty {
-                headers["Referer"] = referrer
-            }
+            // Cookies only for stream host + iframe host + parent host.
             let cookieHeader = Self.cookieHeader(
                 from: cookies,
                 streamURL: streamURL,
-                referrer: referrer
+                referrers: [primaryReferer, fallbackReferer, parentURL]
             )
-            if !cookieHeader.isEmpty {
-                headers["Cookie"] = cookieHeader
+
+            func makeHeaders(referer: String?) -> [String: String] {
+                var headers: [String: String] = [:]
+                if let userAgent, !userAgent.isEmpty {
+                    headers["User-Agent"] = userAgent
+                }
+                if let referer, !referer.isEmpty {
+                    headers["Referer"] = referer
+                }
+                if !cookieHeader.isEmpty {
+                    headers["Cookie"] = cookieHeader
+                }
+                return headers
             }
 
             let player = NativePlayerViewController(
                 streamURL: streamURL,
-                httpHeaders: headers,
+                httpHeaders: makeHeaders(referer: primaryReferer),
+                fallbackHTTPHeaders: fallbackReferer.map { makeHeaders(referer: $0) },
                 startTime: startTime,
                 rate: rate
             )
@@ -396,17 +430,34 @@ final class BrowserViewController: UIViewController {
                     "window.__playerControl && window.__playerControl.seekTo(\(position));"
                 )
             }
+            player.onFailureFallback = { [weak self] position in
+                // Both Referer attempts failed: switch to web Theater Mode
+                // and resume the web video instead of a black screen.
+                guard let self else { return }
+                self.enterTheaterFallback()
+                if position > 0 {
+                    self.evaluateInVideoFrame(
+                        "window.__playerControl && window.__playerControl.seekTo(\(position));"
+                    )
+                }
+                self.evaluateInVideoFrame(
+                    "window.__playerControl && window.__playerControl.play();"
+                )
+            }
             self.present(player, animated: true)
         }
     }
 
-    /// Builds a `Cookie` header from cookies matching the stream host or the
-    /// referring page host, formatted as `name=value; name2=value2`.
-    static func cookieHeader(from cookies: [HTTPCookie], streamURL: URL, referrer: String?) -> String {
+    /// Builds a `Cookie` header from cookies matching only the stream
+    /// host, the player iframe host and the parent page host (never the
+    /// whole webview cookie jar), formatted `name=value; name2=value2`.
+    static func cookieHeader(from cookies: [HTTPCookie], streamURL: URL, referrers: [String?]) -> String {
         var hosts: [String] = []
         if let host = streamURL.host { hosts.append(host.lowercased()) }
-        if let referrer, let host = URL(string: referrer)?.host {
-            hosts.append(host.lowercased())
+        for referrer in referrers {
+            if let referrer, let host = URL(string: referrer)?.host {
+                hosts.append(host.lowercased())
+            }
         }
         let matching = cookies.filter { cookie in
             let domain = cookie.domain.lowercased()
@@ -432,7 +483,17 @@ final class BrowserViewController: UIViewController {
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
 
-        evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(true);")
+        // Order matters: install the main-frame postMessage listener
+        // first, then tell the video frame to announce itself so the
+        // main frame can match iframe.contentWindow === event.source.
+        let expectedFrameURL = activeVideoFrame?.request.url?.absoluteString ?? streamFrameURL ?? ""
+        let expectedLiteral = Self.javaScriptStringLiteral(expectedFrameURL)
+        evaluateInMainFrame(
+            "window.__playerControl && window.__playerControl.enterIframeTheater(true, \(expectedLiteral));"
+        )
+        evaluateInVideoFrame(
+            "window.__playerControl && window.__playerControl.announceVideoIframe();"
+        )
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
         overlayView.show()
     }
@@ -546,8 +607,11 @@ extension BrowserViewController: WKScriptMessageHandler {
         }
         if let referrer = body["referrer"] as? String, !referrer.isEmpty {
             streamReferrer = referrer
+        }
+        if let frameURL = body["frameURL"] as? String, !frameURL.isEmpty {
+            streamFrameURL = frameURL
         } else if let pageURL = body["pageURL"] as? String, !pageURL.isEmpty {
-            streamReferrer = pageURL
+            streamFrameURL = pageURL
         }
         if let userAgent = body["userAgent"] as? String, !userAgent.isEmpty {
             streamUserAgent = userAgent

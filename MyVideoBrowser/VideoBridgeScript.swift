@@ -56,16 +56,16 @@ enum VideoBridgeScript {
         var savedIframeState = null;
         var lastTimeUpdateSentAt = 0;
         var lastStreamURL = '';
-        // Priority: 3 = video.currentSrc, 2 = XHR/fetch, 1 = performance.
-        // A lower-priority source must never overwrite a better link.
-        var lastStreamPriority = 0;
+        // Priority: 1 = video.currentSrc, 2 = XHR/fetch, 3 = performance.
+        // Lower number wins; a worse source never overwrites a better link.
+        var lastStreamPriority = 999;
         var reportedStreamURLs = {};
 
         function isCleanStreamURL(url) {
             if (!url || typeof url !== 'string') { return false; }
             if (url.indexOf('blob:') === 0) { return false; }
             if (!/\.(m3u8|mp4)(\?|#|$)/i.test(url)) { return false; }
-            return !/(doubleclick|googlesyndication|google-analytics|googletagmanager|adservice|taboola|outbrain|prebid|\/ads?\/|analytics)/i.test(url);
+            return !/(doubleclick|googlesyndication|google-analytics|googletagmanager|adservice|taboola|outbrain|prebid|\/ads?\/|analytics|favicon)/i.test(url);
         }
 
         function absoluteURL(url) {
@@ -104,7 +104,7 @@ enum VideoBridgeScript {
             var src = video.currentSrc || video.src || '';
             if (isCleanStreamURL(src)) {
                 lastStreamURL = absoluteURL(src);
-                lastStreamPriority = 3;
+                lastStreamPriority = 1;
             }
             post(basePayload(eventName, video));
         }
@@ -114,7 +114,7 @@ enum VideoBridgeScript {
             var url = absoluteURL(rawURL);
             if (!isCleanStreamURL(url)) { return; }
             var level = priority || 2;
-            if (lastStreamURL && level < lastStreamPriority) { return; }
+            if (lastStreamURL && level > lastStreamPriority) { return; }
             if (reportedStreamURLs[url] && url === lastStreamURL) { return; }
             reportedStreamURLs[url] = true;
             lastStreamURL = url;
@@ -160,7 +160,7 @@ enum VideoBridgeScript {
                 for (var i = 0; i < entries.length; i++) {
                     var name = entries[i].name || '';
                     if (/\.(m3u8|mp4)(\?|#|$)/i.test(name)) {
-                        reportStream(name, 1);
+                        reportStream(name, 3);
                     }
                 }
             } catch (e) {}
@@ -426,16 +426,96 @@ enum VideoBridgeScript {
             }
         }
 
-        function stretchIframe(iframe) {
+        // Mẫu bắt buộc: state lưu trên window.__myBrowserTheaterState,
+        // tuyệt đối không di chuyển iframe trong DOM.
+        function enterIframeTheater(iframe) {
             cancelIframeFind();
-            if (iframeTheaterEnabled) { return; }
+            if (iframeTheaterEnabled || window.__myBrowserTheaterState) { return; }
             iframeTheaterEnabled = true;
-            // NEVER reparent the iframe: WebKit reloads it, killing the
-            // playing session and Swift's WKFrameInfo.
-            savedIframeState = {
-                element: iframe,
-                savedStyles: applyTheaterLayout(iframe)
+            var state = {
+                iframe: iframe,
+                iframeStyle: iframe.getAttribute('style'),
+                ancestors: [],
+                hiddenSiblings: [],
+                htmlStyle: document.documentElement.getAttribute('style'),
+                bodyStyle: document.body ? document.body.getAttribute('style') : null
             };
+            window.__myBrowserTheaterState = state;
+            var ancestor = iframe.parentElement;
+            while (ancestor && ancestor !== document.documentElement) {
+                state.ancestors.push({
+                    element: ancestor,
+                    style: ancestor.getAttribute('style')
+                });
+                ancestor.style.setProperty('transform', 'none', 'important');
+                ancestor.style.setProperty('filter', 'none', 'important');
+                ancestor.style.setProperty('perspective', 'none', 'important');
+                ancestor.style.setProperty('contain', 'none', 'important');
+                ancestor.style.setProperty('overflow', 'visible', 'important');
+                ancestor.style.setProperty('z-index', 'auto', 'important');
+                if (ancestor === document.body) { break; }
+                ancestor = ancestor.parentElement;
+            }
+            if (document.body) {
+                var children = document.body.children;
+                for (var i = 0; i < children.length; i++) {
+                    var child = children[i];
+                    if (child !== iframe && !child.contains(iframe)) {
+                        state.hiddenSiblings.push({
+                            element: child,
+                            display: child.style.display
+                        });
+                        child.style.setProperty('display', 'none', 'important');
+                    }
+                }
+            }
+            document.documentElement.style.setProperty('overflow', 'hidden', 'important');
+            document.documentElement.style.setProperty('background', '#000', 'important');
+            if (document.body) {
+                document.body.style.setProperty('overflow', 'hidden', 'important');
+                document.body.style.setProperty('background', '#000', 'important');
+            }
+            iframe.style.cssText += ';position:fixed !important;inset:0 !important;' +
+                'width:100vw !important;height:100vh !important;' +
+                'max-width:none !important;max-height:none !important;' +
+                'margin:0 !important;padding:0 !important;border:0 !important;' +
+                'z-index:2147483647 !important;background:#000 !important;';
+            savedIframeState = state;
+        }
+
+        function exitIframeTheater() {
+            var state = window.__myBrowserTheaterState;
+            iframeTheaterEnabled = false;
+            if (!state) { savedIframeState = null; return; }
+            if (state.iframeStyle === null) {
+                state.iframe.removeAttribute('style');
+            } else {
+                state.iframe.setAttribute('style', state.iframeStyle);
+            }
+            state.ancestors.forEach(function (item) {
+                if (item.style === null) {
+                    item.element.removeAttribute('style');
+                } else {
+                    item.element.setAttribute('style', item.style);
+                }
+            });
+            state.hiddenSiblings.forEach(function (item) {
+                item.element.style.display = item.display;
+            });
+            if (state.htmlStyle === null) {
+                document.documentElement.removeAttribute('style');
+            } else {
+                document.documentElement.setAttribute('style', state.htmlStyle);
+            }
+            if (document.body) {
+                if (state.bodyStyle === null) {
+                    document.body.removeAttribute('style');
+                } else {
+                    document.body.setAttribute('style', state.bodyStyle);
+                }
+            }
+            window.__myBrowserTheaterState = null;
+            savedIframeState = null;
         }
 
         // Theater from the main frame: stretch the player <iframe> itself to
@@ -450,7 +530,7 @@ enum VideoBridgeScript {
         // contentWindow === event.source is the one containing the video.
         // If that does not arrive in time, fall back to matching the frame
         // request URL Swift passed in, and only then to the largest iframe.
-        function enterIframeTheater(enable, expectedFrameURL) {
+        function setIframeTheater(enable, expectedFrameURL) {
             if (enable) {
                 if (iframeTheaterEnabled || iframeFindListener) { return; }
                 if (document.querySelectorAll('iframe').length === 0) {
@@ -465,7 +545,7 @@ enum VideoBridgeScript {
                     var iframes = document.querySelectorAll('iframe');
                     for (var i = 0; i < iframes.length; i++) {
                         if (iframes[i].contentWindow === event.source) {
-                            stretchIframe(iframes[i]);
+                            enterIframeTheater(iframes[i]);
                             return;
                         }
                     }
@@ -474,7 +554,7 @@ enum VideoBridgeScript {
                 iframeFindTimer = setTimeout(function () {
                     var iframe = iframeMatchingURL(expectedFrameURL) || largestIframe();
                     if (iframe) {
-                        stretchIframe(iframe);
+                        enterIframeTheater(iframe);
                     } else {
                         cancelIframeFind();
                         enterVideoTheater(true);
@@ -486,13 +566,7 @@ enum VideoBridgeScript {
                     enterVideoTheater(false);
                     return;
                 }
-                iframeTheaterEnabled = false;
-                if (savedIframeState) {
-                    if (savedIframeState.savedStyles) {
-                        restoreSavedStyles(savedIframeState.savedStyles);
-                    }
-                    savedIframeState = null;
-                }
+                exitIframeTheater();
             }
         }
 
@@ -550,7 +624,8 @@ enum VideoBridgeScript {
                 send('ratechange', video);
             },
             enterTheaterMode: enterVideoTheater,
-            enterIframeTheater: enterIframeTheater,
+            enterIframeTheater: setIframeTheater,
+            setIframeTheater: setIframeTheater,
             announceVideoIframe: announceVideoIframe
         };
     })();

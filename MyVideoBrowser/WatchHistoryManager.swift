@@ -27,10 +27,15 @@ final class WatchHistoryManager {
     static func normalized(_ urlString: String) -> String {
         guard var components = URLComponents(string: urlString) else { return urlString }
         components.fragment = nil
-        // m.youtube.com and www.youtube.com are the same video page;
-        // canonicalize so history never keeps two rows for one video.
-        if components.host?.lowercased() == "m.youtube.com" {
-            components.host = "www.youtube.com"
+        // Canonicalize to the mobile host so one video never keeps two
+        // history rows (www/m YouTube, www/web/m Facebook).
+        switch components.host?.lowercased() {
+        case "www.youtube.com":
+            components.host = "m.youtube.com"
+        case "www.facebook.com", "web.facebook.com":
+            components.host = "m.facebook.com"
+        default:
+            break
         }
         return components.string ?? urlString
     }
@@ -75,6 +80,12 @@ final class WatchHistoryManager {
 
     func clearAll() {
         items = []
+        persist()
+    }
+
+    /// Removes entries updated at/after `date` (privacy range clear).
+    func clear(since date: Date) {
+        items.removeAll { $0.updatedAt >= date }
         persist()
     }
 

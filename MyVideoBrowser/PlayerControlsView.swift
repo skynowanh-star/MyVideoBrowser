@@ -44,6 +44,8 @@ final class PlayerControlsView: UIView {
     private let centerPlayPauseButton = UIButton(type: .system)
     private let centerForwardButton = UIButton(type: .system)
     private let hudLabel = UILabel()
+    private let toastLabel = UILabel()
+    private var toastHideWorkItem: DispatchWorkItem?
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
     private let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -92,14 +94,33 @@ final class PlayerControlsView: UIView {
 
     /// Call when the player screen appears: unlock and show the bars.
     func resetForPresentation() {
+        cancelSleepTimer()
         isLocked = false
         unlockButton.isHidden = true
         showControls()
     }
 
     /// Small diagnostic toast shown for 2 seconds when the player opens.
+    /// Sits ABOVE the center button cluster so it never covers Play.
     func showToast(_ text: String) {
-        showHUD(text, duration: 2)
+        toastLabel.text = text
+        toastHideWorkItem?.cancel()
+        UIView.animate(withDuration: 0.15) { self.toastLabel.alpha = 1 }
+        let workItem = DispatchWorkItem { [weak self] in
+            UIView.animate(withDuration: 0.25) { self?.toastLabel.alpha = 0 }
+        }
+        toastHideWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: workItem)
+    }
+
+    /// Cancels the sleep timer. Called when leaving the player (Native
+    /// close/failure, Theater exit) so a later episode is not paused
+    /// unexpectedly by a timer set in a previous session.
+    func cancelSleepTimer() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepMinutes = 0
+        sleepButton.tintColor = .white
     }
 
     func cancelAutoHide() {
@@ -210,6 +231,18 @@ final class PlayerControlsView: UIView {
         hudLabel.alpha = 0
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        toastLabel.textColor = .white
+        toastLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        toastLabel.textAlignment = .center
+        toastLabel.numberOfLines = 2
+        toastLabel.adjustsFontSizeToFitWidth = true
+        toastLabel.minimumScaleFactor = 0.7
+        toastLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        toastLabel.layer.cornerRadius = 10
+        toastLabel.layer.masksToBounds = true
+        toastLabel.alpha = 0
+        toastLabel.translatesAutoresizingMaskIntoConstraints = false
+
         topBar.addSubview(closeButton)
         topBar.addSubview(titleLabel)
         topBar.addSubview(topRightStack)
@@ -221,6 +254,7 @@ final class PlayerControlsView: UIView {
         addSubview(centerControlsStack)
         addSubview(unlockButton)
         addSubview(hudLabel)
+        addSubview(toastLabel)
 
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: topAnchor),
@@ -289,7 +323,14 @@ final class PlayerControlsView: UIView {
             hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
             hudLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
             hudLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            hudLabel.heightAnchor.constraint(equalToConstant: 44)
+            hudLabel.heightAnchor.constraint(equalToConstant: 44),
+
+            toastLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            toastLabel.bottomAnchor.constraint(equalTo: centerControlsStack.topAnchor, constant: -16),
+            toastLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            toastLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            toastLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            toastLabel.heightAnchor.constraint(equalToConstant: 44)
         ])
     }
 

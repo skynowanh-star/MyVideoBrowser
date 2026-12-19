@@ -7,6 +7,8 @@ protocol VideoOverlayViewDelegate: AnyObject {
     func overlay(_ overlay: VideoOverlayView, didChangeRate rate: Double)
     func overlayDidTapExit(_ overlay: VideoOverlayView)
     func overlayDidTapRotate(_ overlay: VideoOverlayView)
+    func overlayDidTapPiP(_ overlay: VideoOverlayView)
+    func overlay(_ overlay: VideoOverlayView, didToggleFill isFill: Bool)
     func overlaySleepTimerDidFire(_ overlay: VideoOverlayView)
 }
 
@@ -15,8 +17,8 @@ protocol VideoOverlayViewDelegate: AnyObject {
 /// The web page renders the video underneath; this view hosts the shared
 /// `PlayerControlsView` chrome (gradient bars, gestures, HUD, lock) and
 /// forwards its actions to the browser, which evaluates them in the
-/// frame that owns the `<video>`. PiP is AVPlayer-only, so the PiP
-/// button stays hidden here.
+/// frame that owns the `<video>`. PiP and Fit/Fill are shown here too:
+/// they drive the web `<video>` via JS in its own frame.
 final class VideoOverlayView: UIView {
 
     weak var delegate: VideoOverlayViewDelegate?
@@ -28,7 +30,7 @@ final class VideoOverlayView: UIView {
         backgroundColor = .clear
         isHidden = true
         controlsView.delegate = self
-        controlsView.setPiPButtonVisible(false)
+        controlsView.setPiPButtonVisible(true)
         controlsView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(controlsView)
         NSLayoutConstraint.activate([
@@ -48,12 +50,9 @@ final class VideoOverlayView: UIView {
         controlsView.setTitle(title)
     }
 
-    func show(toast: String? = nil) {
+    func show() {
         isHidden = false
         controlsView.resetForPresentation()
-        if let toast {
-            controlsView.showToast(toast)
-        }
     }
 
     func hide() {
@@ -100,7 +99,11 @@ extension VideoOverlayView: PlayerControlsViewDelegate {
     }
 
     func playerControlsDidTapPiP(_ controls: PlayerControlsView) {
-        // PiP button is hidden in Theater mode; nothing to do.
+        delegate?.overlayDidTapPiP(self)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didToggleFill isFill: Bool) {
+        delegate?.overlay(self, didToggleFill: isFill)
     }
 
     func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView) {

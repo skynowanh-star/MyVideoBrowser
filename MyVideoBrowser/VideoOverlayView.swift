@@ -7,6 +7,7 @@ protocol VideoOverlayViewDelegate: AnyObject {
     func overlay(_ overlay: VideoOverlayView, didChangeRate rate: Double)
     func overlayDidTapExit(_ overlay: VideoOverlayView)
     func overlayDidTapRotate(_ overlay: VideoOverlayView)
+    func overlaySleepTimerDidFire(_ overlay: VideoOverlayView)
 }
 
 /// Native control layer shown above the web video in Theater mode.
@@ -47,9 +48,12 @@ final class VideoOverlayView: UIView {
         controlsView.setTitle(title)
     }
 
-    func show() {
+    func show(toast: String? = nil) {
         isHidden = false
         controlsView.resetForPresentation()
+        if let toast {
+            controlsView.showToast(toast)
+        }
     }
 
     func hide() {
@@ -96,5 +100,9 @@ extension VideoOverlayView: PlayerControlsViewDelegate {
 
     func playerControlsDidTapPiP(_ controls: PlayerControlsView) {
         // PiP button is hidden in Theater mode; nothing to do.
+    }
+
+    func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView) {
+        delegate?.overlaySleepTimerDidFire(self)
     }
 }

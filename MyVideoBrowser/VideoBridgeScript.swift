@@ -56,6 +56,7 @@ enum VideoBridgeScript {
         var savedIframeState = null;
         var lastTimeUpdateSentAt = 0;
         var lastStreamURL = '';
+        var reportedStreamURLs = {};
 
         function isCleanStreamURL(url) {
             if (!url || typeof url !== 'string') { return false; }
@@ -105,7 +106,8 @@ enum VideoBridgeScript {
             if (!rawURL || typeof rawURL !== 'string') { return; }
             var url = absoluteURL(rawURL);
             if (!isCleanStreamURL(url)) { return; }
-            if (url === lastStreamURL) { return; }
+            if (reportedStreamURLs[url]) { return; }
+            reportedStreamURLs[url] = true;
             lastStreamURL = url;
             post(basePayload('streamDetected', activeVideo));
         }
@@ -137,6 +139,41 @@ enum VideoBridgeScript {
                 };
             }
         } catch (e) {}
+
+        // Vớt link .m3u8 đã tải TRƯỚC khi hook XHR/fetch kịp chạy (script
+        // inject atDocumentStart nhưng player iframe có thể đã tải playlist
+        // qua cơ chế khác): quét performance resource entries mỗi 1 giây.
+        // reportStream dedup theo URL nên không spam message trùng.
+        function scanPerformanceEntries() {
+            try {
+                var entries = performance.getEntriesByType('resource');
+                for (var i = 0; i < entries.length; i++) {
+                    var name = entries[i].name || '';
+                    if (/\.m3u8(\?|#|$)/i.test(name)) {
+                        reportStream(name);
+                    }
+                }
+            } catch (e) {}
+        }
+        scanPerformanceEntries();
+        setInterval(scanPerformanceEntries, 1000);
+
+        // Web player asked for fullscreen (user tapped its expand button):
+        // tell Swift to open the app player instead. Swift guards against
+        // loops/duplicates while its own player is already open.
+        function reportFullscreenRequested() {
+            var video = currentVideoSafe();
+            post(basePayload('fullscreenRequested', video));
+        }
+        function currentVideoSafe() {
+            try { return currentVideo(); } catch (e) { return activeVideo; }
+        }
+        document.addEventListener('webkitbeginfullscreen', reportFullscreenRequested, true);
+        document.addEventListener('fullscreenchange', function () {
+            if (document.fullscreenElement || document.webkitFullscreenElement) {
+                reportFullscreenRequested();
+            }
+        }, true);
 
         function attach(video) {
             if (video.__videoBridgeAttached) { return; }
@@ -337,10 +374,17 @@ enum VideoBridgeScript {
             iframeTheaterEnabled = true;
             savedIframeState = {
                 element: iframe,
+                parent: iframe.parentNode,
+                nextSibling: iframe.nextSibling,
                 style: iframe.getAttribute('style'),
                 rootOverflow: document.documentElement.style.overflow,
                 bodyOverflow: document.body ? document.body.style.overflow : ''
             };
+            // Reparent to <body> so no ancestor stacking context / transform
+            // can keep the site header painted above the stretched iframe.
+            if (document.body && iframe.parentNode !== document.body) {
+                document.body.appendChild(iframe);
+            }
             fullscreenStyle(iframe);
             document.documentElement.style.overflow = 'hidden';
             if (document.body) {
@@ -399,6 +443,15 @@ enum VideoBridgeScript {
                 iframeTheaterEnabled = false;
                 if (savedIframeState) {
                     var element = savedIframeState.element;
+                    if (savedIframeState.parent) {
+                        if (savedIframeState.nextSibling &&
+                            savedIframeState.nextSibling.parentNode === savedIframeState.parent) {
+                            savedIframeState.parent.insertBefore(
+                                element, savedIframeState.nextSibling);
+                        } else {
+                            savedIframeState.parent.appendChild(element);
+                        }
+                    }
                     if (savedIframeState.style === null) {
                         element.removeAttribute('style');
                     } else {

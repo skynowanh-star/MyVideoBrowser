@@ -9,6 +9,7 @@ protocol PlayerControlsViewDelegate: AnyObject {
     func playerControlsDidTapClose(_ controls: PlayerControlsView)
     func playerControlsDidTapRotate(_ controls: PlayerControlsView)
     func playerControlsDidTapPiP(_ controls: PlayerControlsView)
+    func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView)
 }
 
 /// Shared Cốc Cốc-style player chrome used by both the native AVPlayer
@@ -30,6 +31,7 @@ final class PlayerControlsView: UIView {
     private let titleLabel = UILabel()
     private let rotateButton = UIButton(type: .system)
     private let pipButton = UIButton(type: .system)
+    private let sleepButton = UIButton(type: .system)
     private let lockButton = UIButton(type: .system)
     private let unlockButton = UIButton(type: .system)
     private let playPauseButton = UIButton(type: .system)
@@ -37,11 +39,17 @@ final class PlayerControlsView: UIView {
     private let durationLabel = UILabel()
     private let timeSlider = UISlider()
     private let rateButton = UIButton(type: .system)
+    private let centerControlsStack = UIStackView()
+    private let centerBackButton = UIButton(type: .system)
+    private let centerPlayPauseButton = UIButton(type: .system)
+    private let centerForwardButton = UIButton(type: .system)
     private let hudLabel = UILabel()
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
-    private let rates: [Double] = [1.0, 1.25, 1.5, 2.0]
-    private var rateIndex = 0
+    private let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private var rateIndex = 1
+    private var sleepTimer: Timer?
+    private var sleepMinutes = 0
     private var duration: Double = 0
     private var isScrubbing = false
     private var isLocked = false
@@ -89,6 +97,11 @@ final class PlayerControlsView: UIView {
         showControls()
     }
 
+    /// Small diagnostic toast shown for 2 seconds when the player opens.
+    func showToast(_ text: String) {
+        showHUD(text, duration: 2)
+    }
+
     func cancelAutoHide() {
         hideWorkItem?.cancel()
         hideWorkItem = nil
@@ -103,14 +116,13 @@ final class PlayerControlsView: UIView {
             currentTimeLabel.text = Self.formatTime(current)
         }
         durationLabel.text = Self.formatTime(self.duration)
-        playPauseButton.setImage(
-            UIImage(systemName: paused ? "play.fill" : "pause.fill"),
-            for: .normal
-        )
+        let playSymbol = paused ? "play.fill" : "pause.fill"
+        playPauseButton.setImage(UIImage(systemName: playSymbol), for: .normal)
+        centerPlayPauseButton.setImage(UIImage(systemName: playSymbol), for: .normal)
         if let index = rates.firstIndex(where: { abs($0 - rate) < 0.01 }) {
             rateIndex = index
         }
-        rateButton.setTitle(Self.formatRate(rates[rateIndex]), for: .normal)
+        rateButton.setTitle(Self.formatRate(rate > 0 ? rate : rates[rateIndex]), for: .normal)
     }
 
     // MARK: - Setup
@@ -129,6 +141,7 @@ final class PlayerControlsView: UIView {
         configureIconButton(closeButton, symbol: "xmark", action: #selector(closeTapped))
         configureIconButton(rotateButton, symbol: "arrow.triangle.2.circlepath", action: #selector(rotateTapped))
         configureIconButton(pipButton, symbol: "pip.enter", action: #selector(pipTapped))
+        configureIconButton(sleepButton, symbol: "moon.zzz.fill", action: #selector(sleepTapped))
         configureIconButton(lockButton, symbol: "lock.open.fill", action: #selector(lockTapped))
         configureIconButton(unlockButton, symbol: "lock.fill", action: #selector(unlockTapped))
         configureIconButton(playPauseButton, symbol: "pause.fill", action: #selector(playPauseTapped))
@@ -143,7 +156,7 @@ final class PlayerControlsView: UIView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let topRightStack = UIStackView(arrangedSubviews: [rotateButton, pipButton, lockButton])
+        let topRightStack = UIStackView(arrangedSubviews: [sleepButton, rotateButton, pipButton, lockButton])
         topRightStack.axis = .horizontal
         topRightStack.spacing = 4
         topRightStack.translatesAutoresizingMaskIntoConstraints = false
@@ -174,9 +187,23 @@ final class PlayerControlsView: UIView {
             for: [.touchUpInside, .touchUpOutside, .touchCancel]
         )
 
+        configureCenterButton(centerBackButton, symbol: "gobackward.10", action: #selector(centerBackTapped))
+        configureCenterButton(centerPlayPauseButton, symbol: "pause.fill", action: #selector(playPauseTapped))
+        configureCenterButton(centerForwardButton, symbol: "goforward.10", action: #selector(centerForwardTapped))
+        centerControlsStack.axis = .horizontal
+        centerControlsStack.alignment = .center
+        centerControlsStack.spacing = 36
+        centerControlsStack.translatesAutoresizingMaskIntoConstraints = false
+        [centerBackButton, centerPlayPauseButton, centerForwardButton].forEach {
+            centerControlsStack.addArrangedSubview($0)
+        }
+
         hudLabel.textColor = .white
         hudLabel.font = .systemFont(ofSize: 17, weight: .semibold)
         hudLabel.textAlignment = .center
+        hudLabel.numberOfLines = 2
+        hudLabel.adjustsFontSizeToFitWidth = true
+        hudLabel.minimumScaleFactor = 0.7
         hudLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         hudLabel.layer.cornerRadius = 10
         hudLabel.layer.masksToBounds = true
@@ -191,6 +218,7 @@ final class PlayerControlsView: UIView {
         bottomBar.addSubview(timeSlider)
         bottomBar.addSubview(durationLabel)
         bottomBar.addSubview(rateButton)
+        addSubview(centerControlsStack)
         addSubview(unlockButton)
         addSubview(hudLabel)
 
@@ -208,6 +236,7 @@ final class PlayerControlsView: UIView {
             topRightStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             topRightStack.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
             topRightStack.heightAnchor.constraint(equalToConstant: 40),
+            sleepButton.widthAnchor.constraint(equalToConstant: 40),
             rotateButton.widthAnchor.constraint(equalToConstant: 40),
             pipButton.widthAnchor.constraint(equalToConstant: 40),
             lockButton.widthAnchor.constraint(equalToConstant: 40),
@@ -246,9 +275,20 @@ final class PlayerControlsView: UIView {
             rateButton.widthAnchor.constraint(equalToConstant: 52),
             rateButton.heightAnchor.constraint(equalToConstant: 40),
 
+            centerControlsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            centerControlsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            centerBackButton.widthAnchor.constraint(equalToConstant: 64),
+            centerBackButton.heightAnchor.constraint(equalToConstant: 64),
+            centerPlayPauseButton.widthAnchor.constraint(equalToConstant: 72),
+            centerPlayPauseButton.heightAnchor.constraint(equalToConstant: 72),
+            centerForwardButton.widthAnchor.constraint(equalToConstant: 64),
+            centerForwardButton.heightAnchor.constraint(equalToConstant: 64),
+
             hudLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
             hudLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            hudLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            hudLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
             hudLabel.heightAnchor.constraint(equalToConstant: 44)
         ])
     }
@@ -256,6 +296,19 @@ final class PlayerControlsView: UIView {
     private func configureIconButton(_ button: UIButton, symbol: String, action: Selector) {
         button.setImage(UIImage(systemName: symbol), for: .normal)
         button.tintColor = .white
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func configureCenterButton(_ button: UIButton, symbol: String, action: Selector) {
+        button.setImage(UIImage(systemName: symbol), for: .normal)
+        button.tintColor = .white
+        button.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        button.layer.cornerRadius = 32
+        var config = button.configuration ?? UIButton.Configuration.plain()
+        config.preferredSymbolConfigurationForImage =
+            UIImage.SymbolConfiguration(pointSize: 30, weight: .semibold)
+        button.configuration = config
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
     }
@@ -284,12 +337,14 @@ final class PlayerControlsView: UIView {
         guard !isLocked else { return }
         topBar.isHidden = false
         bottomBar.isHidden = false
+        centerControlsStack.isHidden = false
         scheduleAutoHide()
     }
 
     private func hideControls() {
         topBar.isHidden = true
         bottomBar.isHidden = true
+        centerControlsStack.isHidden = true
     }
 
     private func scheduleAutoHide() {
@@ -316,7 +371,7 @@ final class PlayerControlsView: UIView {
         }
     }
 
-    private func showHUD(_ text: String) {
+    private func showHUD(_ text: String, duration: TimeInterval = 0.9) {
         hudLabel.text = text
         hudHideWorkItem?.cancel()
         UIView.animate(withDuration: 0.15) {
@@ -328,7 +383,7 @@ final class PlayerControlsView: UIView {
             }
         }
         hudHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: workItem)
     }
 
     // MARK: - Actions
@@ -360,13 +415,95 @@ final class PlayerControlsView: UIView {
         scheduleAutoHide()
     }
 
-    @objc private func rateTapped() {
-        rateIndex = (rateIndex + 1) % rates.count
-        let rate = rates[rateIndex]
-        rateButton.setTitle(Self.formatRate(rate), for: .normal)
-        showHUD("Tốc độ \(Self.formatRate(rate))")
-        delegate?.playerControls(self, didChangeRate: rate)
+    @objc private func centerBackTapped() {
+        seekBy(-10)
         scheduleAutoHide()
+    }
+
+    @objc private func centerForwardTapped() {
+        seekBy(10)
+        scheduleAutoHide()
+    }
+
+    @objc private func sleepTapped() {
+        cancelAutoHide()
+        let sheet = UIAlertController(
+            title: "Hẹn giờ tắt",
+            message: sleepMinutes > 0 ? "Đang hẹn tắt sau \(sleepMinutes) phút" : nil,
+            preferredStyle: .actionSheet
+        )
+        for minutes in [0, 15, 30, 60] {
+            let title = minutes == 0 ? "Tắt" : "\(minutes) phút"
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                self?.setSleepTimer(minutes: minutes)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel) { [weak self] _ in
+            self?.scheduleAutoHide()
+        })
+        presentSheet(sheet, anchor: sleepButton)
+    }
+
+    private func setSleepTimer(minutes: Int) {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepMinutes = minutes
+        sleepButton.tintColor = minutes > 0 ? .systemYellow : .white
+        if minutes > 0 {
+            showHUD("🌙 Tắt sau \(minutes) phút")
+            sleepTimer = Timer.scheduledTimer(
+                withTimeInterval: TimeInterval(minutes * 60),
+                repeats: false
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.sleepMinutes = 0
+                self.sleepButton.tintColor = .white
+                self.showHUD("🌙 Đã hẹn giờ tắt")
+                self.delegate?.playerControlsSleepTimerDidFire(self)
+            }
+        } else {
+            showHUD("🌙 Đã tắt hẹn giờ")
+        }
+        scheduleAutoHide()
+    }
+
+    private func presentSheet(_ sheet: UIAlertController, anchor: UIView) {
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = anchor
+            popover.sourceRect = anchor.bounds
+        }
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let viewController = current as? UIViewController {
+                viewController.present(sheet, animated: true)
+                return
+            }
+            responder = current.next
+        }
+    }
+
+    @objc private func rateTapped() {
+        cancelAutoHide()
+        let sheet = UIAlertController(
+            title: "Tốc độ phát",
+            message: nil,
+            preferredStyle: .actionSheet
+        )
+        for (index, rate) in rates.enumerated() {
+            let title = Self.formatRate(rate) + (index == rateIndex ? " ✓" : "")
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.rateIndex = index
+                self.rateButton.setTitle(Self.formatRate(rate), for: .normal)
+                self.showHUD("Tốc độ \(Self.formatRate(rate))")
+                self.delegate?.playerControls(self, didChangeRate: rate)
+                self.scheduleAutoHide()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel) { [weak self] _ in
+            self?.scheduleAutoHide()
+        })
+        presentSheet(sheet, anchor: rateButton)
     }
 
     @objc private func sliderTouchDown() {
@@ -512,29 +649,28 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
         // Locked: only the small unlock button (a UIControl, not a
         // gesture) may receive touches.
         guard !isLocked else { return false }
-        // Touches inside the top/bottom bars belong to the buttons and
-        // the slider — never turn them into seek/brightness gestures.
-        if !topBar.isHidden, topBar.bounds.contains(touch.location(in: topBar)) {
-            return false
-        }
-        if !bottomBar.isHidden, bottomBar.bounds.contains(touch.location(in: bottomBar)) {
-            return false
-        }
+        // Absolute touch-stealing guard: any touch on a control or inside
+        // the top/bottom bars or the center cluster belongs to those
+        // controls — never turn it into tap/double-tap/pan gestures
+        // (dragging the slider must not become a ±10s swipe, and the 1x
+        // button must actually receive its tap).
+        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) { return false }
         return true
     }
 }
 
 extension UIViewController {
-    /// Toggles portrait/landscape with the iOS 16+ geometry API.
-    /// `UIDevice.current.setValue` no longer works on modern iOS.
-    func togglePlayerOrientation() {
+    /// Requests an orientation with the iOS 16+ geometry API.
+    /// Order matters: update the supported-orientations state first
+    /// (`setNeedsUpdateOfSupportedInterfaceOrientations`), then ask the
+    /// window scene for the geometry change. `UIDevice.current.setValue`
+    /// no longer works on modern iOS.
+    func requestPlayerOrientation(_ orientations: UIInterfaceOrientationMask) {
+        setNeedsUpdateOfSupportedInterfaceOrientations()
         guard let windowScene = view.window?.windowScene else { return }
-        let isPortrait = windowScene.interfaceOrientation.isPortrait
-        let orientations: UIInterfaceOrientationMask = isPortrait ? .landscapeRight : .portrait
         windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: orientations)) { error in
             NSLog("MyVideoBrowser: orientation update failed: %@", error.localizedDescription)
         }
-        setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 }
 

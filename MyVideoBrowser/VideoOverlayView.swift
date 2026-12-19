@@ -123,6 +123,7 @@ final class VideoOverlayView: UIView {
         timeSlider.minimumValue = 0
         timeSlider.maximumValue = 0.01
         timeSlider.value = 0
+        timeSlider.setThumbImage(Self.sliderThumbImage(), for: .normal)
         timeSlider.translatesAutoresizingMaskIntoConstraints = false
         timeSlider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
         timeSlider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
@@ -398,6 +399,15 @@ final class VideoOverlayView: UIView {
     }
 
     // MARK: - Formatting
+
+    private static func sliderThumbImage() -> UIImage? {
+        let size = CGSize(width: 16, height: 16)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { context in
+            UIColor.white.setFill()
+            context.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
+        }
+    }
 
     private static func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }

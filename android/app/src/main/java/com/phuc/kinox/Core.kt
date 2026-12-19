@@ -1,0 +1,239 @@
+package com.phuc.kinox
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.net.Uri
+import android.webkit.WebResourceResponse
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import java.io.*
+import java.net.*
+import java.util.UUID
+import java.util.concurrent.Executors
+import kotlin.random.Random
+
+object Prefs {
+    lateinit var sp: SharedPreferences
+    fun init(c: Context) { if (!::sp.isInitialized) sp = c.getSharedPreferences("kinox", Context.MODE_PRIVATE) }
+    var adBlock: Boolean get() = sp.getBoolean("pref_adblock_enabled", true); set(v) = sp.edit().putBoolean("pref_adblock_enabled", v).apply()
+    var addressBottom: Boolean get() = sp.getString("pref_address_bar_pos", "top") == "bottom"; set(v) = sp.edit().putString("pref_address_bar_pos", if (v) "bottom" else "top").apply()
+    var theme: String get() = sp.getString("pref_app_theme", "dark") ?: "dark"; set(v) = sp.edit().putString("pref_app_theme", v).apply()
+    var introSkip: Int get() = sp.getInt("pref_intro_skip_seconds", 90); set(v) = sp.edit().putInt("pref_intro_skip_seconds", v).apply()
+    var seekInterval: Int get() = sp.getInt("pref_seek_interval", 10).takeIf { it > 0 } ?: 10; set(v) = sp.edit().putInt("pref_seek_interval", v).apply()
+    var longPressSpeed: Float get() = sp.getFloat("pref_long_press_speed", 2f).takeIf { it > 0 } ?: 2f; set(v) = sp.edit().putFloat("pref_long_press_speed", v).apply()
+    var lastUrl: String get() = sp.getString("last_visited_url", "") ?: ""; set(v) = sp.edit().putString("last_visited_url", v).apply()
+    var lastTitle: String get() = sp.getString("last_visited_title", "") ?: ""; set(v) = sp.edit().putString("last_visited_title", v).apply()
+}
+
+object Theme {
+    fun dark(c: Context): Boolean = when (Prefs.theme) {
+        "light" -> false; "dark" -> true
+        else -> (c.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+    fun bg(c: Context) = if (dark(c)) Color.parseColor("#090C12") else Color.parseColor("#F2F4F8")
+    fun bgTop(c: Context) = if (dark(c)) Color.parseColor("#131B2E") else Color.parseColor("#F8FAFC")
+    fun bgBottom(c: Context) = if (dark(c)) Color.parseColor("#090C12") else Color.parseColor("#EEF2F7")
+    fun text(c: Context) = if (dark(c)) Color.WHITE else Color.parseColor("#0F172A")
+    fun sub(c: Context) = if (dark(c)) Color.argb(140, 255, 255, 255) else Color.parseColor("#64748B")
+    fun card(c: Context) = if (dark(c)) Color.argb(15, 255, 255, 255) else Color.argb(235, 255, 255, 255)
+    fun pill(c: Context) = if (dark(c)) Color.argb(23, 255, 255, 255) else Color.argb(15, 0, 0, 0)
+    fun border(c: Context) = if (dark(c)) Color.argb(26, 255, 255, 255) else Color.argb(18, 0, 0, 0)
+    fun accent(c: Context) = if (dark(c)) Color.parseColor("#38BDF8") else Color.parseColor("#0284C7")
+}
+
+fun normalizeUrl(raw: String): String {
+    return try {
+        val u = Uri.parse(raw); val host = when (u.host?.lowercase()) {
+            "www.youtube.com", "youtube.com" -> "m.youtube.com"
+            "www.facebook.com", "web.facebook.com", "facebook.com" -> "m.facebook.com"
+            else -> u.host
+        }
+        u.buildUpon().authority(host).fragment(null).build().toString()
+    } catch (e: Exception) { raw }
+}
+fun mainDomain(host: String?): String {
+    if (host.isNullOrBlank()) return ""
+    val p = host.lowercase().removePrefix("www.").removePrefix("m.").split(".")
+    return if (p.size >= 2) p.takeLast(2).joinToString(".") else host.lowercase()
+}
+fun fmtTime(sec: Double): String {
+    if (!sec.isFinite() || sec < 0) return "00:00"
+    val s = sec.toInt(); return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s % 3600) / 60, s % 60) else "%02d:%02d".format(s / 60, s % 60)
+}
+
+object AdBlockManager {
+    private val domains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","popads.net","popcash.net","exoclick.com","juicyads.com","propellerads.com","mgid.com","taboola.com","outbrain.com","adsterra.com","clickadu.com","hilltopads.net","tsyndicate.com","acscdn.com")
+    fun shouldBlock(url: String?): Boolean {
+        if (!Prefs.adBlock || url.isNullOrBlank()) return false
+        val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
+        return domains.any { host == it || host.endsWith(".$it") || url.contains(it) }
+    }
+    fun emptyResponse() = WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+    const val CSS_JS = """(function(){var s=document.createElement('style');s.textContent='.adsbygoogle,[id^=div-gpt-ad],.ad-banner,.popup-ad,#ad-overlay{display:none!important}';(document.head||document.documentElement).appendChild(s);})();"""
+}
+
+data class WatchHistoryItem(val url: String, var title: String, var currentTime: Double, var duration: Double, var updatedAt: Long)
+object WatchHistoryManager {
+    private val gson = Gson(); private var items: MutableList<WatchHistoryItem> = mutableListOf()
+    fun load() {
+        val json = Prefs.sp.getString("watch_history_json", null) ?: return
+        try { items = gson.fromJson(json, object : TypeToken<MutableList<WatchHistoryItem>>() {}.type) ?: mutableListOf() } catch (e: Exception) { items = mutableListOf() }
+        val merged = linkedMapOf<String, WatchHistoryItem>()
+        for (it in items) { val k = normalizeUrl(it.url); if (!merged.containsKey(k)) merged[k] = it.copy(url = k) }
+        items = merged.values.toMutableList()
+    }
+    private fun persist() = Prefs.sp.edit().putString("watch_history_json", gson.toJson(items)).apply()
+    fun save(url: String, title: String, currentTime: Double, duration: Double) {
+        if (duration <= 30 || currentTime < 5 || url.isBlank()) return
+        val key = normalizeUrl(url); val saved = if (currentTime / duration >= 0.95) 0.0 else currentTime
+        items.removeAll { it.url == key }
+        items.add(0, WatchHistoryItem(key, title.ifBlank { Uri.parse(key).host ?: key }, saved, duration, System.currentTimeMillis()))
+        if (items.size > 100) items = items.take(100).toMutableList(); persist()
+    }
+    fun item(url: String) = items.firstOrNull { it.url == normalizeUrl(url) }
+    fun all(): List<WatchHistoryItem> = items.toList()
+    fun delete(url: String) { items.removeAll { it.url == normalizeUrl(url) }; persist() }
+    fun clearSince(dateMs: Long) { items.removeAll { it.updatedAt >= dateMs }; persist() }
+    fun clearAll() { items.clear(); persist() }
+}
+
+data class SpeedDialItem(val id: String = UUID.randomUUID().toString(), var title: String, var url: String)
+object SpeedDialManager {
+    private val gson = Gson(); private var items: MutableList<SpeedDialItem> = mutableListOf()
+    fun load() {
+        val json = Prefs.sp.getString("speed_dial_json", null)
+        items = if (json == null) mutableListOf(
+            SpeedDialItem(title = "YouTube", url = "https://m.youtube.com"),
+            SpeedDialItem(title = "Google", url = "https://www.google.com"),
+            SpeedDialItem(title = "Facebook", url = "https://m.facebook.com"))
+        else try { gson.fromJson(json, object : TypeToken<MutableList<SpeedDialItem>>() {}.type) ?: mutableListOf() } catch (e: Exception) { mutableListOf() }
+        persist()
+    }
+    private fun persist() = Prefs.sp.edit().putString("speed_dial_json", gson.toJson(items)).apply()
+    fun all(): List<SpeedDialItem> = items.toList()
+    fun add(title: String, url: String) { items.add(SpeedDialItem(title = title, url = normalizeUrl(url))); persist() }
+    fun update(item: SpeedDialItem) { val i = items.indexOfFirst { it.id == item.id }; if (i >= 0) items[i] = item; persist() }
+    fun delete(id: String) { items.removeAll { it.id == id }; persist() }
+    fun contains(url: String) = items.any { normalizeUrl(it.url) == normalizeUrl(url) }
+    fun toggle(title: String, url: String): Boolean {
+        val ex = items.firstOrNull { normalizeUrl(it.url) == normalizeUrl(url) }
+        return if (ex != null) { delete(ex.id); false } else { add(title.ifBlank { Uri.parse(url).host ?: url }, url); true }
+    }
+}
+
+enum class BypassMode { OFF, DPI, AUTO_PROXY, MANUAL_PROXY }
+object BypassManager {
+    var mode: BypassMode
+        get() = try { BypassMode.valueOf(Prefs.sp.getString("bypass_mode", "OFF") ?: "OFF") } catch (e: Exception) { BypassMode.OFF }
+        set(v) = Prefs.sp.edit().putString("bypass_mode", v.name).apply()
+    var autoFallback: Boolean get() = Prefs.sp.getBoolean("bypass_auto_fallback", false); set(v) = Prefs.sp.edit().putBoolean("bypass_auto_fallback", v).apply()
+    var autoHost: String get() = Prefs.sp.getString("bypass_auto_host", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_auto_host", v).apply()
+    var autoPort: Int get() = Prefs.sp.getInt("bypass_auto_port", 0); set(v) = Prefs.sp.edit().putInt("bypass_auto_port", v).apply()
+    var manualType: String get() = Prefs.sp.getString("bypass_manual_type", "HTTP") ?: "HTTP"; set(v) = Prefs.sp.edit().putString("bypass_manual_type", v).apply()
+    var manualHost: String get() = Prefs.sp.getString("bypass_manual_host", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_host", v).apply()
+    var manualPort: Int get() = Prefs.sp.getInt("bypass_manual_port", 0); set(v) = Prefs.sp.edit().putInt("bypass_manual_port", v).apply()
+    var manualUser: String get() = Prefs.sp.getString("bypass_manual_user", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_user", v).apply()
+    var manualPass: String get() = Prefs.sp.getString("bypass_manual_pass", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_pass", v).apply()
+
+    fun apply() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
+        val exec = Executors.newSingleThreadExecutor()
+        when (mode) {
+            BypassMode.OFF -> { LocalDpiProxy.stop(); ProxyController.getInstance().clearProxyOverride(exec) {} }
+            BypassMode.DPI -> { val port = LocalDpiProxy.start(); if (port > 0) setProxy("127.0.0.1", port, exec) }
+            BypassMode.AUTO_PROXY -> { LocalDpiProxy.stop(); if (autoHost.isNotBlank() && autoPort > 0) setProxy(autoHost, autoPort, exec) }
+            BypassMode.MANUAL_PROXY -> { LocalDpiProxy.stop(); if (manualHost.isNotBlank() && manualPort > 0) setProxy(manualHost, manualPort, exec) }
+        }
+    }
+    private fun setProxy(host: String, port: Int, exec: java.util.concurrent.Executor) {
+        val scheme = if (mode == BypassMode.MANUAL_PROXY && manualType == "SOCKS5") "socks5" else "http"
+        val builder = ProxyConfig.Builder().addProxyRule("$scheme://$host:$port")
+        ProxyController.getInstance().setProxyOverride(builder.build(), exec) {}
+    }
+}
+
+object LocalDpiProxy {
+    private var server: ServerSocket? = null
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile var port: Int = 0; private set
+    fun start(): Int {
+        if (server != null && !server!!.isClosed) return port
+        return try {
+            val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")); server = s; port = s.localPort
+            scope.launch { while (!s.isClosed) { try { val client = s.accept(); launch { handle(client) } } catch (e: Exception) { break } } }
+            port
+        } catch (e: Exception) { 0 }
+    }
+    fun stop() { try { server?.close() } catch (e: Exception) {}; server = null; port = 0 }
+    private suspend fun doh(host: String): String = withContext(Dispatchers.IO) {
+        if (host.matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) return@withContext host
+        try {
+            val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
+            conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
+            val text = conn.inputStream.bufferedReader().readText()
+            val answers = JSONObject(text).optJSONArray("Answer")
+            if (answers != null) for (i in 0 until answers.length()) {
+                val a = answers.getJSONObject(i); if (a.optInt("type") == 1) return@withContext a.optString("data", host)
+            }
+            host
+        } catch (e: Exception) { host }
+    }
+    private suspend fun handle(client: Socket) {
+        var remote: Socket? = null
+        try {
+            val input = client.getInputStream(); val reader = BufferedReader(InputStreamReader(input))
+            val first = reader.readLine() ?: return
+            var line: String?; do { line = reader.readLine() } while (!line.isNullOrEmpty())
+            val parts = first.split(" ")
+            if (parts.size < 2 || parts[0] != "CONNECT") return
+            val target = parts[1]; val host = target.substringBeforeLast(":"); val tPort = target.substringAfterLast(":").toIntOrNull() ?: 443
+            val ip = doh(host)
+            remote = Socket(); remote.connect(InetSocketAddress(ip, tPort), 5000)
+            client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray()); client.getOutputStream().flush()
+            val r = remote
+            val up = scope.async {
+                val buf = ByteArray(16384); var firstPacket = true
+                try { while (true) { val n = input.read(buf); if (n <= 0) break
+                    if (firstPacket && n > 5 && buf[0] == 0x16.toByte()) {
+                        r.getOutputStream().write(buf, 0, 2); r.getOutputStream().flush(); delay(5)
+                        r.getOutputStream().write(buf, 2, n - 2)
+                    } else r.getOutputStream().write(buf, 0, n)
+                    r.getOutputStream().flush(); firstPacket = false } } catch (e: Exception) {}
+            }
+            val down = scope.async {
+                val buf = ByteArray(16384)
+                try { while (true) { val n = r.getInputStream().read(buf); if (n <= 0) break
+                    client.getOutputStream().write(buf, 0, n); client.getOutputStream().flush() } } catch (e: Exception) {}
+            }
+            up.await(); down.cancel()
+        } catch (e: Exception) {
+        } finally { try { client.close() } catch (e: Exception) {}; try { remote?.close() } catch (e: Exception) {} }
+    }
+}
+
+object FreeProxyHunter {
+    suspend fun findFastest(): Pair<String, Int>? = withContext(Dispatchers.IO) {
+        val lines = try {
+            URL("https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt").readText().lines()
+                .map { it.trim() }.filter { it.matches(Regex("""\d+\.\d+\.\d+\.\d+:\d+""")) }
+        } catch (e: Exception) { return@withContext null }
+        val sample = lines.shuffled(Random).take(20)
+        coroutineScope {
+            val jobs = sample.map { entry ->
+                async {
+                    val host = entry.substringBefore(":"); val port = entry.substringAfter(":").toIntOrNull() ?: return@async null
+                    try { Socket().use { it.connect(InetSocketAddress(host, port), 2000) }; host to port } catch (e: Exception) { null }
+                }
+            }
+            var result: Pair<String, Int>? = null
+            for (j in jobs) { val r = withTimeoutOrNull(2500) { j.await() }; if (r != null) { result = r; break } }
+            jobs.forEach { it.cancel() }; result
+        }
+    }
+}

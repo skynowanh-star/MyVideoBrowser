@@ -1,0 +1,612 @@
+package com.phuc.kinox
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.*
+import android.webkit.*
+import android.widget.*
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import kotlinx.coroutines.*
+import java.net.URL
+import kotlin.math.abs
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var root: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var home: ScrollView
+    private lateinit var addressBar: LinearLayout
+    private lateinit var toolbar: LinearLayout
+    private lateinit var urlField: EditText
+    private lateinit var progress: ProgressBar
+    private lateinit var floatingBtn: Button
+    private lateinit var pinBtn: Button
+    private lateinit var shieldBtn: Button
+    private lateinit var suggestBox: LinearLayout
+    private var streamUrl: String? = null
+    private var streamPriority = Int.MAX_VALUE
+    private var videoTime = 0.0; private var videoDuration = 0.0
+    private var theater = false
+    private var autoPlayFromHistory = false
+    private var autoPlayTimeout: Runnable? = null
+    private var lastFallbackUrl = ""
+    private var lastSave = 0L
+    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState); Prefs.init(this)
+        WatchHistoryManager.load(); SpeedDialManager.load()
+        root = FrameLayout(this)
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.allowContentAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            webViewClient = client; webChromeClient = chrome
+            addJavascriptInterface(Bridge(), "KinoXBridge")
+        }
+        root.addView(webView, FrameLayout.LayoutParams(-1, -1))
+        home = ScrollView(this); root.addView(home, FrameLayout.LayoutParams(-1, -1))
+        buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest()
+        setContentView(root)
+        applyTheme(); layoutBars(); showHome()
+        BypassManager.apply()
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            if (Prefs.addressBottom && ime > 0) {
+                (addressBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = ime + dp(8)
+                toolbar.visibility = View.INVISIBLE
+            } else {
+                (addressBar.layoutParams as FrameLayout.LayoutParams).bottomMargin =
+                    if (Prefs.addressBottom) dp(64) else dp(8)
+                if (!theater) toolbar.visibility = View.VISIBLE
+            }
+            addressBar.requestLayout(); insets
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun glass(r: Float, fill: Int) = GradientDrawable().apply {
+        cornerRadius = r; setColor(fill); setStroke(1, Theme.border(this@MainActivity)) }
+    private fun label(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        this.text = text; textSize = size; setTextColor(color)
+        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD) }
+    private fun iconBtn(glyph: String, click: () -> Unit) = Button(this).apply {
+        text = glyph; textSize = 18f; setTextColor(Theme.text(this@MainActivity))
+        background = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
+        setOnClickListener { click() }
+        layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+    }
+
+    private fun buildAddressBar() {
+        addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(6), dp(12), dp(6)) }
+        val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = glass(dp(21).toFloat(), Theme.pill(this@MainActivity)); setPadding(dp(14), 0, dp(6), 0) }
+        pill.addView(label("🔍", 15f, Theme.sub(this)))
+        urlField = EditText(this).apply {
+            hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
+            setTextColor(Theme.text(this@MainActivity)); background = null; textSize = 15f
+            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+            setOnEditorActionListener { _, _, _ -> navigate(urlField.text.toString()); true }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { showSuggestions(s?.toString() ?: "") }
+                override fun afterTextChanged(s: android.text.Editable?) {}
+            })
+            setOnFocusChangeListener { _, has -> if (!has) suggestBox.visibility = View.GONE }
+        }
+        pill.addView(urlField, LinearLayout.LayoutParams(0, dp(42), 1f))
+        pinBtn = Button(this).apply { text = "📌"; background = null; setOnClickListener { togglePin() } }
+        pill.addView(pinBtn)
+        pill.addView(Button(this).apply { text = "↻"; background = null; setTextColor(Theme.text(this@MainActivity))
+            setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } })
+        addressBar.addView(pill, LinearLayout.LayoutParams(-1, dp(42)))
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; visibility = View.GONE }
+        addressBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
+        root.addView(addressBar, FrameLayout.LayoutParams(-1, -2))
+    }
+    private fun buildToolbar() {
+        toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(if (Theme.dark(this@MainActivity)) Color.argb(200, 13, 17, 26) else Color.argb(220, 255, 255, 255)) }
+        toolbar.addView(iconBtn("‹") { if (webView.canGoBack()) { hideHome(); webView.goBack() } })
+        toolbar.addView(iconBtn("›") { if (webView.canGoForward()) { hideHome(); webView.goForward() } })
+        toolbar.addView(iconBtn("⌂") { showHome() })
+        toolbar.addView(iconBtn("🕘") { showHistory() })
+        shieldBtn = iconBtn("🛡") { showSettings() }; toolbar.addView(shieldBtn)
+        toolbar.addView(iconBtn("⚙") { showSettings() })
+        root.addView(toolbar, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM))
+        updateShield()
+    }
+    private fun buildFloating() {
+        floatingBtn = Button(this).apply {
+            text = "▶ Trình phát"; setTextColor(Color.WHITE); textSize = 14f
+            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(160, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
+            visibility = View.GONE; setOnClickListener { openPlayer() }
+        }
+        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.BOTTOM or Gravity.END).apply {
+            rightMargin = dp(14); bottomMargin = dp(130) })
+    }
+    private fun buildSuggest() {
+        suggestBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE
+            background = glass(dp(16).toFloat(), if (Theme.dark(this@MainActivity)) Color.argb(235, 19, 24, 36) else Color.WHITE)
+            setPadding(dp(14), dp(8), dp(14), dp(8)) }
+        root.addView(suggestBox, FrameLayout.LayoutParams(-1, -2).apply {
+            leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(120); gravity = Gravity.BOTTOM })
+    }
+    private fun showSuggestions(q: String) {
+        if (q.isBlank() || !urlField.hasFocus()) { suggestBox.visibility = View.GONE; return }
+        val matches = (WatchHistoryManager.all().map { it.title to it.url } + SpeedDialManager.all().map { it.title to it.url })
+            .filter { it.first.contains(q, true) || it.second.contains(q, true) }.distinctBy { it.second }.take(5)
+        if (matches.isEmpty()) { suggestBox.visibility = View.GONE; return }
+        suggestBox.removeAllViews()
+        suggestBox.addView(label("GỢI Ý & LỊCH SỬ", 11f, Theme.sub(this), true))
+        for ((title, url) in matches) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(8))
+                setOnClickListener { suggestBox.visibility = View.GONE; openHistoryUrl(url) } }
+            row.addView(label(title.ifBlank { url }, 15f, Theme.text(this)))
+            row.addView(label(url, 12f, Theme.sub(this)))
+            suggestBox.addView(row)
+        }
+        suggestBox.visibility = View.VISIBLE
+    }
+    private fun layoutBars() {
+        val bottom = Prefs.addressBottom
+        (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
+            gravity = if (bottom) Gravity.BOTTOM else Gravity.TOP
+            topMargin = if (bottom) 0 else dp(28); bottomMargin = if (bottom) dp(64) else 0 }
+        addressBar.requestLayout()
+        val topPad = if (bottom) dp(28) else dp(88); val botPad = if (bottom) dp(124) else dp(64)
+        webView.setPadding(0, topPad, 0, botPad); home.setPadding(0, topPad, 0, botPad)
+        (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin = if (bottom) dp(130) else dp(74)
+    }
+    private fun applyTheme() {
+        val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Theme.bgTop(this), Theme.bgBottom(this)))
+        root.background = grad; home.background = grad
+        window.statusBarColor = Color.TRANSPARENT; window.navigationBarColor = Theme.bg(this)
+        updateShield()
+    }
+    private fun updateShield() {
+        if (!::shieldBtn.isInitialized) return
+        shieldBtn.setTextColor(when (BypassManager.mode) {
+            BypassMode.OFF -> Theme.text(this); BypassMode.DPI -> Color.parseColor("#38BDF8")
+            else -> Color.parseColor("#F59E0B") })
+    }
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    // ---------- Home ----------
+    private fun showHome() {
+        home.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE; buildHome()
+    }
+    private fun hideHome() { home.visibility = View.GONE }
+    private fun buildHome() {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(32), dp(20), dp(24)); gravity = Gravity.CENTER_HORIZONTAL }
+        col.addView(label("KinoX", 28f, Theme.text(this), true))
+        col.addView(label("Trình duyệt xem phim không quảng cáo", 12f, Theme.sub(this)).apply {
+            setPadding(0, dp(4), 0, dp(28)) })
+        val grid = GridLayout(this).apply { columnCount = 4 }
+        for (item in SpeedDialManager.all()) grid.addView(speedCell(item.title, item.url) { navigate(item.url) }
+            .apply { setOnLongClickListener { editSpeed(item); true } })
+        grid.addView(speedCell("+", "") { addSpeed() })
+        col.addView(grid)
+        if (Prefs.lastUrl.isNotBlank()) {
+            val card = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = glass(dp(16).toFloat(), Theme.card(this@MainActivity)); setPadding(dp(16), dp(12), dp(16), dp(12))
+                setOnClickListener { openHistoryUrl(Prefs.lastUrl) } }
+            card.addView(label("🕘  ", 18f, Theme.accent(this)))
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(label("Lần duyệt web trước", 15f, Theme.text(this), true))
+            texts.addView(label(Prefs.lastUrl.removePrefix("https://").take(48), 12f, Theme.accent(this)))
+            card.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(label("›", 20f, Theme.sub(this)))
+            col.addView(card, LinearLayout.LayoutParams(-1, dp(62)).apply { topMargin = dp(24) })
+        }
+        val recent = WatchHistoryManager.all().take(5)
+        if (recent.isNotEmpty()) {
+            col.addView(label("Đang xem dở", 18f, Theme.text(this), true).apply {
+                setPadding(0, dp(24), 0, dp(10)); gravity = Gravity.START
+                layoutParams = LinearLayout.LayoutParams(-1, -2) })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (h in recent) {
+                val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+                    background = glass(dp(16).toFloat(), Theme.card(this@MainActivity)); setPadding(dp(14), dp(12), dp(14), dp(12))
+                    setOnClickListener { openHistoryUrl(h.url) } }
+                card.addView(label(h.title, 14f, Theme.text(this), true).apply { maxLines = 2 })
+                card.addView(label("${fmtTime(h.currentTime)} / ${fmtTime(h.duration)}", 12f, Theme.sub(this)))
+                card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100; progress = if (h.duration > 0) (h.currentTime * 100 / h.duration).toInt() else 0 },
+                    LinearLayout.LayoutParams(-1, dp(3)).apply { topMargin = dp(8) })
+                row.addView(card, LinearLayout.LayoutParams(dp(190), -2).apply { rightMargin = dp(12) })
+            }
+            col.addView(HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false })
+        }
+        home.removeAllViews(); home.addView(col)
+    }
+    private fun speedCell(title: String, url: String, click: () -> Unit): LinearLayout {
+        val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(6), dp(8), dp(6), dp(8)); setOnClickListener { click() } }
+        val icon = FrameLayout(this).apply {
+            background = if (title == "+") GradientDrawable().apply { cornerRadius = dp(16).toFloat()
+                setColor(Color.TRANSPARENT); setStroke(2, Theme.sub(this@MainActivity), dp(6).toFloat(), dp(4).toFloat()) }
+            else glass(dp(16).toFloat(), Theme.card(this@MainActivity)) }
+        val letter = label(if (title == "+") "+" else title.take(1).uppercase(), 22f, Theme.text(this), true)
+            .apply { gravity = Gravity.CENTER }
+        icon.addView(letter, FrameLayout.LayoutParams(-1, -1))
+        if (url.isNotBlank()) {
+            val img = ImageView(this)
+            icon.addView(img, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+            scope.launch {
+                try {
+                    val host = Uri.parse(url).host ?: return@launch
+                    val bmp = withContext(Dispatchers.IO) {
+                        android.graphics.BitmapFactory.decodeStream(
+                            URL("https://www.google.com/s2/favicons?domain=$host&sz=128").openStream()) }
+                    if (bmp != null) { img.setImageBitmap(bmp); letter.visibility = View.GONE }
+                } catch (e: Exception) {}
+            }
+        }
+        cell.addView(icon, LinearLayout.LayoutParams(dp(58), dp(58)))
+        cell.addView(label(if (title == "+") "Thêm" else title, 12f, Theme.text(this)).apply {
+            maxLines = 1; gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
+        cell.layoutParams = GridLayout.LayoutParams().apply {
+            width = 0; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f) }
+        return cell
+    }
+    private fun addSpeed() {
+        val t = EditText(this).apply { hint = "Tên" }; val u = EditText(this).apply { hint = "URL" }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(t); addView(u) }
+        AlertDialog.Builder(this).setTitle("Thêm phím tắt").setView(box)
+            .setPositiveButton("Thêm") { _, _ ->
+                if (u.text.isNotBlank()) { SpeedDialManager.add(t.text.toString().ifBlank { u.text.toString() }, ensureScheme(u.text.toString())); buildHome() } }
+            .setNegativeButton("Hủy", null).show()
+    }
+    private fun editSpeed(item: SpeedDialItem) {
+        AlertDialog.Builder(this).setItems(arrayOf("Sửa", "Bỏ ghim")) { _, i ->
+            if (i == 1) { SpeedDialManager.delete(item.id); buildHome() }
+            else {
+                val t = EditText(this).apply { setText(item.title) }; val u = EditText(this).apply { setText(item.url) }
+                val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(t); addView(u) }
+                AlertDialog.Builder(this).setTitle("Sửa phím tắt").setView(box)
+                    .setPositiveButton("Lưu") { _, _ ->
+                        SpeedDialManager.update(item.copy(title = t.text.toString(), url = ensureScheme(u.text.toString()))); buildHome() }
+                    .setNegativeButton("Hủy", null).show()
+            }
+        }.show()
+    }
+    private fun togglePin() {
+        val url = webView.url ?: return
+        val pinned = SpeedDialManager.toggle(webView.title ?: "", url)
+        pinBtn.text = if (pinned) "📍" else "📌"; toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
+    }
+
+    // ---------- Navigation ----------
+    private fun ensureScheme(s: String): String {
+        val t = s.trim()
+        return if (t.startsWith("http://") || t.startsWith("https://")) t else "https://$t"
+    }
+    private fun navigate(input: String) {
+        val t = input.trim(); if (t.isBlank()) return
+        hideHome(); suggestBox.visibility = View.GONE
+        val url = if (t.contains(".") && !t.contains(" ")) normalizeUrl(ensureScheme(t))
+                  else "https://www.google.com/search?q=" + Uri.encode(t)
+        urlField.setText(url); webView.loadUrl(url)
+        urlField.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+            .hideSoftInputFromWindow(urlField.windowToken, 0)
+    }
+    private fun openHistoryUrl(url: String) {
+        hideHome(); autoPlayFromHistory = true
+        streamUrl = null; streamPriority = Int.MAX_VALUE
+        val target = normalizeUrl(url); urlField.setText(target)
+        toast("Đang mở lại video...")
+        webView.stopLoading(); webView.loadUrl(target)
+        autoPlayTimeout?.let { handler.removeCallbacks(it) }
+        val timeout = Runnable { autoPlayFromHistory = false }; autoPlayTimeout = timeout
+        handler.postDelayed(timeout, 10_000)
+    }
+    private fun maybeAutoPlay() {
+        if (!autoPlayFromHistory || theater) return
+        autoPlayFromHistory = false; autoPlayTimeout?.let { handler.removeCallbacks(it) }
+        handler.postDelayed({ openPlayer() }, 1200)
+    }
+    private fun openPlayer() {
+        val page = webView.url ?: return
+        val saved = WatchHistoryManager.item(page)
+        val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
+            && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
+        val useTheater = BypassManager.mode != BypassMode.OFF || streamUrl == null ||
+            page.contains("youtube.com") || page.contains("facebook.com")
+        if (useTheater) enterTheater(startAt)
+        else startActivity(Intent(this, PlayerActivity::class.java).apply {
+            putExtra("stream", streamUrl); putExtra("pageUrl", page)
+            putExtra("title", webView.title ?: ""); putExtra("referer", page)
+            putExtra("ua", webView.settings.userAgentString ?: ""); putExtra("startAt", startAt) })
+    }
+    private fun enterTheater(startAt: Double) {
+        theater = true; hideHome()
+        addressBar.visibility = View.GONE; toolbar.visibility = View.GONE
+        floatingBtn.visibility = View.GONE; suggestBox.visibility = View.GONE
+        webView.setPadding(0, 0, 0, 0)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val js = """(function(){var v=window.__activeVideo||document.querySelector('video');if(!v)return;
+            v.controls=false;v.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;background:#000!important;object-fit:contain!important;';
+            if($startAt>0)v.currentTime=$startAt; v.muted=false;v.volume=1.0;
+            var p=v.play(); if(p&&p.catch)p.catch(function(){v.muted=true;v.play();});
+            setTimeout(function(){v.muted=false;v.volume=1.0;var b=document.querySelector('.ytp-unmute,.ytm-mute-button[aria-pressed="true"],[aria-label="Unmute"],[aria-label="Bật tiếng"]');if(b)b.click();},400);})();"""
+        webView.evaluateJavascript(js, null)
+        toast("Theater — nhấn Back để thoát" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
+    }
+    private fun exitTheater() {
+        theater = false
+        addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        layoutBars()
+        webView.evaluateJavascript("location.reload()", null)
+    }
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            theater -> exitTheater()
+            home.visibility == View.VISIBLE -> super.onBackPressed()
+            webView.canGoBack() -> webView.goBack()
+            else -> showHome()
+        }
+    }
+
+    inner class Bridge {
+        @JavascriptInterface fun videoDetected(time: Double, duration: Double) {
+            runOnUiThread {
+                videoTime = time; if (duration > 0) videoDuration = duration
+                if (home.visibility != View.VISIBLE && !theater) floatingBtn.visibility = View.VISIBLE
+                val now = System.currentTimeMillis()
+                if (now - lastSave >= 5000) { lastSave = now
+                    webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
+                if (duration > 30) maybeAutoPlay()
+            }
+        }
+        @JavascriptInterface fun streamDetected(url: String, priority: Int) {
+            runOnUiThread {
+                if (priority <= streamPriority && (url.contains(".m3u8") || url.contains(".mp4"))) {
+                    streamUrl = url; streamPriority = priority
+                    if (home.visibility != View.VISIBLE && !theater) floatingBtn.visibility = View.VISIBLE
+                    maybeAutoPlay()
+                }
+            }
+        }
+    }
+    private val bridgeJs = """(function(){if(window.__kinox)return;window.__kinox=1;
+        function report(u,p){try{if(u&&(u.indexOf('.m3u8')>=0||u.indexOf('.mp4')>=0)&&!/ads|doubleclick|analytics|favicon/.test(u))KinoXBridge.streamDetected(u,p);}catch(e){}}
+        var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){report(u,2);return ox.apply(this,arguments);};
+        var of=window.fetch;window.fetch=function(u){try{report(typeof u==='string'?u:u.url,2);}catch(e){}return of.apply(this,arguments);};
+        setInterval(function(){var v=document.querySelector('video');if(v){window.__activeVideo=v;
+            if(v.currentSrc&&v.currentSrc.indexOf('blob:')!==0)report(v.currentSrc,1);
+            try{KinoXBridge.videoDetected(v.currentTime||0,v.duration||0);}catch(e){}}
+            try{performance.getEntriesByType('resource').forEach(function(r){report(r.name,3);});}catch(e){}
+        },500);})();"""
+
+    private val client = object : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            val url = request?.url?.toString() ?: return null
+            if (AdBlockManager.shouldBlock(url)) return AdBlockManager.emptyResponse()
+            if (url.contains(".m3u8") || url.contains(".mp4")) {
+                runOnUiThread {
+                    if (2 <= streamPriority) { streamUrl = url; streamPriority = 2 }
+                    if (home.visibility != View.VISIBLE && !theater) floatingBtn.visibility = View.VISIBLE
+                    maybeAutoPlay()
+                }
+            }
+            return null
+        }
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val url = request?.url?.toString() ?: return false
+            if (Prefs.adBlock && request?.isForMainFrame == true) {
+                val cur = mainDomain(Uri.parse(webView.url ?: "").host)
+                val next = mainDomain(request.url.host)
+                if (cur.isNotBlank() && next.isNotBlank() && cur != next &&
+                    AdBlockManager.shouldBlock(url)) { toast("Đã chặn 1 trang quảng cáo"); return true }
+            }
+            return false
+        }
+        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            progress.visibility = View.VISIBLE
+            if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
+        }
+        override fun onPageFinished(view: WebView?, url: String?) {
+            progress.visibility = View.GONE
+            webView.evaluateJavascript(bridgeJs, null)
+            if (Prefs.adBlock) webView.evaluateJavascript(AdBlockManager.CSS_JS, null)
+            if (url != null && url.startsWith("http")) {
+                Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
+                pinBtn.text = if (SpeedDialManager.contains(url)) "📍" else "📌"
+            }
+        }
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+            if (request?.isForMainFrame != true) return
+            val code = error?.errorCode ?: return
+            if (code == ERROR_CONNECT || code == ERROR_TIMEOUT || code == ERROR_HOST_LOOKUP || code == ERROR_FAILED_SSL_HANDSHAKE) {
+                val url = request.url.toString()
+                if (BypassManager.mode == BypassMode.DPI && lastFallbackUrl != url) {
+                    lastFallbackUrl = url
+                    if (BypassManager.autoFallback) huntProxy()
+                    else AlertDialog.Builder(this@MainActivity).setTitle("Trang bị chặn sâu?")
+                        .setPositiveButton("Săn Proxy Free") { _, _ -> huntProxy() }
+                        .setNegativeButton("Bỏ qua", null).show()
+                }
+            }
+        }
+    }
+    private fun huntProxy() {
+        toast("DPI không qua, đang săn Proxy Free...")
+        scope.launch {
+            val found = FreeProxyHunter.findFastest()
+            if (found != null) {
+                BypassManager.autoHost = found.first; BypassManager.autoPort = found.second
+                BypassManager.mode = BypassMode.AUTO_PROXY; BypassManager.apply(); updateShield(); webView.reload()
+            } else toast("Không tìm thấy Proxy Free")
+        }
+    }
+    private val chrome = object : WebChromeClient() {
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            progress.progress = newProgress
+            progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+        }
+        override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+            val href = view?.hitTestResult?.extra
+            if (Prefs.adBlock && href != null) {
+                val cur = mainDomain(Uri.parse(webView.url ?: "").host)
+                val next = mainDomain(Uri.parse(href).host)
+                if (cur.isNotBlank() && next.isNotBlank() && cur != next) {
+                    toast("Đã chặn 1 trang quảng cáo"); return false
+                }
+                hideHome(); webView.loadUrl(normalizeUrl(href)); return false
+            }
+            return false
+        }
+        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+            theater = true; addressBar.visibility = View.GONE; toolbar.visibility = View.GONE
+            root.addView(view, FrameLayout.LayoutParams(-1, -1))
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        override fun onHideCustomView() {
+            theater = false; addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; layoutBars()
+        }
+    }
+
+    // ---------- History & Settings ----------
+    private fun showHistory() {
+        val items = WatchHistoryManager.all()
+        if (items.isEmpty()) { toast("Chưa có lịch sử xem"); return }
+        val labels = items.map { "${it.title}\n${Uri.parse(it.url).host} • ${fmtTime(it.currentTime)} / ${fmtTime(it.duration)}" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Lịch sử xem")
+            .setItems(labels) { _, i -> openHistoryUrl(items[i].url) }
+            .setNeutralButton("Xóa hết") { _, _ -> WatchHistoryManager.clearAll(); buildHome() }
+            .setNegativeButton("Đóng", null).show()
+    }
+    private fun segmentRow(title: String, options: List<String>, selected: Int, onPick: (Int) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(10), dp(14), dp(10)) }
+        row.addView(label(title, 15f, Theme.text(this)))
+        val seg = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
+            background = glass(dp(10).toFloat(), Theme.pill(this@MainActivity)); setPadding(dp(3), dp(3), dp(3), dp(3)) }
+        options.forEachIndexed { i, opt ->
+            val b = Button(this).apply { text = opt; textSize = 13f; background = null
+                setTextColor(Theme.text(this@MainActivity))
+                if (i == selected) background = glass(dp(8).toFloat(), Theme.card(this@MainActivity))
+                setOnClickListener { onPick(i) } }
+            seg.addView(b, LinearLayout.LayoutParams(0, dp(36), 1f))
+        }
+        row.addView(seg, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        return row
+    }
+    private fun switchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10)) }
+        row.addView(label(title, 15f, Theme.text(this)), LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(Switch(this).apply { isChecked = checked
+            setOnCheckedChangeListener { _, v -> onChange(v) } })
+        return row
+    }
+    private fun card(title: String, vararg rows: View): LinearLayout {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(label(title, 12f, Theme.sub(this), true).apply { setPadding(dp(6), dp(18), 0, dp(8)) })
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            background = glass(dp(16).toFloat(), Theme.card(this@MainActivity)) }
+        rows.forEachIndexed { i, r ->
+            box.addView(r)
+            if (i < rows.size - 1) box.addView(View(this).apply { setBackgroundColor(Theme.border(this@MainActivity)) },
+                LinearLayout.LayoutParams(-1, 1).apply { leftMargin = dp(14) })
+        }
+        wrap.addView(box); return wrap
+    }
+    private fun showSettings() {
+        val dialog = BottomSheetDialog(this)
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
+        col.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER })
+        col.addView(card("GIAO DIỆN",
+            segmentRow("Chế độ hiển thị", listOf("Tối", "Sáng", "Hệ thống"),
+                listOf("dark", "light", "system").indexOf(Prefs.theme).coerceAtLeast(0)) {
+                Prefs.theme = listOf("dark", "light", "system")[it]; applyTheme(); dialog.dismiss(); showSettings() },
+            segmentRow("Thanh địa chỉ", listOf("Mép trên", "Mép dưới"), if (Prefs.addressBottom) 1 else 0) {
+                Prefs.addressBottom = it == 1; layoutBars() }))
+        col.addView(card("TRẢI NGHIỆM XEM",
+            switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlock) { Prefs.adBlock = it; webView.reload() },
+            segmentRow("Nhảy Intro", listOf("60s", "85s", "90s", "120s"),
+                listOf(60, 85, 90, 120).indexOf(Prefs.introSkip).coerceAtLeast(0)) {
+                Prefs.introSkip = listOf(60, 85, 90, 120)[it] }))
+        val manualBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(6), dp(14), dp(12))
+            visibility = if (BypassManager.mode == BypassMode.MANUAL_PROXY) View.VISIBLE else View.GONE }
+        val hostIn = EditText(this).apply { hint = "Host"; setText(BypassManager.manualHost); setTextColor(Theme.text(this@MainActivity)) }
+        val portIn = EditText(this).apply { hint = "Port"; setText(BypassManager.manualPort.takeIf { it > 0 }?.toString() ?: "")
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER; setTextColor(Theme.text(this@MainActivity)) }
+        val userIn = EditText(this).apply { hint = "User (nếu có)"; setText(BypassManager.manualUser); setTextColor(Theme.text(this@MainActivity)) }
+        val passIn = EditText(this).apply { hint = "Pass (nếu có)"; setText(BypassManager.manualPass); setTextColor(Theme.text(this@MainActivity)) }
+        manualBox.addView(segmentRow("Loại", listOf("HTTP", "SOCKS5"), if (BypassManager.manualType == "SOCKS5") 1 else 0) {
+            BypassManager.manualType = if (it == 1) "SOCKS5" else "HTTP" })
+        manualBox.addView(hostIn); manualBox.addView(portIn); manualBox.addView(userIn); manualBox.addView(passIn)
+        manualBox.addView(Button(this).apply { text = "Lưu & kết nối"
+            setOnClickListener {
+                BypassManager.manualHost = hostIn.text.toString().trim()
+                BypassManager.manualPort = portIn.text.toString().toIntOrNull() ?: 0
+                BypassManager.manualUser = userIn.text.toString(); BypassManager.manualPass = passIn.text.toString()
+                BypassManager.mode = BypassMode.MANUAL_PROXY; BypassManager.apply(); updateShield(); webView.reload() } })
+        val changeProxy = Button(this).apply { text = "Đổi Proxy Free khác"; background = null
+            setTextColor(Theme.accent(this@MainActivity))
+            visibility = if (BypassManager.mode == BypassMode.AUTO_PROXY) View.VISIBLE else View.GONE
+            setOnClickListener { huntProxy() } }
+        col.addView(card("VƯỢT CHẶN MẠNG",
+            segmentRow("Chế độ", listOf("Tắt", "DPI", "Proxy", "Tay"), BypassManager.mode.ordinal) { i ->
+                BypassManager.mode = BypassMode.values()[i]
+                manualBox.visibility = if (i == 3) View.VISIBLE else View.GONE
+                changeProxy.visibility = if (i == 2) View.VISIBLE else View.GONE
+                if (i == 2 && BypassManager.autoHost.isBlank()) huntProxy()
+                else { BypassManager.apply(); updateShield(); if (home.visibility != View.VISIBLE) webView.reload() } },
+            switchRow("Tự săn Proxy khi DPI lỗi", BypassManager.autoFallback) { BypassManager.autoFallback = it },
+            changeProxy, manualBox))
+        val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14)); setOnClickListener { showDeleteData() } }
+        deleteRow.addView(label("🗑  Xóa lịch sử & dữ liệu web", 15f, Color.parseColor("#FF453A")),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        deleteRow.addView(label("›", 18f, Theme.sub(this)))
+        col.addView(card("QUYỀN RIÊNG TƯ", deleteRow))
+        scroll.addView(col); dialog.setContentView(scroll); dialog.show()
+    }
+    private fun showDeleteData() {
+        val labels = arrayOf("30 phút qua", "1 ngày qua", "7 ngày qua", "30 ngày qua", "Toàn bộ")
+        val spans = longArrayOf(30 * 60_000L, 24 * 3600_000L, 7 * 24 * 3600_000L, 30 * 24 * 3600_000L, Long.MAX_VALUE)
+        AlertDialog.Builder(this).setTitle("Xóa lịch sử & dữ liệu web").setItems(labels) { _, i ->
+            val since = if (spans[i] == Long.MAX_VALUE) 0L else System.currentTimeMillis() - spans[i]
+            WatchHistoryManager.clearSince(since)
+            if (spans[i] == Long.MAX_VALUE) { Prefs.lastUrl = ""; Prefs.lastTitle = "" }
+            CookieManager.getInstance().removeAllCookies(null)
+            WebStorage.getInstance().deleteAllData()
+            webView.clearCache(true); webView.clearHistory()
+            toast("Đã xóa dữ liệu (${labels[i]})"); buildHome()
+        }.setNegativeButton("Hủy", null).show()
+    }
+    override fun onPause() {
+        super.onPause()
+        if (videoDuration > 0) webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
+    }
+    override fun onDestroy() { scope.cancel(); webView.destroy(); super.onDestroy() }
+}

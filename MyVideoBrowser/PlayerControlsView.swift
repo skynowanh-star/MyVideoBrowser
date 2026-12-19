@@ -30,7 +30,7 @@ extension PlayerControlsViewDelegate {
 /// native AVPlayer screen and the web Theater overlay: glass top capsule
 /// (PiP/Rotate/Aspect/Rate), right side menu (lock/sleep/rate/gestures),
 /// glass center cluster, glass bottom seek capsule with AirPlay + loop,
-/// press-and-hold 2x boost, auto-hide, brightness/volume/seek gestures
+/// press-and-hold boost, auto-hide, brightness/volume/seek gestures
 /// with a HUD above the center cluster. The owner only supplies playback
 /// state and reacts to delegate actions.
 final class PlayerControlsView: UIView {
@@ -62,6 +62,8 @@ final class PlayerControlsView: UIView {
     private let sleepMenuButton = UIButton(type: .system)
     private let rateMenuButton = UIButton(type: .system)
     private let gesturesMenuButton = UIButton(type: .system)
+    private let longPressMenuButton = UIButton(type: .system)
+    private let seekIntervalMenuButton = UIButton(type: .system)
     private let hudLabel = UILabel()
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
@@ -150,6 +152,7 @@ final class PlayerControlsView: UIView {
         }
         updateAspectRatioButton()
         updateLoopButton()
+        updateCenterSeekButtons()
         updateMenuTitles()
         setSideMenuOpen(false, animated: false)
         unlockGlass?.isHidden = true
@@ -185,7 +188,7 @@ final class PlayerControlsView: UIView {
         durationLabel.text = Self.formatTime(self.duration)
         let playSymbol = paused ? "play.fill" : "pause.fill"
         centerPlayPauseButton.setImage(UIImage(systemName: playSymbol), for: .normal)
-        // While boosting, the reported rate is the temporary 2x; never
+        // While boosting, the reported rate is temporary; never
         // let it overwrite the user's selected rate.
         if !isBoosting, rate > 0,
            let index = rates.firstIndex(where: { abs($0 - rate) < 0.01 }) {
@@ -296,8 +299,10 @@ final class PlayerControlsView: UIView {
         configureMenuButton(sleepMenuButton, symbol: "moon.zzz.fill", action: #selector(sleepTapped(_:)))
         configureMenuButton(rateMenuButton, symbol: "speedometer", action: #selector(rateTapped(_:)))
         configureMenuButton(gesturesMenuButton, symbol: "hand.draw.fill", action: #selector(gesturesTapped))
+        configureMenuButton(longPressMenuButton, symbol: "forward.fill", action: #selector(longPressSpeedTapped(_:)))
+        configureMenuButton(seekIntervalMenuButton, symbol: "goforward.10", action: #selector(seekIntervalTapped(_:)))
         let menuStack = UIStackView(
-            arrangedSubviews: [lockMenuButton, sleepMenuButton, rateMenuButton, gesturesMenuButton]
+            arrangedSubviews: [lockMenuButton, sleepMenuButton, rateMenuButton, gesturesMenuButton, longPressMenuButton, seekIntervalMenuButton]
         )
         menuStack.axis = .vertical
         menuStack.spacing = 2
@@ -309,6 +314,7 @@ final class PlayerControlsView: UIView {
         configureCenterButton(centerBackButton, symbol: "gobackward.10", pointSize: 22, action: #selector(centerBackTapped))
         configureCenterButton(centerPlayPauseButton, symbol: "pause.fill", pointSize: 30, action: #selector(playPauseTapped))
         configureCenterButton(centerForwardButton, symbol: "goforward.10", pointSize: 22, action: #selector(centerForwardTapped))
+        updateCenterSeekButtons()
         centerControlsStack.axis = .horizontal
         centerControlsStack.alignment = .center
         centerControlsStack.spacing = 28
@@ -415,6 +421,8 @@ final class PlayerControlsView: UIView {
             sleepMenuButton.heightAnchor.constraint(equalToConstant: 44),
             rateMenuButton.heightAnchor.constraint(equalToConstant: 44),
             gesturesMenuButton.heightAnchor.constraint(equalToConstant: 44),
+            longPressMenuButton.heightAnchor.constraint(equalToConstant: 44),
+            seekIntervalMenuButton.heightAnchor.constraint(equalToConstant: 44),
 
             unlock.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             unlock.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 8),
@@ -631,6 +639,35 @@ final class PlayerControlsView: UIView {
             for: .normal
         )
         gesturesMenuButton.tintColor = gesturesEnabled ? .white : .systemGray
+        longPressMenuButton.setTitle(
+            "Tốc độ nhấn giữ (\(Self.formatRate(Double(PlayerPreferences.shared.longPressSpeed))))",
+            for: .normal
+        )
+        seekIntervalMenuButton.setTitle(
+            "Thời gian tua (\(PlayerPreferences.shared.seekInterval)s)",
+            for: .normal
+        )
+    }
+
+    /// Center seek buttons follow the saved seek interval: SF Symbol
+    /// gobackward.N/goforward.N when iOS provides it, plain bold text
+    /// otherwise.
+    private func updateCenterSeekButtons() {
+        let sec = PlayerPreferences.shared.seekInterval
+        updateCenterSeekButton(centerBackButton, symbol: "gobackward.\(sec)", title: "-\(sec)s")
+        updateCenterSeekButton(centerForwardButton, symbol: "goforward.\(sec)", title: "+\(sec)s")
+    }
+
+    private func updateCenterSeekButton(_ button: UIButton, symbol: String, title: String) {
+        if let image = UIImage(systemName: symbol) {
+            button.setImage(image, for: .normal)
+            button.setTitle(nil, for: .normal)
+        } else {
+            button.setImage(nil, for: .normal)
+            button.setTitle(title, for: .normal)
+            button.setTitleColor(.white, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 15, weight: .bold)
+        }
     }
 
     private func showHUD(_ text: String, duration: TimeInterval = 0.9) {
@@ -704,6 +741,50 @@ final class PlayerControlsView: UIView {
         delegate?.playerControls(self, didToggleGestures: gesturesEnabled)
     }
 
+    @objc private func longPressSpeedTapped(_ sender: UIButton) {
+        cancelAutoHide()
+        let sheet = UIAlertController(
+            title: "Tốc độ nhấn giữ",
+            message: nil,
+            preferredStyle: .actionSheet
+        )
+        for speed in [Float(1.5), 2.0, 2.5, 3.0] {
+            let isCurrent = abs(PlayerPreferences.shared.longPressSpeed - speed) < 0.01
+            let title = Self.formatRate(Double(speed)) + (isCurrent ? " ✓" : "")
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                PlayerPreferences.shared.longPressSpeed = speed
+                self?.updateMenuTitles()
+                self?.scheduleAutoHide()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel) { [weak self] _ in
+            self?.scheduleAutoHide()
+        })
+        presentSheet(sheet, anchor: sender)
+    }
+
+    @objc private func seekIntervalTapped(_ sender: UIButton) {
+        cancelAutoHide()
+        let sheet = UIAlertController(
+            title: "Thời gian tua",
+            message: nil,
+            preferredStyle: .actionSheet
+        )
+        for sec in [5, 10, 15, 30, 60, 90] {
+            let title = "\(sec)s" + (PlayerPreferences.shared.seekInterval == sec ? " ✓" : "")
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                PlayerPreferences.shared.seekInterval = sec
+                self?.updateMenuTitles()
+                self?.updateCenterSeekButtons()
+                self?.scheduleAutoHide()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel) { [weak self] _ in
+            self?.scheduleAutoHide()
+        })
+        presentSheet(sheet, anchor: sender)
+    }
+
     @objc private func loopTapped() {
         isLooping.toggle()
         updateLoopButton()
@@ -725,12 +806,12 @@ final class PlayerControlsView: UIView {
     }
 
     @objc private func centerBackTapped() {
-        seekBy(-10)
+        seekBy(-Double(PlayerPreferences.shared.seekInterval))
         scheduleAutoHide()
     }
 
     @objc private func centerForwardTapped() {
-        seekBy(10)
+        seekBy(Double(PlayerPreferences.shared.seekInterval))
         scheduleAutoHide()
     }
 
@@ -851,7 +932,7 @@ final class PlayerControlsView: UIView {
             panGesture?.isEnabled = false
             setSideMenuOpen(false, animated: true)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            delegate?.playerControls(self, didSetTemporaryRate: 2.0)
+            delegate?.playerControls(self, didSetTemporaryRate: Double(PlayerPreferences.shared.longPressSpeed))
         case .ended, .cancelled, .failed:
             guard isBoosting else { return }
             isBoosting = false
@@ -881,7 +962,8 @@ final class PlayerControlsView: UIView {
     @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
         guard !isLocked, !isBoosting else { return }
         let location = recognizer.location(in: self)
-        seekBy(location.x < bounds.width / 2 ? -10 : 10)
+        let interval = Double(PlayerPreferences.shared.seekInterval)
+        seekBy(location.x < bounds.width / 2 ? -interval : interval)
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
@@ -914,14 +996,16 @@ final class PlayerControlsView: UIView {
                 }
             case .horizontal:
                 if abs(translation.x) > 40 {
-                    showHUD(translation.x > 0 ? "⏩ +10s" : "⏪ -10s")
+                    let sec = PlayerPreferences.shared.seekInterval
+                    showHUD(translation.x > 0 ? "+\(sec)s" : "-\(sec)s")
                 }
             case .undecided:
                 break
             }
         case .ended:
             if panDirection == .horizontal, abs(translation.x) > 40 {
-                seekBy(translation.x > 0 ? 10 : -10)
+                let interval = Double(PlayerPreferences.shared.seekInterval)
+                seekBy(translation.x > 0 ? interval : -interval)
             }
             panDirection = .undecided
             scheduleAutoHide()
@@ -934,7 +1018,8 @@ final class PlayerControlsView: UIView {
     }
 
     private func seekBy(_ seconds: Double) {
-        showHUD(seconds < 0 ? "⏪ -10s" : "⏩ +10s")
+        let sec = Int(abs(seconds).rounded())
+        showHUD(seconds < 0 ? "-\(sec)s" : "+\(sec)s")
         delegate?.playerControls(self, didSeekBy: seconds)
     }
 
@@ -997,7 +1082,7 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
         // the top/bottom bars, the center cluster or the side menu
         // belongs to those controls — never turn it into
         // tap/double-tap/pan/long-press gestures (dragging the slider
-        // must not become a ±10s swipe, and buttons must receive taps).
+        // must not become a seek swipe, and buttons must receive taps).
         if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) { return false }
         return true
     }

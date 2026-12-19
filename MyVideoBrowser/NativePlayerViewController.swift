@@ -20,6 +20,12 @@ final class NativePlayerViewController: UIViewController {
     /// to the web Theater Mode fallback instead of leaving a black screen.
     var onFailureFallback: ((Double, Int?) -> Void)?
 
+    /// Called once when the item first reaches `.readyToPlay`. The
+    /// browser pauses the web video only then — pausing earlier would
+    /// leave a black, paused web video if this player fails over to
+    /// Theater.
+    var onReadyToPlay: (() -> Void)?
+
     private let streamURL: URL
     /// Attempt 1: Referer = frameURL, Origin = frameOrigin.
     private let referer: String?
@@ -48,7 +54,7 @@ final class NativePlayerViewController: UIViewController {
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 1
-    private var playerOrientationMask: UIInterfaceOrientationMask?
+    private var didNotifyReadyToPlay = false
 
     init(
         streamURL: URL,
@@ -90,7 +96,7 @@ final class NativePlayerViewController: UIViewController {
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        playerOrientationMask ?? .allButUpsideDown
+        OrientationManager.lockMask
     }
 
     override var shouldAutorotate: Bool { true }
@@ -201,6 +207,10 @@ final class NativePlayerViewController: UIViewController {
         } else if item.status == .readyToPlay {
             statusLabel.isHidden = true
             seekToStartTimeIfNeeded()
+            if !didNotifyReadyToPlay {
+                didNotifyReadyToPlay = true
+                onReadyToPlay?()
+            }
         }
     }
 
@@ -311,7 +321,6 @@ final class NativePlayerViewController: UIViewController {
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24)
         ])
         controlsView.resetForPresentation()
-        controlsView.showToast("Chế độ: AVPlayer")
     }
 
     // MARK: - UI updates
@@ -380,6 +389,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         guard !isClosing, !didFallBackToTheater else { return }
         isClosing = true
         controlsView.cancelSleepTimer()
+        OrientationManager.force(.portrait, on: self)
         let position = player.currentTime().seconds
         player.pause()
         dismiss(animated: true) { [weak self] in
@@ -388,9 +398,15 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     }
 
     func playerControlsDidTapRotate(_ controls: PlayerControlsView) {
-        let isPortrait = view.window?.windowScene?.interfaceOrientation.isPortrait ?? true
-        playerOrientationMask = isPortrait ? .landscape : .portrait
-        requestPlayerOrientation(playerOrientationMask ?? .allButUpsideDown)
+        // Exactly one mask at a time so the geometry request wins over
+        // the Control Center portrait lock.
+        let target: UIInterfaceOrientationMask =
+            OrientationManager.lockMask == .portrait ? .landscapeRight : .portrait
+        OrientationManager.force(target, on: self)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didToggleFill isFill: Bool) {
+        playerLayer.videoGravity = isFill ? .resizeAspectFill : .resizeAspect
     }
 
     func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView) {

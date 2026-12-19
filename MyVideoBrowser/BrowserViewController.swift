@@ -56,9 +56,14 @@ final class BrowserViewController: UIViewController {
     private var hasDetectedVideo = false
     private var isVideoPlaying = false
     private var isTheaterActive = false
+    private var isNativePlayerPresented = false
+    private var lastAutoOpenAt: Date?
+    /// Orientation the user explicitly asked for in the player; nil means
+    /// the default `.allButUpsideDown` while the player is open.
+    private var playerOrientationMask: UIInterfaceOrientationMask?
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        .allButUpsideDown
+        playerOrientationMask ?? .allButUpsideDown
     }
 
     override var shouldAutorotate: Bool { true }
@@ -367,7 +372,7 @@ final class BrowserViewController: UIViewController {
         if let streamURL = detectedStreamURL {
             openNativePlayer(streamURL: streamURL)
         } else {
-            enterTheaterFallback()
+            enterTheaterFallback(reason: "không thấy m3u8")
         }
     }
 
@@ -427,17 +432,21 @@ final class BrowserViewController: UIViewController {
                 title: self.webView.title
             )
             player.onClose = { [weak self] position in
+                self?.isNativePlayerPresented = false
                 // Sync the web video back to where the native player stopped.
                 guard position > 0 else { return }
                 self?.evaluateInVideoFrame(
                     "window.__playerControl && window.__playerControl.seekTo(\(position));"
                 )
             }
-            player.onFailureFallback = { [weak self] position in
+            player.onFailureFallback = { [weak self] position, errorCode in
                 // Both Referer attempts failed: switch to web Theater Mode
                 // and resume the web video instead of a black screen.
                 guard let self else { return }
-                self.enterTheaterFallback()
+                self.isNativePlayerPresented = false
+                self.enterTheaterFallback(
+                    reason: "lỗi AVPlayer \(errorCode.map(String.init) ?? "?")"
+                )
                 if position > 0 {
                     self.evaluateInVideoFrame(
                         "window.__playerControl && window.__playerControl.seekTo(\(position));"
@@ -447,6 +456,7 @@ final class BrowserViewController: UIViewController {
                     "window.__playerControl && window.__playerControl.play();"
                 )
             }
+            self.isNativePlayerPresented = true
             self.present(player, animated: true)
         }
     }
@@ -477,8 +487,17 @@ final class BrowserViewController: UIViewController {
     /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
     /// theater: hide browser chrome, stretch the iframe (main frame) and
     /// the video inside it (video frame), show the native overlay controls.
-    private func enterTheaterFallback() {
+    private func enterTheaterFallback(reason: String = "không thấy m3u8") {
         isTheaterActive = true
+        playerOrientationMask = nil
+        // Black backdrop + web view cover the ENTIRE screen (topAnchor to
+        // bottomAnchor, no safe-area gap) so the website header cannot
+        // peek above the player; only the control bars sit in safe area.
+        view.backgroundColor = .black
+        webView.backgroundColor = .black
+        webView.scrollView.backgroundColor = .black
+        webView.scrollView.contentInset = .zero
+        additionalSafeAreaInsets = .zero
         topBar.isHidden = true
         progressView.isHidden = true
         webViewTopBelowBarConstraint.isActive = false
@@ -499,11 +518,14 @@ final class BrowserViewController: UIViewController {
         )
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
         overlayView.setTitle(webView.title)
-        overlayView.show()
+        overlayView.show(toast: "Chế độ: Theater (Lý do: \(reason))")
     }
 
     private func exitTheaterFallback() {
         isTheaterActive = false
+        playerOrientationMask = nil
+        view.backgroundColor = .systemBackground
+        setNeedsUpdateOfSupportedInterfaceOrientations()
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
         overlayView.hide()
@@ -633,6 +655,19 @@ extension BrowserViewController: WKScriptMessageHandler {
                 rate: rate
             )
         }
+        if event == "fullscreenRequested" {
+            // The web player asked for fullscreen: open the app player
+            // instead. Guard against loops/duplicates while the app
+            // player is already open or was just auto-opened.
+            let now = Date()
+            let recentlyOpened = lastAutoOpenAt.map { now.timeIntervalSince($0) < 2 } ?? false
+            if !isTheaterActive, !isNativePlayerPresented, !recentlyOpened {
+                lastAutoOpenAt = now
+                activeVideoFrame = message.frameInfo
+                hasDetectedVideo = true
+                floatingPlayerTapped()
+            }
+        }
         if event == "ended" {
             isVideoPlaying = false
         }
@@ -669,6 +704,14 @@ extension BrowserViewController: VideoOverlayViewDelegate {
     }
 
     func overlayDidTapRotate(_ overlay: VideoOverlayView) {
-        togglePlayerOrientation()
+        // Update state first, then setNeeds..., then geometry request
+        // (requestPlayerOrientation does the last two in that order).
+        let isPortrait = view.window?.windowScene?.interfaceOrientation.isPortrait ?? true
+        playerOrientationMask = isPortrait ? .landscape : .portrait
+        requestPlayerOrientation(playerOrientationMask ?? .allButUpsideDown)
+    }
+
+    func overlaySleepTimerDidFire(_ overlay: VideoOverlayView) {
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
     }
 }

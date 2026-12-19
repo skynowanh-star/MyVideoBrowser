@@ -44,9 +44,10 @@ final class BrowserViewController: UIViewController {
     /// command must be evaluated in this frame or it silently does nothing.
     private var activeVideoFrame: WKFrameInfo?
     private var detectedStreamURL: URL?
-    /// Priority of detectedStreamURL: 3 currentSrc, 2 XHR/fetch,
-    /// 1 performance entries. Lower priority never overwrites higher.
-    private var detectedStreamPriority = 0
+    /// Priority of detectedStreamURL: 1 currentSrc, 2 XHR/fetch,
+    /// 3 performance entries. Lower number wins; overwrite only when
+    /// the new priority is <= the current one.
+    private var detectedStreamPriority = Int.max
     /// document.referrer of the video frame (usually the parent film page).
     private var streamReferrer: String?
     /// window.location.href of the frame that owns the video (the player
@@ -309,7 +310,7 @@ final class BrowserViewController: UIViewController {
     private func resetVideoState() {
         activeVideoFrame = nil
         detectedStreamURL = nil
-        detectedStreamPriority = 0
+        detectedStreamPriority = Int.max
         streamReferrer = nil
         streamFrameURL = nil
         streamFrameOrigin = nil
@@ -418,48 +419,30 @@ final class BrowserViewController: UIViewController {
                 referrers: [primaryReferer, fallbackReferer, parentURL]
             )
 
-            func makeHeaders(referer: String?, origin: String?) -> [String: String] {
-                var headers: [String: String] = [:]
-                if let userAgent, !userAgent.isEmpty {
-                    headers["User-Agent"] = userAgent
-                }
-                if let referer, !referer.isEmpty {
-                    headers["Referer"] = referer
-                }
-                if let origin, !origin.isEmpty {
-                    headers["Origin"] = origin
-                }
-                if !cookieHeader.isEmpty {
-                    headers["Cookie"] = cookieHeader
-                }
-                return headers
-            }
-
             let player = NativePlayerViewController(
                 streamURL: streamURL,
-                httpHeaders: makeHeaders(referer: primaryReferer, origin: primaryOrigin),
-                fallbackHTTPHeaders: fallbackReferer.map {
-                    makeHeaders(referer: $0, origin: fallbackOrigin)
-                },
+                referer: primaryReferer,
+                origin: primaryOrigin,
+                userAgent: userAgent,
+                cookieHeader: cookieHeader,
+                fallbackReferer: fallbackReferer,
+                fallbackOrigin: fallbackOrigin,
                 startTime: startTime,
                 rate: rate,
                 title: self.webView.title
             )
             player.onClose = { [weak self] position in
                 self?.isNativePlayerPresented = false
-                // Sync the web video back to where the native player stopped.
                 guard position > 0 else { return }
                 self?.evaluateInVideoFrame(
                     "window.__playerControl && window.__playerControl.seekTo(\(position));"
                 )
             }
             player.onFailureFallback = { [weak self] position, errorCode in
-                // Both Referer attempts failed: switch to web Theater Mode
-                // and resume the web video instead of a black screen.
                 guard let self else { return }
                 self.isNativePlayerPresented = false
                 self.enterTheaterFallback(
-                    reason: "lỗi AVPlayer \(errorCode.map(String.init) ?? "?") [\(Self.shortStreamLabel(streamURL))]"
+                    reason: "AVPlayer \(errorCode.map(String.init) ?? "?") | \(Self.shortStreamLabel(streamURL))"
                 )
                 if position > 0 {
                     self.evaluateInVideoFrame(
@@ -658,9 +641,9 @@ extension BrowserViewController: WKScriptMessageHandler {
            let url = URL(string: stream),
            Self.isCleanStreamURL(url) {
             let priority = (body["streamPriority"] as? NSNumber)?.intValue ?? 2
-            // currentSrc (3) > XHR/fetch (2) > performance (1): a worse
-            // source never overwrites a better link already found.
-            if detectedStreamURL == nil || priority >= detectedStreamPriority {
+            // 1 currentSrc, 2 XHR/fetch, 3 performance: overwrite only
+            // when new priority <= current priority.
+            if detectedStreamURL == nil || priority <= detectedStreamPriority {
                 detectedStreamURL = url
                 detectedStreamPriority = priority
             }

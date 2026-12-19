@@ -87,6 +87,7 @@ enum VideoBridgeScript {
                 streamURL: lastStreamURL,
                 referrer: document.referrer || '',
                 userAgent: navigator.userAgent || '',
+                frameURL: window.location.href,
                 pageURL: window.location.href
             };
         }
@@ -292,33 +293,105 @@ enum VideoBridgeScript {
             return best;
         }
 
+        function iframeMatchingURL(expectedURL) {
+            if (!expectedURL) { return null; }
+            var iframes = document.querySelectorAll('iframe');
+            for (var i = 0; i < iframes.length; i++) {
+                var src = iframes[i].src || '';
+                if (src === expectedURL) { return iframes[i]; }
+            }
+            // Loose match: same origin + path (query strings may differ
+            // between the iframe src attribute and the frame request URL).
+            try {
+                var expected = new URL(expectedURL);
+                for (var j = 0; j < iframes.length; j++) {
+                    try {
+                        var candidate = new URL(iframes[j].src || '', window.location.href);
+                        if (candidate.origin === expected.origin &&
+                            candidate.pathname === expected.pathname) {
+                            return iframes[j];
+                        }
+                    } catch (e) {}
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        var iframeFindListener = null;
+        var iframeFindTimer = null;
+
+        function cancelIframeFind() {
+            if (iframeFindListener) {
+                window.removeEventListener('message', iframeFindListener, true);
+                iframeFindListener = null;
+            }
+            if (iframeFindTimer) {
+                clearTimeout(iframeFindTimer);
+                iframeFindTimer = null;
+            }
+        }
+
+        function stretchIframe(iframe) {
+            cancelIframeFind();
+            if (iframeTheaterEnabled) { return; }
+            iframeTheaterEnabled = true;
+            savedIframeState = {
+                element: iframe,
+                style: iframe.getAttribute('style'),
+                rootOverflow: document.documentElement.style.overflow,
+                bodyOverflow: document.body ? document.body.style.overflow : ''
+            };
+            fullscreenStyle(iframe);
+            document.documentElement.style.overflow = 'hidden';
+            if (document.body) {
+                document.body.style.overflow = 'hidden';
+            }
+        }
+
         // Theater from the main frame: stretch the player <iframe> itself to
-        // the full viewport. Used only for the blob: fallback, where the
+        // the full viewport. Used only for the blob:/MSE fallback, where the
         // stream cannot be handed to AVPlayer. Swift runs this in the main
         // frame on purpose; the in-frame video stretch runs separately in
         // the video's own frame via enterTheaterMode.
-        function enterIframeTheater(enable) {
+        //
+        // Choosing the right iframe (NOT by size first): this installs a
+        // message listener, then Swift tells the video frame to announce
+        // itself with window.top.postMessage. The iframe whose
+        // contentWindow === event.source is the one containing the video.
+        // If that does not arrive in time, fall back to matching the frame
+        // request URL Swift passed in, and only then to the largest iframe.
+        function enterIframeTheater(enable, expectedFrameURL) {
             if (enable) {
-                if (iframeTheaterEnabled) { return; }
-                var iframe = largestIframe();
-                if (!iframe) {
+                if (iframeTheaterEnabled || iframeFindListener) { return; }
+                if (document.querySelectorAll('iframe').length === 0) {
                     // No iframe: the video lives in this frame.
                     enterVideoTheater(true);
                     return;
                 }
-                iframeTheaterEnabled = true;
-                savedIframeState = {
-                    element: iframe,
-                    style: iframe.getAttribute('style'),
-                    rootOverflow: document.documentElement.style.overflow,
-                    bodyOverflow: document.body ? document.body.style.overflow : ''
+                iframeFindListener = function (event) {
+                    if (!event.data || event.data.type !== '__MYBROWSER_FIND_VIDEO_IFRAME') {
+                        return;
+                    }
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                        if (iframes[i].contentWindow === event.source) {
+                            stretchIframe(iframes[i]);
+                            return;
+                        }
+                    }
                 };
-                fullscreenStyle(iframe);
-                document.documentElement.style.overflow = 'hidden';
-                if (document.body) {
-                    document.body.style.overflow = 'hidden';
-                }
+                window.addEventListener('message', iframeFindListener, true);
+                iframeFindTimer = setTimeout(function () {
+                    var iframe = iframeMatchingURL(expectedFrameURL) || largestIframe();
+                    if (iframe) {
+                        stretchIframe(iframe);
+                    } else {
+                        cancelIframeFind();
+                        enterVideoTheater(true);
+                    }
+                }, 800);
             } else {
+                cancelIframeFind();
                 if (!iframeTheaterEnabled) {
                     enterVideoTheater(false);
                     return;
@@ -338,6 +411,19 @@ enum VideoBridgeScript {
                     savedIframeState = null;
                 }
             }
+        }
+
+        // Called in the frame that owns the <video>: announce ourselves to
+        // the top frame so it can identify exactly which <iframe> contains
+        // this video (cross-origin safe via postMessage + event.source).
+        function announceVideoIframe() {
+            try {
+                if (window.top && window.top !== window) {
+                    window.top.postMessage(
+                        { type: '__MYBROWSER_FIND_VIDEO_IFRAME' }, '*'
+                    );
+                }
+            } catch (e) {}
         }
 
         window.__playerControl = {
@@ -381,7 +467,8 @@ enum VideoBridgeScript {
                 send('ratechange', video);
             },
             enterTheaterMode: enterVideoTheater,
-            enterIframeTheater: enterIframeTheater
+            enterIframeTheater: enterIframeTheater,
+            announceVideoIframe: announceVideoIframe
         };
     })();
     """#

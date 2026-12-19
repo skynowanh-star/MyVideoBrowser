@@ -662,15 +662,33 @@ enum VideoBridgeScript {
                 if (seconds >= 0) {
                     v.currentTime = clampTime(v, seconds);
                 }
+                // YouTube/Facebook often resume muted; force sound on.
+                v.muted = false;
+                v.volume = 1;
+                var unmute = function () {
+                    v.muted = false;
+                    v.volume = 1;
+                    var selectors = '.ytp-unmute,' +
+                        '.ytm-mute-button[aria-pressed="true"],' +
+                        '[aria-label="Unmute"],[aria-label="Bật tiếng"]';
+                    var button = document.querySelector(selectors);
+                    if (button) { button.click(); }
+                };
                 var promise = v.play();
-                if (promise && promise.catch) {
-                    promise.catch(function () {
+                if (promise && promise.then) {
+                    promise.then(function () {
+                        setTimeout(unmute, 400);
+                    }).catch(function () {
                         v.muted = true;
                         var retry = v.play();
-                        if (retry && retry.catch) {
-                            retry.catch(function () {});
+                        if (retry && retry.then) {
+                            retry.then(function () {
+                                setTimeout(unmute, 400);
+                            }).catch(function () {});
                         }
                     });
+                } else {
+                    setTimeout(unmute, 400);
                 }
                 if (theaterEnabled) {
                     window.__myBrowserStartSyncTimer();

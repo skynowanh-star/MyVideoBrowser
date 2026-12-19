@@ -64,12 +64,13 @@ final class BrowserViewController: UIViewController {
     private var isTheaterActive = false
     private var isNativePlayerPresented = false
     private var lastAutoOpenAt: Date?
-    /// Orientation the user explicitly asked for in the player; nil means
-    /// the default `.allButUpsideDown` while the player is open.
-    private var playerOrientationMask: UIInterfaceOrientationMask?
+    /// Stream hosts whose native playback already failed (e.g. -12642).
+    /// Reopening a stream from one of these goes straight to Theater
+    /// instead of flashing a black native player first.
+    private var failedNativeHosts: Set<String> = []
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        playerOrientationMask ?? .allButUpsideDown
+        OrientationManager.lockMask
     }
 
     override var shouldAutorotate: Bool { true }
@@ -107,6 +108,7 @@ final class BrowserViewController: UIViewController {
     private func setupWebView() {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
+        configuration.allowsPictureInPictureMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.allowsAirPlayForMediaPlayback = true
 
@@ -377,18 +379,19 @@ final class BrowserViewController: UIViewController {
     // MARK: - Opening the dedicated player (hybrid)
 
     @objc private func floatingPlayerTapped() {
-        if let streamURL = detectedStreamURL {
+        if let streamURL = detectedStreamURL,
+           !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
             openNativePlayer(streamURL: streamURL)
         } else {
-            enterTheaterFallback(reason: "không thấy m3u8")
+            enterTheaterFallback()
         }
     }
 
     /// Case A: clean `.m3u8` / `.mp4` stream -> native AVPlayer.
     private func openNativePlayer(streamURL: URL) {
-        // Pause the web video first, in its own frame, so audio does not
-        // double up with the native player.
-        evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
+        // Do NOT pause the web video yet: if AVPlayer fails (e.g.
+        // -12642) and falls back to Theater, a pre-paused web video
+        // shows black. It is paused from onReadyToPlay instead.
 
         // Primary Referer: the player iframe URL itself (most film CDNs
         // check the embedded player's domain). Retry Referer: the parent
@@ -438,12 +441,20 @@ final class BrowserViewController: UIViewController {
                     "window.__playerControl && window.__playerControl.seekTo(\(position));"
                 )
             }
-            player.onFailureFallback = { [weak self] position, errorCode in
+            player.onReadyToPlay = { [weak self] in
+                // Native playback is real now: pause the web video in
+                // its own frame so audio does not double up.
+                self?.evaluateInVideoFrame(
+                    "window.__playerControl && window.__playerControl.pause();"
+                )
+            }
+            player.onFailureFallback = { [weak self] position, _ in
                 guard let self else { return }
                 self.isNativePlayerPresented = false
-                self.enterTheaterFallback(
-                    reason: "AVPlayer \(errorCode.map(String.init) ?? "?") | \(Self.shortStreamLabel(streamURL))"
-                )
+                if let host = streamURL.host?.lowercased() {
+                    self.failedNativeHosts.insert(host)
+                }
+                self.enterTheaterFallback()
                 if position > 0 {
                     self.evaluateInVideoFrame(
                         "window.__playerControl && window.__playerControl.seekTo(\(position));"
@@ -491,19 +502,11 @@ final class BrowserViewController: UIViewController {
         return "\(scheme)://\(host)"
     }
 
-    /// Short diagnostic label like `cdn.example.com/...mp4` for the toast.
-    static func shortStreamLabel(_ url: URL) -> String {
-        let host = url.host ?? "?"
-        let ext = url.pathExtension.lowercased()
-        return ext.isEmpty ? host : "\(host)/...\(ext)"
-    }
-
     /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
     /// theater: hide browser chrome, stretch the iframe (main frame) and
     /// the video inside it (video frame), show the native overlay controls.
-    private func enterTheaterFallback(reason: String = "không thấy m3u8") {
+    private func enterTheaterFallback() {
         isTheaterActive = true
-        playerOrientationMask = nil
         // Black backdrop + web view cover the ENTIRE screen (topAnchor to
         // bottomAnchor, no safe-area gap) so the website header cannot
         // peek above the player; only the control bars sit in safe area.
@@ -532,14 +535,13 @@ final class BrowserViewController: UIViewController {
         )
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
         overlayView.setTitle(webView.title)
-        overlayView.show(toast: "Chế độ: Theater (Lý do: \(reason))")
+        overlayView.show()
     }
 
     private func exitTheaterFallback() {
         isTheaterActive = false
-        playerOrientationMask = nil
         view.backgroundColor = .systemBackground
-        setNeedsUpdateOfSupportedInterfaceOrientations()
+        OrientationManager.force(.portrait, on: self)
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
         overlayView.hide()
@@ -727,11 +729,21 @@ extension BrowserViewController: VideoOverlayViewDelegate {
     }
 
     func overlayDidTapRotate(_ overlay: VideoOverlayView) {
-        // Update state first, then setNeeds..., then geometry request
-        // (requestPlayerOrientation does the last two in that order).
-        let isPortrait = view.window?.windowScene?.interfaceOrientation.isPortrait ?? true
-        playerOrientationMask = isPortrait ? .landscape : .portrait
-        requestPlayerOrientation(playerOrientationMask ?? .allButUpsideDown)
+        // Exactly one mask at a time so the geometry request wins over
+        // the Control Center portrait lock.
+        let target: UIInterfaceOrientationMask =
+            OrientationManager.lockMask == .portrait ? .landscapeRight : .portrait
+        OrientationManager.force(target, on: self)
+    }
+
+    func overlayDidTapPiP(_ overlay: VideoOverlayView) {
+        evaluateInVideoFrame("window.__myBrowserEnterPiP && window.__myBrowserEnterPiP();")
+    }
+
+    func overlay(_ overlay: VideoOverlayView, didToggleFill isFill: Bool) {
+        evaluateInVideoFrame(
+            "window.__myBrowserSetFill && window.__myBrowserSetFill(\(isFill));"
+        )
     }
 
     func overlaySleepTimerDidFire(_ overlay: VideoOverlayView) {

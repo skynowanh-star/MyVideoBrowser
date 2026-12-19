@@ -9,6 +9,7 @@ protocol PlayerControlsViewDelegate: AnyObject {
     func playerControlsDidTapClose(_ controls: PlayerControlsView)
     func playerControlsDidTapRotate(_ controls: PlayerControlsView)
     func playerControlsDidTapPiP(_ controls: PlayerControlsView)
+    func playerControls(_ controls: PlayerControlsView, didToggleFill isFill: Bool)
     func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView)
 }
 
@@ -31,6 +32,7 @@ final class PlayerControlsView: UIView {
     private let titleLabel = UILabel()
     private let rotateButton = UIButton(type: .system)
     private let pipButton = UIButton(type: .system)
+    private let aspectRatioButton = UIButton(type: .system)
     private let sleepButton = UIButton(type: .system)
     private let lockButton = UIButton(type: .system)
     private let unlockButton = UIButton(type: .system)
@@ -44,8 +46,6 @@ final class PlayerControlsView: UIView {
     private let centerPlayPauseButton = UIButton(type: .system)
     private let centerForwardButton = UIButton(type: .system)
     private let hudLabel = UILabel()
-    private let toastLabel = UILabel()
-    private var toastHideWorkItem: DispatchWorkItem?
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
     private let rates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -55,6 +55,7 @@ final class PlayerControlsView: UIView {
     private var duration: Double = 0
     private var isScrubbing = false
     private var isLocked = false
+    private var isFill = false
     private var hideWorkItem: DispatchWorkItem?
     private var hudHideWorkItem: DispatchWorkItem?
 
@@ -96,21 +97,12 @@ final class PlayerControlsView: UIView {
     func resetForPresentation() {
         cancelSleepTimer()
         isLocked = false
+        isFill = false
+        updateAspectRatioButton()
         unlockButton.isHidden = true
+        // showControls() also (re)starts the 3-second auto-hide timer,
+        // so controls always fade out after the player opens.
         showControls()
-    }
-
-    /// Small diagnostic toast shown for 2 seconds when the player opens.
-    /// Sits ABOVE the center button cluster so it never covers Play.
-    func showToast(_ text: String) {
-        toastLabel.text = text
-        toastHideWorkItem?.cancel()
-        UIView.animate(withDuration: 0.15) { self.toastLabel.alpha = 1 }
-        let workItem = DispatchWorkItem { [weak self] in
-            UIView.animate(withDuration: 0.25) { self?.toastLabel.alpha = 0 }
-        }
-        toastHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: workItem)
     }
 
     /// Cancels the sleep timer. Called when leaving the player (Native
@@ -162,6 +154,11 @@ final class PlayerControlsView: UIView {
         configureIconButton(closeButton, symbol: "xmark", action: #selector(closeTapped))
         configureIconButton(rotateButton, symbol: "arrow.triangle.2.circlepath", action: #selector(rotateTapped))
         configureIconButton(pipButton, symbol: "pip.enter", action: #selector(pipTapped))
+        configureIconButton(
+            aspectRatioButton,
+            symbol: "arrow.up.left.and.arrow.down.right",
+            action: #selector(aspectRatioTapped)
+        )
         configureIconButton(sleepButton, symbol: "moon.zzz.fill", action: #selector(sleepTapped))
         configureIconButton(lockButton, symbol: "lock.open.fill", action: #selector(lockTapped))
         configureIconButton(unlockButton, symbol: "lock.fill", action: #selector(unlockTapped))
@@ -177,7 +174,9 @@ final class PlayerControlsView: UIView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let topRightStack = UIStackView(arrangedSubviews: [sleepButton, rotateButton, pipButton, lockButton])
+        let topRightStack = UIStackView(
+            arrangedSubviews: [sleepButton, rotateButton, aspectRatioButton, pipButton, lockButton]
+        )
         topRightStack.axis = .horizontal
         topRightStack.spacing = 4
         topRightStack.translatesAutoresizingMaskIntoConstraints = false
@@ -231,18 +230,6 @@ final class PlayerControlsView: UIView {
         hudLabel.alpha = 0
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        toastLabel.textColor = .white
-        toastLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        toastLabel.textAlignment = .center
-        toastLabel.numberOfLines = 2
-        toastLabel.adjustsFontSizeToFitWidth = true
-        toastLabel.minimumScaleFactor = 0.7
-        toastLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        toastLabel.layer.cornerRadius = 10
-        toastLabel.layer.masksToBounds = true
-        toastLabel.alpha = 0
-        toastLabel.translatesAutoresizingMaskIntoConstraints = false
-
         topBar.addSubview(closeButton)
         topBar.addSubview(titleLabel)
         topBar.addSubview(topRightStack)
@@ -254,7 +241,6 @@ final class PlayerControlsView: UIView {
         addSubview(centerControlsStack)
         addSubview(unlockButton)
         addSubview(hudLabel)
-        addSubview(toastLabel)
 
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: topAnchor),
@@ -273,6 +259,7 @@ final class PlayerControlsView: UIView {
             sleepButton.widthAnchor.constraint(equalToConstant: 40),
             rotateButton.widthAnchor.constraint(equalToConstant: 40),
             pipButton.widthAnchor.constraint(equalToConstant: 40),
+            aspectRatioButton.widthAnchor.constraint(equalToConstant: 40),
             lockButton.widthAnchor.constraint(equalToConstant: 40),
 
             titleLabel.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 8),
@@ -318,19 +305,13 @@ final class PlayerControlsView: UIView {
             centerForwardButton.widthAnchor.constraint(equalToConstant: 64),
             centerForwardButton.heightAnchor.constraint(equalToConstant: 64),
 
+            // HUD sits ABOVE the center cluster, never over Play.
             hudLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            hudLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hudLabel.bottomAnchor.constraint(equalTo: centerControlsStack.topAnchor, constant: -24),
             hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
             hudLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
             hudLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            hudLabel.heightAnchor.constraint(equalToConstant: 44),
-
-            toastLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            toastLabel.bottomAnchor.constraint(equalTo: centerControlsStack.topAnchor, constant: -16),
-            toastLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
-            toastLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            toastLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            toastLabel.heightAnchor.constraint(equalToConstant: 44)
+            hudLabel.heightAnchor.constraint(equalToConstant: 44)
         ])
     }
 
@@ -441,6 +422,21 @@ final class PlayerControlsView: UIView {
     @objc private func pipTapped() {
         delegate?.playerControlsDidTapPiP(self)
         scheduleAutoHide()
+    }
+
+    @objc private func aspectRatioTapped() {
+        isFill.toggle()
+        updateAspectRatioButton()
+        showHUD(isFill ? "Tỷ lệ: Fill" : "Tỷ lệ: Fit")
+        delegate?.playerControls(self, didToggleFill: isFill)
+        scheduleAutoHide()
+    }
+
+    private func updateAspectRatioButton() {
+        let symbol = isFill
+            ? "arrow.down.right.and.arrow.up.left"
+            : "arrow.up.left.and.arrow.down.right"
+        aspectRatioButton.setImage(UIImage(systemName: symbol), for: .normal)
     }
 
     @objc private func lockTapped() {
@@ -697,21 +693,6 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
         // button must actually receive its tap).
         if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) { return false }
         return true
-    }
-}
-
-extension UIViewController {
-    /// Requests an orientation with the iOS 16+ geometry API.
-    /// Order matters: update the supported-orientations state first
-    /// (`setNeedsUpdateOfSupportedInterfaceOrientations`), then ask the
-    /// window scene for the geometry change. `UIDevice.current.setValue`
-    /// no longer works on modern iOS.
-    func requestPlayerOrientation(_ orientations: UIInterfaceOrientationMask) {
-        setNeedsUpdateOfSupportedInterfaceOrientations()
-        guard let windowScene = view.window?.windowScene else { return }
-        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: orientations)) { error in
-            NSLog("MyVideoBrowser: orientation update failed: %@", error.localizedDescription)
-        }
     }
 }
 

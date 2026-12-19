@@ -350,7 +350,7 @@ final class BrowserViewController: UIViewController {
                   !self.isTheaterActive, !self.isNativePlayerPresented
             else { return }
             self.cancelAutoPlayFromHistory()
-            self.floatingPlayerTapped(autoPlay: true)
+            self.openPlayer(autoPlay: true)
         }
         autoPlayOpenTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: task)
@@ -649,10 +649,10 @@ final class BrowserViewController: UIViewController {
     // MARK: - Opening the dedicated player (hybrid)
 
     @objc private func floatingPlayerTapped() {
-        floatingPlayerTapped(autoPlay: false)
+        openPlayer(autoPlay: false)
     }
 
-    private func floatingPlayerTapped(autoPlay: Bool) {
+    private func openPlayer(autoPlay: Bool) {
         if let streamURL = detectedStreamURL,
            !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
             openNativePlayer(streamURL: streamURL)

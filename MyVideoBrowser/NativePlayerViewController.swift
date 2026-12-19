@@ -36,18 +36,11 @@ final class NativePlayerViewController: UIViewController {
     private var playerLayer: AVPlayerLayer!
     private var pictureInPictureController: AVPictureInPictureController?
     private var timeObserver: Any?
-    private var isScrubbing = false
     private var didSeekToStartTime = false
 
-    private let closeButton = UIButton(type: .system)
-    private let pipButton = UIButton(type: .system)
-    private let bottomBar = UIView()
-    private let playPauseButton = UIButton(type: .system)
-    private let currentTimeLabel = UILabel()
-    private let durationLabel = UILabel()
-    private let timeSlider = UISlider()
-    private let rateButton = UIButton(type: .system)
+    private let controlsView = PlayerControlsView()
     private let statusLabel = UILabel()
+    private let playerTitle: String?
 
     private let rates: [Float] = [1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 0
@@ -57,13 +50,15 @@ final class NativePlayerViewController: UIViewController {
         httpHeaders: [String: String],
         fallbackHTTPHeaders: [String: String]? = nil,
         startTime: Double,
-        rate: Double
+        rate: Double,
+        title: String? = nil
     ) {
         self.streamURL = streamURL
         self.httpHeaders = httpHeaders
         self.fallbackHTTPHeaders = fallbackHTTPHeaders
         self.startTime = max(0, startTime)
         self.desiredRate = Float(rate > 0 ? rate : 1)
+        self.playerTitle = title
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         if let index = rates.firstIndex(where: { abs($0 - desiredRate) < 0.01 }) {
@@ -242,37 +237,11 @@ final class NativePlayerViewController: UIViewController {
     // MARK: - Controls setup
 
     private func setupControls() {
-        configureIconButton(closeButton, symbol: "xmark", action: #selector(closeTapped))
-        configureIconButton(pipButton, symbol: "pip.enter", action: #selector(pipTapped))
-        pipButton.isHidden = pictureInPictureController == nil
-
-        bottomBar.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomBar)
-
-        configureIconButton(playPauseButton, symbol: "pause.fill", action: #selector(playPauseTapped))
-
-        [currentTimeLabel, durationLabel].forEach { label in
-            label.text = "0:00"
-            label.textColor = .white
-            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-            label.translatesAutoresizingMaskIntoConstraints = false
-        }
-
-        timeSlider.minimumValue = 0
-        timeSlider.maximumValue = 0.01
-        timeSlider.value = 0
-        timeSlider.setThumbImage(Self.sliderThumbImage(), for: .normal)
-        timeSlider.translatesAutoresizingMaskIntoConstraints = false
-        timeSlider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
-        timeSlider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
-        timeSlider.addTarget(self, action: #selector(sliderTouchUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-
-        rateButton.setTitle(Self.formatRate(desiredRate), for: .normal)
-        rateButton.setTitleColor(.white, for: .normal)
-        rateButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        rateButton.translatesAutoresizingMaskIntoConstraints = false
-        rateButton.addTarget(self, action: #selector(rateTapped), for: .touchUpInside)
+        controlsView.delegate = self
+        controlsView.setTitle(playerTitle)
+        controlsView.setPiPButtonVisible(pictureInPictureController != nil)
+        controlsView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(controlsView)
 
         statusLabel.textColor = .white
         statusLabel.font = .systemFont(ofSize: 15, weight: .medium)
@@ -281,67 +250,21 @@ final class NativePlayerViewController: UIViewController {
         statusLabel.isHidden = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
-
-        view.addSubview(closeButton)
-        view.addSubview(pipButton)
-        bottomBar.addSubview(playPauseButton)
-        bottomBar.addSubview(currentTimeLabel)
-        bottomBar.addSubview(timeSlider)
-        bottomBar.addSubview(durationLabel)
-        bottomBar.addSubview(rateButton)
-    }
-
-    private func configureIconButton(_ button: UIButton, symbol: String, action: Selector) {
-        button.setImage(UIImage(systemName: symbol), for: .normal)
-        button.tintColor = .white
-        button.backgroundColor = UIColor.black.withAlphaComponent(0.45)
-        button.layer.cornerRadius = 20
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.addTarget(self, action: action, for: .touchUpInside)
     }
 
     private func layoutControls() {
         NSLayoutConstraint.activate([
-            closeButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            closeButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            closeButton.widthAnchor.constraint(equalToConstant: 40),
-            closeButton.heightAnchor.constraint(equalToConstant: 40),
-
-            pipButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            pipButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            pipButton.widthAnchor.constraint(equalToConstant: 40),
-            pipButton.heightAnchor.constraint(equalToConstant: 40),
-
-            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -64),
-
-            playPauseButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            playPauseButton.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 12),
-            playPauseButton.widthAnchor.constraint(equalToConstant: 40),
-            playPauseButton.heightAnchor.constraint(equalToConstant: 40),
-
-            currentTimeLabel.leadingAnchor.constraint(equalTo: playPauseButton.trailingAnchor, constant: 8),
-            currentTimeLabel.centerYAnchor.constraint(equalTo: playPauseButton.centerYAnchor),
-
-            timeSlider.leadingAnchor.constraint(equalTo: currentTimeLabel.trailingAnchor, constant: 8),
-            timeSlider.centerYAnchor.constraint(equalTo: playPauseButton.centerYAnchor),
-
-            durationLabel.leadingAnchor.constraint(equalTo: timeSlider.trailingAnchor, constant: 8),
-            durationLabel.centerYAnchor.constraint(equalTo: playPauseButton.centerYAnchor),
-
-            rateButton.leadingAnchor.constraint(equalTo: durationLabel.trailingAnchor, constant: 8),
-            rateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            rateButton.centerYAnchor.constraint(equalTo: playPauseButton.centerYAnchor),
-            rateButton.widthAnchor.constraint(equalToConstant: 52),
-            rateButton.heightAnchor.constraint(equalToConstant: 40),
+            controlsView.topAnchor.constraint(equalTo: view.topAnchor),
+            controlsView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            controlsView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            controlsView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             statusLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             statusLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24)
         ])
+        controlsView.resetForPresentation()
     }
 
     // MARK: - UI updates
@@ -349,39 +272,24 @@ final class NativePlayerViewController: UIViewController {
     private func updateTimeUI(currentSeconds: Double) {
         let durationSeconds = player.currentItem?.duration.seconds ?? 0
         let duration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
-        timeSlider.maximumValue = Float(max(duration, 0.01))
-        if !isScrubbing, currentSeconds.isFinite {
-            timeSlider.value = Float(min(max(currentSeconds, 0), max(duration, 0.01)))
-            currentTimeLabel.text = Self.formatTime(currentSeconds)
-        }
-        durationLabel.text = Self.formatTime(duration)
-        updatePlayPauseButton()
+        controlsView.update(
+            currentTime: currentSeconds.isFinite ? currentSeconds : 0,
+            duration: duration,
+            paused: player.rate == 0,
+            rate: Double(desiredRate)
+        )
     }
 
     private func updatePlayPauseButton() {
-        let symbol = player.rate == 0 ? "play.fill" : "pause.fill"
-        playPauseButton.setImage(UIImage(systemName: symbol), for: .normal)
+        updateTimeUI(currentSeconds: player.currentTime().seconds)
     }
 
-    // MARK: - Actions
+}
 
-    @objc private func closeTapped() {
-        guard !isClosing, !didFallBackToTheater else { return }
-        isClosing = true
-        let position = player.currentTime().seconds
-        player.pause()
-        dismiss(animated: true) { [weak self] in
-            self?.onClose?(position.isFinite ? position : 0)
-        }
-    }
+// MARK: - PlayerControlsViewDelegate
 
-    @objc private func pipTapped() {
-        guard let pictureInPictureController,
-              !pictureInPictureController.isPictureInPictureActive else { return }
-        pictureInPictureController.startPictureInPicture()
-    }
-
-    @objc private func playPauseTapped() {
+extension NativePlayerViewController: PlayerControlsViewDelegate {
+    func playerControlsDidTapPlayPause(_ controls: PlayerControlsView) {
         if player.rate == 0 {
             player.play()
             player.rate = desiredRate
@@ -391,59 +299,53 @@ final class NativePlayerViewController: UIViewController {
         updatePlayPauseButton()
     }
 
-    @objc private func rateTapped() {
-        rateIndex = (rateIndex + 1) % rates.count
-        desiredRate = rates[rateIndex]
-        rateButton.setTitle(Self.formatRate(desiredRate), for: .normal)
+    func playerControls(_ controls: PlayerControlsView, didSeekTo seconds: Double) {
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didSeekBy seconds: Double) {
+        let current = player.currentTime().seconds
+        guard current.isFinite else { return }
+        let duration = player.currentItem?.duration.seconds ?? 0
+        var target = max(0, current + seconds)
+        if duration.isFinite, duration > 0 {
+            target = min(target, duration)
+        }
+        player.seek(
+            to: CMTime(seconds: target, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        )
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didChangeRate rate: Double) {
+        desiredRate = Float(rate)
+        if let index = rates.firstIndex(where: { abs(Double($0) - rate) < 0.01 }) {
+            rateIndex = index
+        }
         if player.rate != 0 {
             player.rate = desiredRate
         }
     }
 
-    @objc private func sliderTouchDown() {
-        isScrubbing = true
-    }
-
-    @objc private func sliderValueChanged() {
-        currentTimeLabel.text = Self.formatTime(Double(timeSlider.value))
-    }
-
-    @objc private func sliderTouchUp() {
-        isScrubbing = false
-        let target = CMTime(
-            seconds: Double(timeSlider.value),
-            preferredTimescale: 600
-        )
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-    }
-
-    // MARK: - Formatting
-
-    private static func sliderThumbImage() -> UIImage? {
-        let size = CGSize(width: 16, height: 16)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { context in
-            UIColor.white.setFill()
-            context.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
+    func playerControlsDidTapClose(_ controls: PlayerControlsView) {
+        guard !isClosing, !didFallBackToTheater else { return }
+        isClosing = true
+        let position = player.currentTime().seconds
+        player.pause()
+        dismiss(animated: true) { [weak self] in
+            self?.onClose?(position.isFinite ? position : 0)
         }
     }
 
-    private static func formatTime(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-        let total = Int(seconds.rounded())
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let secs = total % 60
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, secs)
-        }
-        return String(format: "%d:%02d", minutes, secs)
+    func playerControlsDidTapRotate(_ controls: PlayerControlsView) {
+        togglePlayerOrientation()
     }
 
-    private static func formatRate(_ rate: Float) -> String {
-        if rate == rate.rounded() {
-            return "\(Int(rate))x"
-        }
-        return String(format: "%gx", rate)
+    func playerControlsDidTapPiP(_ controls: PlayerControlsView) {
+        guard let pictureInPictureController,
+              !pictureInPictureController.isPictureInPictureActive else { return }
+        pictureInPictureController.startPictureInPicture()
     }
 }

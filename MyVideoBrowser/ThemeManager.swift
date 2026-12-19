@@ -36,7 +36,7 @@ final class ThemeManager {
     private init() {}
 
     /// Applies the saved theme to every window with a soft crossfade.
-    @MainActor
+    /// Called from the theme setter on the main thread (Settings UI).
     func apply() {
         let style = theme.interfaceStyle
         for scene in UIApplication.shared.connectedScenes {

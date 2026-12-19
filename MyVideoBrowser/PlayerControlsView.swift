@@ -62,10 +62,6 @@ final class PlayerControlsView: UIView {
     private let sleepMenuButton = UIButton(type: .system)
     private let rateMenuButton = UIButton(type: .system)
     private let gesturesMenuButton = UIButton(type: .system)
-    private let boostPill = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
-    )
-    private let boostLabel = UILabel()
     private let hudLabel = UILabel()
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
@@ -148,7 +144,6 @@ final class PlayerControlsView: UIView {
         isFill = false
         gesturesEnabled = true
         isBoosting = false
-        boostPill.isHidden = true
         if isLooping {
             isLooping = false
             delegate?.playerControls(self, didToggleLoop: false)
@@ -371,20 +366,6 @@ final class PlayerControlsView: UIView {
         bottomBar.addSubview(bottomCapsule)
         bottomBar.addSubview(loop)
 
-        // Boost pill pinned near the top
-        boostPill.layer.cornerRadius = 16
-        boostPill.clipsToBounds = true
-        boostPill.layer.borderWidth = 0.8
-        boostPill.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
-        boostPill.isHidden = true
-        boostPill.translatesAutoresizingMaskIntoConstraints = false
-        boostLabel.text = "⏩ Đang phát 2x"
-        boostLabel.textColor = .white
-        boostLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        boostLabel.textAlignment = .center
-        boostLabel.translatesAutoresizingMaskIntoConstraints = false
-        boostPill.contentView.addSubview(boostLabel)
-
         hudLabel.textColor = .white
         hudLabel.font = .systemFont(ofSize: 17, weight: .semibold)
         hudLabel.textAlignment = .center
@@ -400,7 +381,6 @@ final class PlayerControlsView: UIView {
         addSubview(centerControlsStack)
         addSubview(unlock)
         addSubview(sideMenuView)
-        addSubview(boostPill)
         addSubview(hudLabel)
 
         NSLayoutConstraint.activate([
@@ -468,13 +448,6 @@ final class PlayerControlsView: UIView {
             centerControlsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
             centerControlsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            boostPill.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 56),
-            boostPill.centerXAnchor.constraint(equalTo: centerXAnchor),
-            boostPill.heightAnchor.constraint(equalToConstant: 32),
-            boostLabel.topAnchor.constraint(equalTo: boostPill.contentView.topAnchor),
-            boostLabel.bottomAnchor.constraint(equalTo: boostPill.contentView.bottomAnchor),
-            boostLabel.leadingAnchor.constraint(equalTo: boostPill.contentView.leadingAnchor, constant: 14),
-            boostLabel.trailingAnchor.constraint(equalTo: boostPill.contentView.trailingAnchor, constant: -14),
 
             // HUD sits ABOVE the center cluster, never over Play.
             hudLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -878,13 +851,11 @@ final class PlayerControlsView: UIView {
             panGesture?.isEnabled = false
             setSideMenuOpen(false, animated: true)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            boostPill.isHidden = false
             delegate?.playerControls(self, didSetTemporaryRate: 2.0)
         case .ended, .cancelled, .failed:
             guard isBoosting else { return }
             isBoosting = false
             panGesture?.isEnabled = true
-            boostPill.isHidden = true
             delegate?.playerControls(self, didSetTemporaryRate: rateBeforeBoost)
         default:
             break

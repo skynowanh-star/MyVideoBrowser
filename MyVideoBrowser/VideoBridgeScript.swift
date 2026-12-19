@@ -56,12 +56,16 @@ enum VideoBridgeScript {
         var savedIframeState = null;
         var lastTimeUpdateSentAt = 0;
         var lastStreamURL = '';
+        // Priority: 3 = video.currentSrc, 2 = XHR/fetch, 1 = performance.
+        // A lower-priority source must never overwrite a better link.
+        var lastStreamPriority = 0;
         var reportedStreamURLs = {};
 
         function isCleanStreamURL(url) {
             if (!url || typeof url !== 'string') { return false; }
             if (url.indexOf('blob:') === 0) { return false; }
-            return /\.(m3u8|mp4)(\?|#|$)/i.test(url);
+            if (!/\.(m3u8|mp4)(\?|#|$)/i.test(url)) { return false; }
+            return !/(doubleclick|googlesyndication|google-analytics|googletagmanager|adservice|taboola|outbrain|prebid|\/ads?\/|analytics)/i.test(url);
         }
 
         function absoluteURL(url) {
@@ -86,9 +90,11 @@ enum VideoBridgeScript {
                 paused: video ? !!video.paused : true,
                 rate: video ? (video.playbackRate || 1) : 1,
                 streamURL: lastStreamURL,
+                streamPriority: lastStreamPriority,
                 referrer: document.referrer || '',
                 userAgent: navigator.userAgent || '',
                 frameURL: window.location.href,
+                frameOrigin: window.location.origin || '',
                 pageURL: window.location.href
             };
         }
@@ -98,17 +104,21 @@ enum VideoBridgeScript {
             var src = video.currentSrc || video.src || '';
             if (isCleanStreamURL(src)) {
                 lastStreamURL = absoluteURL(src);
+                lastStreamPriority = 3;
             }
             post(basePayload(eventName, video));
         }
 
-        function reportStream(rawURL) {
+        function reportStream(rawURL, priority) {
             if (!rawURL || typeof rawURL !== 'string') { return; }
             var url = absoluteURL(rawURL);
             if (!isCleanStreamURL(url)) { return; }
-            if (reportedStreamURLs[url]) { return; }
+            var level = priority || 2;
+            if (lastStreamURL && level < lastStreamPriority) { return; }
+            if (reportedStreamURLs[url] && url === lastStreamURL) { return; }
             reportedStreamURLs[url] = true;
             lastStreamURL = url;
+            lastStreamPriority = level;
             post(basePayload('streamDetected', activeVideo));
         }
 
@@ -117,7 +127,7 @@ enum VideoBridgeScript {
         try {
             var originalXHROpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function (method, url) {
-                try { reportStream(url); } catch (e) {}
+                try { reportStream(url, 2); } catch (e) {}
                 return originalXHROpen.apply(this, arguments);
             };
         } catch (e) {}
@@ -133,7 +143,7 @@ enum VideoBridgeScript {
                         } else if (input && typeof input.url === 'string') {
                             url = input.url;
                         }
-                        reportStream(url);
+                        reportStream(url, 2);
                     } catch (e) {}
                     return originalFetch.apply(this, arguments);
                 };
@@ -149,8 +159,8 @@ enum VideoBridgeScript {
                 var entries = performance.getEntriesByType('resource');
                 for (var i = 0; i < entries.length; i++) {
                     var name = entries[i].name || '';
-                    if (/\.m3u8(\?|#|$)/i.test(name)) {
-                        reportStream(name);
+                    if (/\.(m3u8|mp4)(\?|#|$)/i.test(name)) {
+                        reportStream(name, 1);
                     }
                 }
             } catch (e) {}
@@ -255,6 +265,7 @@ enum VideoBridgeScript {
         function fullscreenStyle(element) {
             var style = element.style;
             style.setProperty('position', 'fixed', 'important');
+            style.setProperty('inset', '0', 'important');
             style.setProperty('top', '0', 'important');
             style.setProperty('left', '0', 'important');
             style.setProperty('right', '0', 'important');
@@ -270,8 +281,70 @@ enum VideoBridgeScript {
             style.setProperty('z-index', '2147483647', 'important');
         }
 
-        // Theater inside the frame that owns the <video> (works for both a
-        // main-frame video and a video inside a player iframe).
+        // Theater layout WITHOUT moving anything in the DOM. Moving an
+        // iframe forces WebKit to RELOAD it: the playing session is lost
+        // and Swift's WKFrameInfo goes stale (0:00, dead controls).
+        // Instead: style the element in place, neutralize ancestor
+        // stacking contexts, hide body siblings. Original inline styles
+        // are saved so exit restores the page exactly, with no reload.
+        function saveStyleOnce(list, element) {
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].element === element) { return; }
+            }
+            list.push({ element: element, style: element.getAttribute('style') });
+        }
+
+        function restoreSavedStyles(list) {
+            for (var i = list.length - 1; i >= 0; i--) {
+                var item = list[i];
+                if (item.style === null) {
+                    item.element.removeAttribute('style');
+                } else {
+                    item.element.setAttribute('style', item.style);
+                }
+            }
+        }
+
+        function applyTheaterLayout(element) {
+            var saved = [];
+            saveStyleOnce(saved, element);
+            fullscreenStyle(element);
+            var ancestor = element.parentElement;
+            while (ancestor && ancestor !== document.documentElement) {
+                saveStyleOnce(saved, ancestor);
+                var aStyle = ancestor.style;
+                aStyle.setProperty('transform', 'none', 'important');
+                aStyle.setProperty('filter', 'none', 'important');
+                aStyle.setProperty('perspective', 'none', 'important');
+                aStyle.setProperty('contain', 'none', 'important');
+                aStyle.setProperty('overflow', 'visible', 'important');
+                aStyle.setProperty('z-index', 'auto', 'important');
+                if (ancestor === document.body) { break; }
+                ancestor = ancestor.parentElement;
+            }
+            if (document.body) {
+                var children = document.body.children;
+                for (var i = 0; i < children.length; i++) {
+                    var child = children[i];
+                    if (child !== element && !child.contains(element)) {
+                        saveStyleOnce(saved, child);
+                        child.style.setProperty('display', 'none', 'important');
+                    }
+                }
+            }
+            saveStyleOnce(saved, document.documentElement);
+            document.documentElement.style.setProperty('overflow', 'hidden', 'important');
+            document.documentElement.style.setProperty('background', '#000', 'important');
+            if (document.body) {
+                saveStyleOnce(saved, document.body);
+                document.body.style.setProperty('overflow', 'hidden', 'important');
+                document.body.style.setProperty('background', '#000', 'important');
+            }
+            return saved;
+        }
+
+        // Theater inside the frame that owns the video. The video element
+        // is never moved in the DOM either.
         function enterVideoTheater(enable) {
             var video = currentVideo();
             if (!video) { return; }
@@ -280,35 +353,20 @@ enum VideoBridgeScript {
             if (enable) {
                 if (theaterEnabled) { return; }
                 theaterEnabled = true;
-                savedVideoState = {
-                    style: video.getAttribute('style'),
-                    controls: video.controls,
-                    rootOverflow: document.documentElement.style.overflow,
-                    bodyOverflow: document.body ? document.body.style.overflow : ''
-                };
+                savedVideoState = { savedStyles: null, controls: video.controls };
                 video.controls = false;
                 video.removeAttribute('controls');
-                fullscreenStyle(video);
+                savedVideoState.savedStyles = applyTheaterLayout(video);
                 video.style.setProperty('object-fit', 'contain', 'important');
-                document.documentElement.style.overflow = 'hidden';
-                if (document.body) {
-                    document.body.style.overflow = 'hidden';
-                }
                 send('theaterOn', video);
             } else {
                 if (!theaterEnabled) { return; }
                 theaterEnabled = false;
                 if (savedVideoState) {
-                    if (savedVideoState.style === null) {
-                        video.removeAttribute('style');
-                    } else {
-                        video.setAttribute('style', savedVideoState.style);
+                    if (savedVideoState.savedStyles) {
+                        restoreSavedStyles(savedVideoState.savedStyles);
                     }
                     video.controls = savedVideoState.controls;
-                    document.documentElement.style.overflow = savedVideoState.rootOverflow || '';
-                    if (document.body) {
-                        document.body.style.overflow = savedVideoState.bodyOverflow || '';
-                    }
                     savedVideoState = null;
                 }
                 send('theaterOff', video);
@@ -372,24 +430,12 @@ enum VideoBridgeScript {
             cancelIframeFind();
             if (iframeTheaterEnabled) { return; }
             iframeTheaterEnabled = true;
+            // NEVER reparent the iframe: WebKit reloads it, killing the
+            // playing session and Swift's WKFrameInfo.
             savedIframeState = {
                 element: iframe,
-                parent: iframe.parentNode,
-                nextSibling: iframe.nextSibling,
-                style: iframe.getAttribute('style'),
-                rootOverflow: document.documentElement.style.overflow,
-                bodyOverflow: document.body ? document.body.style.overflow : ''
+                savedStyles: applyTheaterLayout(iframe)
             };
-            // Reparent to <body> so no ancestor stacking context / transform
-            // can keep the site header painted above the stretched iframe.
-            if (document.body && iframe.parentNode !== document.body) {
-                document.body.appendChild(iframe);
-            }
-            fullscreenStyle(iframe);
-            document.documentElement.style.overflow = 'hidden';
-            if (document.body) {
-                document.body.style.overflow = 'hidden';
-            }
         }
 
         // Theater from the main frame: stretch the player <iframe> itself to
@@ -442,24 +488,8 @@ enum VideoBridgeScript {
                 }
                 iframeTheaterEnabled = false;
                 if (savedIframeState) {
-                    var element = savedIframeState.element;
-                    if (savedIframeState.parent) {
-                        if (savedIframeState.nextSibling &&
-                            savedIframeState.nextSibling.parentNode === savedIframeState.parent) {
-                            savedIframeState.parent.insertBefore(
-                                element, savedIframeState.nextSibling);
-                        } else {
-                            savedIframeState.parent.appendChild(element);
-                        }
-                    }
-                    if (savedIframeState.style === null) {
-                        element.removeAttribute('style');
-                    } else {
-                        element.setAttribute('style', savedIframeState.style);
-                    }
-                    document.documentElement.style.overflow = savedIframeState.rootOverflow || '';
-                    if (document.body) {
-                        document.body.style.overflow = savedIframeState.bodyOverflow || '';
+                    if (savedIframeState.savedStyles) {
+                        restoreSavedStyles(savedIframeState.savedStyles);
                     }
                     savedIframeState = null;
                 }

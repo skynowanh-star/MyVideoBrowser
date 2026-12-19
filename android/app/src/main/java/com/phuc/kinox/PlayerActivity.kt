@@ -16,8 +16,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.*
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
@@ -26,7 +25,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 class PlayerActivity : AppCompatActivity() {
-    companion object { const val RESULT_FALLBACK_THEATER = 1001 }
+    companion object { const val RESULT_FALLBACK_THEATER = 999 }
     private lateinit var player: ExoPlayer
     private lateinit var seekBar: SeekBar
     private lateinit var timeLabel: TextView
@@ -37,9 +36,10 @@ class PlayerActivity : AppCompatActivity() {
     private var startAtSec = 0.0
     private var playerReady = false
     private var seekApplied = false
-    private var fallbackSent = false
+    private var isFallbackTriggered = false
     private var playerReleased = false
-    private var readyTimeoutJob: Job? = null
+    private var fallbackJob: Job? = null
+    private lateinit var playerView: PlayerView
     private var pageUrl = ""; private var pageTitle = ""
     private var locked = false; private var looping = false; private var scrubbing = false
     private var selectedRate = 1f; private var rateBeforeBoost = 1f
@@ -72,7 +72,7 @@ class PlayerActivity : AppCompatActivity() {
         val startAt = intent.getDoubleExtra("startAt", 0.0); startAtSec = startAt
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val playerView = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
+        playerView = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
         val headers = mutableMapOf<String, String>()
@@ -81,17 +81,18 @@ class PlayerActivity : AppCompatActivity() {
         if (origin.isNotBlank()) headers["Origin"] = origin
         if (cookie.isNotBlank()) headers["Cookie"] = cookie
         val dsFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
             .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
         val item = MediaItem.Builder().setUri(Uri.parse(stream))
             .apply { if (stream.contains(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8) }.build()
-        val source = if (stream.contains(".m3u8")) HlsMediaSource.Factory(dsFactory).createMediaSource(item)
-                     else ProgressiveMediaSource.Factory(dsFactory).createMediaSource(item)
-        player = ExoPlayer.Builder(this).build(); playerView.player = player
-        player.setMediaSource(source); player.prepare()
+        player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
+            .build(); playerView.player = player
+        player.setMediaItem(item); player.prepare()
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
-                    playerReady = true; readyTimeoutJob?.cancel()
+                    playerReady = true; fallbackJob?.cancel()
                     if (startAt >= 10 && !seekApplied) {
                         seekApplied = true
                         player.seekTo((startAt * 1000).toLong()); showBanner(startAt)
@@ -99,12 +100,12 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
             }
-            override fun onPlayerError(error: PlaybackException) { fallbackToTheater() }
+            override fun onPlayerError(error: PlaybackException) { triggerTheaterFallback() }
         })
         player.playWhenReady = true
-        readyTimeoutJob = lifecycleScope.launch {
+        fallbackJob = lifecycleScope.launch {
             delay(5000)
-            if (!playerReady || player.duration <= 0) fallbackToTheater()
+            if (!playerReady || player.duration <= 0) triggerTheaterFallback()
         }
 
         // Gesture layer
@@ -122,7 +123,7 @@ class PlayerActivity : AppCompatActivity() {
         top.addView(btn("✕") { saveHistory(); finish() })
         top.addView(TextView(this).apply { text = pageTitle; setTextColor(Color.WHITE); textSize = 15f; maxLines = 1 },
             LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(btn("PiP") { enterPip() })
+        top.addView(btn("PiP") { enterPipSafely() })
         top.addView(btn("Xoay") {
             requestedOrientation = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE })
@@ -249,14 +250,14 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
     }
-    private fun fallbackToTheater() {
-        if (fallbackSent || isFinishing) return
-        fallbackSent = true; readyTimeoutJob?.cancel()
+    private fun triggerTheaterFallback() {
+        if (isFallbackTriggered || isFinishing) return
+        isFallbackTriggered = true; fallbackJob?.cancel()
         setResult(RESULT_FALLBACK_THEATER, android.content.Intent().putExtra("startAt", startAtSec))
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
         finish()
     }
-    private fun enterPip() {
+    private fun enterPipSafely() {
         if (!playerReady || !::player.isInitialized || player.duration <= 0) {
             Toast.makeText(this, "Đợi video tải xong để bật PiP", Toast.LENGTH_SHORT).show(); return
         }
@@ -266,6 +267,7 @@ class PlayerActivity : AppCompatActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         val vis = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
         if (::controlsContainer.isInitialized) controlsContainer.visibility = vis
+        if (::playerView.isInitialized) playerView.useController = !isInPictureInPictureMode
         if (::gestureView.isInitialized) gestureView.visibility = vis
         if (::hud.isInitialized) hud.visibility = View.GONE
     }
@@ -276,18 +278,17 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() { super.onPause(); saveHistory() }
     override fun onStop() {
         super.onStop()
-        if (!isInPictureInPictureMode && !isChangingConfigurations && !fallbackSent) {
-            saveHistory(); handler.removeCallbacks(ticker)
-            readyTimeoutJob?.cancel()
-            if (::player.isInitialized && !playerReleased) {
-                player.pause(); player.release(); playerReleased = true
+        if (!isInPictureInPictureMode) {
+            saveHistory()
+            if (::player.isInitialized && !playerReleased) player.pause()
+            if (isFinishing && ::player.isInitialized && !playerReleased) {
+                player.release(); playerReleased = true
             }
-            finishAndRemoveTask()
         }
     }
     override fun onDestroy() {
         handler.removeCallbacks(ticker); sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
-        readyTimeoutJob?.cancel()
+        fallbackJob?.cancel()
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
         super.onDestroy()
     }

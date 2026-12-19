@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
         home.visibility = View.VISIBLE; webView.visibility = View.GONE
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                runCatching { AdBlockManager.init() }
                 WatchHistoryManager.load(); SpeedDialManager.load()
                 if (BypassManager.mode != BypassMode.OFF) BypassManager.apply()
             } catch (e: Exception) { }
@@ -450,7 +451,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface fun videoDetected(time: Double, duration: Double) {
             runOnUiThread {
                 videoTime = time; if (duration > 0) videoDuration = duration
-                if (home.visibility != View.VISIBLE && !theater) floatingBtn.visibility = View.VISIBLE
+                if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
                 val now = System.currentTimeMillis()
                 if (now - lastSave >= 5000) { lastSave = now
                     webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
@@ -461,7 +462,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (priority <= streamPriority && (url.contains(".m3u8") || url.contains(".mp4"))) {
                     streamUrl = url; streamPriority = priority
-                    if (home.visibility != View.VISIBLE && !theater) floatingBtn.visibility = View.VISIBLE
+                    if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
                     maybeAutoPlay()
                 }
             }
@@ -486,15 +487,17 @@ class MainActivity : AppCompatActivity() {
                 !lower.startsWith("blob:") && !AdBlockManager.shouldBlock(url) &&
                 !Regex("\\.(png|jpe?g|gif|webp|svg|ico)(\\?|$)").containsMatchIn(lower)
             if (isStream) {
-                val headers = request.requestHeaders ?: emptyMap()
+                val headers = (request.requestHeaders ?: emptyMap()).toMutableMap()
                 val pageUrl = view?.url ?: ""
+                if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotBlank())
+                    headers["Referer"] = pageUrl
                 val cookies = listOfNotNull(CookieManager.getInstance().getCookie(url),
                     if (pageUrl.isNotBlank()) CookieManager.getInstance().getCookie(pageUrl) else null)
                     .distinct().joinToString("; ")
                 runOnUiThread {
                     if (2 <= streamPriority) { streamUrl = url; streamPriority = 2
                         streamHeaders = headers; streamCookie = cookies }
-                    if (home.visibility != View.VISIBLE && !theater) floatingBtn.visibility = View.VISIBLE
+                    if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
                     maybeAutoPlay()
                 }
             }

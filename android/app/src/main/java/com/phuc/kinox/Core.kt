@@ -68,6 +68,7 @@ fun fmtTime(sec: Double): String {
 }
 
 object AdBlockManager {
+    fun init() { domains.size }
     private val domains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","popads.net","popcash.net","exoclick.com","juicyads.com","propellerads.com","mgid.com","taboola.com","outbrain.com","adsterra.com","clickadu.com","hilltopads.net","tsyndicate.com","acscdn.com")
     fun shouldBlock(url: String?): Boolean {
         if (!Prefs.adBlock || url.isNullOrBlank()) return false

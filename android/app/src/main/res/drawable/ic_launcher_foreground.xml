@@ -1,7 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#59FFFFFF" android:pathData="M38,30 L80,54 L38,78 Z" />
-    <path android:fillColor="#FFFFFF" android:pathData="M43,36 L73,54 L43,72 Z" />
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Lớp Play sau màu trắng đặc -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,37 L74,54 L48,71 Z" />
+    <!-- Lớp Play trước kính mờ xếp chồng -->
+    <path
+        android:fillColor="#99CBD5E1"
+        android:pathData="M37,37 L63,54 L37,71 Z" />
 </vector>

@@ -22,7 +22,12 @@ final class BrowserViewController: UIViewController {
 
     private static let homeURL = URL(string: "https://www.google.com")!
 
-    private let topBar = UIView()
+    private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
+    private let bottomGlassBar = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    )
+    private let urlPill = UIView()
+    private let navigationStack = UIStackView()
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
@@ -34,8 +39,10 @@ final class BrowserViewController: UIViewController {
 
     private var webView: WKWebView!
     private var progressObservation: NSKeyValueObservation?
-    private var webViewTopBelowBarConstraint: NSLayoutConstraint!
+    private var webViewTopBrowserConstraint: NSLayoutConstraint!
     private var webViewTopFullScreenConstraint: NSLayoutConstraint!
+    private var webViewBottomBrowserConstraint: NSLayoutConstraint!
+    private var webViewBottomFullScreenConstraint: NSLayoutConstraint!
 
     // MARK: Video state reported by the injected script
 
@@ -77,12 +84,14 @@ final class BrowserViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { isTheaterActive }
 
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
         configureAudioSession()
         setupWebView()
-        setupTopBar()
+        setupGlassBrowserUI()
         setupFloatingButton()
         setupOverlay()
         layoutViews()
@@ -139,18 +148,31 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    private func setupTopBar() {
-        topBar.backgroundColor = .secondarySystemBackground
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(topBar)
+    private func setupGlassBrowserUI() {
+        // Dark glass bottom bar: URL pill on top, navigation row below.
+        bottomGlassBar.layer.cornerRadius = 20
+        bottomGlassBar.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        bottomGlassBar.clipsToBounds = true
+        bottomGlassBar.layer.borderWidth = 0.8
+        bottomGlassBar.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        bottomGlassBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomGlassBar)
 
-        configureBarButton(backButton, symbol: "chevron.left", action: #selector(backTapped))
-        configureBarButton(forwardButton, symbol: "chevron.right", action: #selector(forwardTapped))
-        configureBarButton(reloadButton, symbol: "arrow.clockwise", action: #selector(reloadTapped))
-        configureBarButton(homeButton, symbol: "house", action: #selector(homeTapped))
+        urlPill.backgroundColor = UIColor.white.withAlphaComponent(0.09)
+        urlPill.layer.cornerRadius = 18
+        urlPill.layer.borderWidth = 0.6
+        urlPill.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
+        urlPill.clipsToBounds = true
+        urlPill.translatesAutoresizingMaskIntoConstraints = false
+        bottomGlassBar.contentView.addSubview(urlPill)
 
-        urlTextField.placeholder = "Nhập địa chỉ web hoặc từ khóa tìm kiếm"
-        urlTextField.borderStyle = .roundedRect
+        urlTextField.borderStyle = .none
+        urlTextField.textColor = .white
+        urlTextField.tintColor = accentCyan
+        urlTextField.attributedPlaceholder = NSAttributedString(
+            string: "Nhập địa chỉ hoặc tìm kiếm...",
+            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.45)]
+        )
         urlTextField.keyboardType = .URL
         urlTextField.autocapitalizationType = .none
         urlTextField.autocorrectionType = .no
@@ -158,33 +180,68 @@ final class BrowserViewController: UIViewController {
         urlTextField.returnKeyType = .go
         urlTextField.delegate = self
         urlTextField.translatesAutoresizingMaskIntoConstraints = false
+        urlPill.addSubview(urlTextField)
 
+        progressView.progressTintColor = accentCyan
         progressView.trackTintColor = .clear
         progressView.isHidden = true
         progressView.translatesAutoresizingMaskIntoConstraints = false
+        bottomGlassBar.contentView.addSubview(progressView)
 
-        topBar.addSubview(backButton)
-        topBar.addSubview(forwardButton)
-        topBar.addSubview(reloadButton)
-        topBar.addSubview(homeButton)
-        topBar.addSubview(urlTextField)
-        view.addSubview(progressView)
+        configureBarButton(backButton, symbol: "chevron.backward", action: #selector(backTapped))
+        configureBarButton(forwardButton, symbol: "chevron.forward", action: #selector(forwardTapped))
+        configureBarButton(homeButton, symbol: "house", action: #selector(homeTapped))
+        configureBarButton(reloadButton, symbol: "arrow.clockwise", action: #selector(reloadTapped))
+
+        navigationStack.axis = .horizontal
+        navigationStack.distribution = .fillEqually
+        navigationStack.alignment = .center
+        navigationStack.translatesAutoresizingMaskIntoConstraints = false
+        navigationStack.addArrangedSubview(backButton)
+        navigationStack.addArrangedSubview(forwardButton)
+        navigationStack.addArrangedSubview(homeButton)
+        navigationStack.addArrangedSubview(reloadButton)
+        bottomGlassBar.contentView.addSubview(navigationStack)
     }
 
     private func configureBarButton(_ button: UIButton, symbol: String, action: Selector) {
         button.setImage(UIImage(systemName: symbol), for: .normal)
+        button.tintColor = .white
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
     }
 
     private func setupFloatingButton() {
-        var configuration = UIButton.Configuration.filled()
+        var configuration = UIButton.Configuration.plain()
         configuration.title = "▶ Trình phát"
-        configuration.cornerStyle = .capsule
+        configuration.baseForegroundColor = .white
+        configuration.contentInsets = NSDirectionalEdgeInsets(
+            top: 10, leading: 16, bottom: 10, trailing: 16
+        )
         floatingPlayerButton.configuration = configuration
+        floatingPlayerButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        floatingPlayerButton.layer.shadowColor = UIColor.black.cgColor
+        floatingPlayerButton.layer.shadowOpacity = 0.35
+        floatingPlayerButton.layer.shadowRadius = 8
+        floatingPlayerButton.layer.shadowOffset = CGSize(width: 0, height: 4)
         floatingPlayerButton.isHidden = true
         floatingPlayerButton.translatesAutoresizingMaskIntoConstraints = false
         floatingPlayerButton.addTarget(self, action: #selector(floatingPlayerTapped), for: .touchUpInside)
+
+        let pillBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        pillBlur.isUserInteractionEnabled = false
+        pillBlur.layer.cornerRadius = 20
+        pillBlur.clipsToBounds = true
+        pillBlur.layer.borderWidth = 1.2
+        pillBlur.layer.borderColor = accentCyan.withAlphaComponent(0.85).cgColor
+        pillBlur.translatesAutoresizingMaskIntoConstraints = false
+        floatingPlayerButton.insertSubview(pillBlur, at: 0)
+        NSLayoutConstraint.activate([
+            pillBlur.topAnchor.constraint(equalTo: floatingPlayerButton.topAnchor),
+            pillBlur.leadingAnchor.constraint(equalTo: floatingPlayerButton.leadingAnchor),
+            pillBlur.trailingAnchor.constraint(equalTo: floatingPlayerButton.trailingAnchor),
+            pillBlur.bottomAnchor.constraint(equalTo: floatingPlayerButton.bottomAnchor)
+        ])
         view.addSubview(floatingPlayerButton)
     }
 
@@ -196,53 +253,67 @@ final class BrowserViewController: UIViewController {
     }
 
     private func layoutViews() {
-        webViewTopBelowBarConstraint = webView.topAnchor.constraint(equalTo: topBar.bottomAnchor)
+        webViewTopBrowserConstraint = webView.topAnchor.constraint(
+            equalTo: view.safeAreaLayoutGuide.topAnchor
+        )
         webViewTopFullScreenConstraint = webView.topAnchor.constraint(equalTo: view.topAnchor)
+        webViewBottomBrowserConstraint = webView.bottomAnchor.constraint(
+            equalTo: bottomGlassBar.topAnchor
+        )
+        webViewBottomFullScreenConstraint = webView.bottomAnchor.constraint(
+            equalTo: view.bottomAnchor
+        )
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: view.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 52),
+            webViewTopBrowserConstraint,
+            webViewBottomBrowserConstraint,
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            backButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
-            backButton.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
-            backButton.widthAnchor.constraint(equalToConstant: 36),
-            backButton.heightAnchor.constraint(equalToConstant: 36),
+            bottomGlassBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomGlassBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomGlassBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            forwardButton.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 4),
-            forwardButton.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
-            forwardButton.widthAnchor.constraint(equalToConstant: 36),
-            forwardButton.heightAnchor.constraint(equalToConstant: 36),
+            urlPill.topAnchor.constraint(
+                equalTo: bottomGlassBar.contentView.topAnchor, constant: 10
+            ),
+            urlPill.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
+            ),
+            urlPill.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
+            ),
+            urlPill.heightAnchor.constraint(equalToConstant: 36),
 
-            reloadButton.leadingAnchor.constraint(equalTo: forwardButton.trailingAnchor, constant: 4),
-            reloadButton.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
-            reloadButton.widthAnchor.constraint(equalToConstant: 36),
-            reloadButton.heightAnchor.constraint(equalToConstant: 36),
+            urlTextField.topAnchor.constraint(equalTo: urlPill.topAnchor),
+            urlTextField.bottomAnchor.constraint(equalTo: urlPill.bottomAnchor),
+            urlTextField.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor, constant: 14),
+            urlTextField.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor, constant: -8),
 
-            homeButton.leadingAnchor.constraint(equalTo: reloadButton.trailingAnchor, constant: 4),
-            homeButton.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
-            homeButton.widthAnchor.constraint(equalToConstant: 36),
-            homeButton.heightAnchor.constraint(equalToConstant: 36),
-
-            urlTextField.leadingAnchor.constraint(equalTo: homeButton.trailingAnchor, constant: 8),
-            urlTextField.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
-            urlTextField.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
-            urlTextField.heightAnchor.constraint(equalToConstant: 36),
-
-            progressView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            progressView.topAnchor.constraint(equalTo: bottomGlassBar.contentView.topAnchor),
             progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
 
-            webViewTopBelowBarConstraint,
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            navigationStack.topAnchor.constraint(equalTo: urlPill.bottomAnchor, constant: 6),
+            navigationStack.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
+            ),
+            navigationStack.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
+            ),
+            navigationStack.heightAnchor.constraint(equalToConstant: 44),
+            navigationStack.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4
+            ),
 
-            floatingPlayerButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            floatingPlayerButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
-            floatingPlayerButton.heightAnchor.constraint(equalToConstant: 44),
+            floatingPlayerButton.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14
+            ),
+            floatingPlayerButton.bottomAnchor.constraint(
+                equalTo: bottomGlassBar.topAnchor, constant: -14
+            ),
+            floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
 
             overlayView.topAnchor.constraint(equalTo: view.topAnchor),
             overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -288,6 +359,8 @@ final class BrowserViewController: UIViewController {
     private func updateNavigationButtons() {
         backButton.isEnabled = webView.canGoBack
         forwardButton.isEnabled = webView.canGoForward
+        backButton.alpha = backButton.isEnabled ? 1 : 0.35
+        forwardButton.alpha = forwardButton.isEnabled ? 1 : 0.35
         if !urlTextField.isFirstResponder, let url = webView.url {
             urlTextField.text = url.absoluteString
         }
@@ -515,10 +588,12 @@ final class BrowserViewController: UIViewController {
         webView.scrollView.backgroundColor = .black
         webView.scrollView.contentInset = .zero
         additionalSafeAreaInsets = .zero
-        topBar.isHidden = true
+        bottomGlassBar.isHidden = true
         progressView.isHidden = true
-        webViewTopBelowBarConstraint.isActive = false
+        webViewTopBrowserConstraint.isActive = false
+        webViewBottomBrowserConstraint.isActive = false
         webViewTopFullScreenConstraint.isActive = true
+        webViewBottomFullScreenConstraint.isActive = true
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
 
@@ -540,14 +615,16 @@ final class BrowserViewController: UIViewController {
 
     private func exitTheaterFallback() {
         isTheaterActive = false
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
         OrientationManager.force(.portrait, on: self)
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
         overlayView.hide()
-        topBar.isHidden = false
+        bottomGlassBar.isHidden = false
         webViewTopFullScreenConstraint.isActive = false
-        webViewTopBelowBarConstraint.isActive = true
+        webViewBottomFullScreenConstraint.isActive = false
+        webViewTopBrowserConstraint.isActive = true
+        webViewBottomBrowserConstraint.isActive = true
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
     }

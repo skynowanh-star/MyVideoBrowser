@@ -51,7 +51,6 @@ enum VideoBridgeScript {
 
         var activeVideo = null;
         var theaterEnabled = false;
-        var savedVideoState = null;
         var iframeTheaterEnabled = false;
         var savedIframeState = null;
         var lastTimeUpdateSentAt = 0;
@@ -98,6 +97,11 @@ enum VideoBridgeScript {
                 pageURL: window.location.href
             };
         }
+
+        // Exposed for the theater sync timer / PiP / fill helpers below.
+        window.__sendVideoState = function (video) {
+            send('timeupdate', video || currentVideo());
+        };
 
         function send(eventName, video) {
             if (!video) { return; }
@@ -191,11 +195,13 @@ enum VideoBridgeScript {
             ['play', 'pause', 'ratechange', 'ended', 'loadedmetadata', 'seeked'].forEach(function (name) {
                 video.addEventListener(name, function () {
                     activeVideo = video;
+                    window.__activeVideo = video;
                     send(name, video);
                 });
             });
             video.addEventListener('timeupdate', function () {
                 activeVideo = video;
+                window.__activeVideo = video;
                 var now = Date.now();
                 if (now - lastTimeUpdateSentAt >= 500) {
                     lastTimeUpdateSentAt = now;
@@ -223,6 +229,7 @@ enum VideoBridgeScript {
             var target = event.target;
             if (target && target.tagName === 'VIDEO') {
                 activeVideo = target;
+                window.__activeVideo = target;
                 prepare(target);
                 if (theaterEnabled) {
                     target.controls = false;
@@ -281,95 +288,106 @@ enum VideoBridgeScript {
             style.setProperty('z-index', '2147483647', 'important');
         }
 
-        // Theater layout WITHOUT moving anything in the DOM. Moving an
-        // iframe forces WebKit to RELOAD it: the playing session is lost
-        // and Swift's WKFrameInfo goes stale (0:00, dead controls).
-        // Instead: style the element in place, neutralize ancestor
-        // stacking contexts, hide body siblings. Original inline styles
-        // are saved so exit restores the page exactly, with no reload.
-        function saveStyleOnce(list, element) {
-            for (var i = 0; i < list.length; i++) {
-                if (list[i].element === element) { return; }
-            }
-            list.push({ element: element, style: element.getAttribute('style') });
-        }
+        // Theater inside the frame that owns the video. The <video>
+        // element is NEVER moved in the DOM (appendChild would reload
+        // the media session). Instead it is stretched in place with
+        // position:fixed, every ancestor's stacking context is
+        // neutralized, and every sibling subtree that does not contain
+        // the video (web player icons, banners, headers) is hidden.
+        // Original inline styles are saved so exit restores the page
+        // exactly, with no reload.
+        window.__myVideoTheater = null;
+        window.__myVideoSyncTimer = null;
 
-        function restoreSavedStyles(list) {
-            for (var i = list.length - 1; i >= 0; i--) {
-                var item = list[i];
-                if (item.style === null) {
-                    item.element.removeAttribute('style');
-                } else {
-                    item.element.setAttribute('style', item.style);
-                }
-            }
-        }
-
-        function applyTheaterLayout(element) {
-            var saved = [];
-            saveStyleOnce(saved, element);
-            fullscreenStyle(element);
-            var ancestor = element.parentElement;
-            while (ancestor && ancestor !== document.documentElement) {
-                saveStyleOnce(saved, ancestor);
-                var aStyle = ancestor.style;
-                aStyle.setProperty('transform', 'none', 'important');
-                aStyle.setProperty('filter', 'none', 'important');
-                aStyle.setProperty('perspective', 'none', 'important');
-                aStyle.setProperty('contain', 'none', 'important');
-                aStyle.setProperty('overflow', 'visible', 'important');
-                aStyle.setProperty('z-index', 'auto', 'important');
-                if (ancestor === document.body) { break; }
-                ancestor = ancestor.parentElement;
-            }
-            if (document.body) {
-                var children = document.body.children;
-                for (var i = 0; i < children.length; i++) {
-                    var child = children[i];
-                    if (child !== element && !child.contains(element)) {
-                        saveStyleOnce(saved, child);
-                        child.style.setProperty('display', 'none', 'important');
+        window.__myBrowserEnterVideoTheater = function () {
+            var v = window.__activeVideo || document.querySelector('video');
+            if (!v || window.__myVideoTheater) { return; }
+            activeVideo = v;
+            window.__activeVideo = v;
+            prepare(v);
+            var saved = {
+                v: v,
+                vStyle: v.getAttribute('style') || '',
+                controls: v.controls,
+                ancestors: [],
+                hidden: []
+            };
+            var p = v.parentElement;
+            while (p && p !== document.documentElement) {
+                saved.ancestors.push({ el: p, style: p.getAttribute('style') || '' });
+                p.style.setProperty('transform', 'none', 'important');
+                p.style.setProperty('filter', 'none', 'important');
+                p.style.setProperty('perspective', 'none', 'important');
+                p.style.setProperty('contain', 'none', 'important');
+                p.style.setProperty('overflow', 'visible', 'important');
+                p.style.setProperty('z-index', 'auto', 'important');
+                Array.from(p.children).forEach(function (ch) {
+                    if (ch !== v && !ch.contains(v)) {
+                        saved.hidden.push({ el: ch, display: ch.style.display });
+                        ch.style.setProperty('display', 'none', 'important');
                     }
+                });
+                p = p.parentElement;
+            }
+            v.controls = false;
+            v.removeAttribute('controls');
+            v.style.cssText += ';position:fixed!important;inset:0!important;' +
+                'width:100vw!important;height:100vh!important;' +
+                'max-width:none!important;max-height:none!important;' +
+                'margin:0!important;padding:0!important;border:0!important;' +
+                'z-index:2147483647!important;background:#000!important;' +
+                'object-fit:contain!important;';
+            window.__myVideoTheater = saved;
+            theaterEnabled = true;
+            // Push state every 500ms even while paused/buffering so the
+            // native slider/time labels never sit stale at 0:00.
+            clearInterval(window.__myVideoSyncTimer);
+            window.__myVideoSyncTimer = setInterval(function () {
+                if (typeof window.__sendVideoState === 'function') {
+                    window.__sendVideoState(v);
                 }
-            }
-            saveStyleOnce(saved, document.documentElement);
-            document.documentElement.style.setProperty('overflow', 'hidden', 'important');
-            document.documentElement.style.setProperty('background', '#000', 'important');
-            if (document.body) {
-                saveStyleOnce(saved, document.body);
-                document.body.style.setProperty('overflow', 'hidden', 'important');
-                document.body.style.setProperty('background', '#000', 'important');
-            }
-            return saved;
-        }
+            }, 500);
+            send('theaterOn', v);
+        };
 
-        // Theater inside the frame that owns the video. The video element
-        // is never moved in the DOM either.
+        window.__myBrowserExitVideoTheater = function () {
+            clearInterval(window.__myVideoSyncTimer);
+            window.__myVideoSyncTimer = null;
+            var saved = window.__myVideoTheater;
+            theaterEnabled = false;
+            if (!saved) { return; }
+            saved.v.setAttribute('style', saved.vStyle);
+            saved.v.controls = saved.controls;
+            saved.ancestors.forEach(function (a) {
+                a.el.setAttribute('style', a.style);
+            });
+            saved.hidden.forEach(function (h) {
+                h.el.style.display = h.display;
+            });
+            window.__myVideoTheater = null;
+            send('theaterOff', saved.v);
+        };
+
+        window.__myBrowserSetFill = function (isFill) {
+            var v = window.__activeVideo || document.querySelector('video');
+            if (v) {
+                v.style.setProperty('object-fit', isFill ? 'cover' : 'contain', 'important');
+            }
+        };
+
+        window.__myBrowserEnterPiP = function () {
+            var v = window.__activeVideo || document.querySelector('video');
+            if (v && v.webkitSupportsPresentationMode &&
+                v.webkitSupportsPresentationMode('picture-in-picture')) {
+                v.webkitSetPresentationMode('picture-in-picture');
+            }
+        };
+
         function enterVideoTheater(enable) {
-            var video = currentVideo();
-            if (!video) { return; }
-            activeVideo = video;
-            prepare(video);
             if (enable) {
-                if (theaterEnabled) { return; }
-                theaterEnabled = true;
-                savedVideoState = { savedStyles: null, controls: video.controls };
-                video.controls = false;
-                video.removeAttribute('controls');
-                savedVideoState.savedStyles = applyTheaterLayout(video);
-                video.style.setProperty('object-fit', 'contain', 'important');
-                send('theaterOn', video);
+                window.__myBrowserEnterVideoTheater();
             } else {
-                if (!theaterEnabled) { return; }
-                theaterEnabled = false;
-                if (savedVideoState) {
-                    if (savedVideoState.savedStyles) {
-                        restoreSavedStyles(savedVideoState.savedStyles);
-                    }
-                    video.controls = savedVideoState.controls;
-                    savedVideoState = null;
-                }
-                send('theaterOff', video);
+                window.__myBrowserExitVideoTheater();
             }
         }
 
@@ -588,6 +606,7 @@ enum VideoBridgeScript {
                 var video = currentVideo();
                 if (!video) { return; }
                 activeVideo = video;
+                    window.__activeVideo = video;
                 if (video.paused) {
                     var promise = video.play();
                     if (promise && promise.catch) { promise.catch(function () {}); }
@@ -624,6 +643,8 @@ enum VideoBridgeScript {
                 send('ratechange', video);
             },
             enterTheaterMode: enterVideoTheater,
+            setFill: window.__myBrowserSetFill,
+            enterPiP: window.__myBrowserEnterPiP,
             enterIframeTheater: setIframeTheater,
             setIframeTheater: setIframeTheater,
             announceVideoIframe: announceVideoIframe

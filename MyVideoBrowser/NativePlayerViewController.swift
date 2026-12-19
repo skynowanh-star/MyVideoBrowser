@@ -24,7 +24,6 @@ final class NativePlayerViewController: UIViewController {
     private var playerLayer: AVPlayerLayer!
     private var pictureInPictureController: AVPictureInPictureController?
     private var timeObserver: Any?
-    private var itemStatusObservation: NSKeyValueObservation?
     private var isScrubbing = false
     private var didSeekToStartTime = false
 
@@ -80,14 +79,15 @@ final class NativePlayerViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        playerLayer?.frame = view.bounds
+        if let playerLayer {
+            playerLayer.frame = view.bounds
+        }
     }
 
     deinit {
-        if let timeObserver {
-            player?.removeTimeObserver(timeObserver)
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
         }
-        itemStatusObservation?.invalidate()
     }
 
     // MARK: - Player setup
@@ -111,23 +111,24 @@ final class NativePlayerViewController: UIViewController {
             pictureInPictureController?.canStartPictureInPictureAutomaticallyFromInline = true
         }
 
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             DispatchQueue.main.async {
-                guard let self else { return }
-                if item.status == .failed {
-                    let message = item.error?.localizedDescription ?? "Không rõ lỗi"
-                    self.statusLabel.text = "Không phát được luồng này.\n\(message)"
-                    self.statusLabel.isHidden = false
-                } else if item.status == .readyToPlay {
-                    self.statusLabel.isHidden = true
-                    self.seekToStartTimeIfNeeded()
-                }
+                self?.checkItemStatus()
+                self?.updateTimeUI(currentSeconds: time.seconds)
             }
         }
+    }
 
-        let interval = CMTime(seconds: 0.5, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            self?.updateTimeUI(currentSeconds: time.seconds)
+    private func checkItemStatus() {
+        guard let item = player.currentItem else { return }
+        if item.status == .failed {
+            let message = item.error?.localizedDescription ?? "Không rõ lỗi"
+            statusLabel.text = "Không phát được luồng này.\n\(message)"
+            statusLabel.isHidden = false
+        } else if item.status == .readyToPlay {
+            statusLabel.isHidden = true
+            seekToStartTimeIfNeeded()
         }
     }
 
@@ -141,7 +142,7 @@ final class NativePlayerViewController: UIViewController {
     private func seekToStartTimeIfNeeded() {
         guard !didSeekToStartTime, startTime > 1 else { return }
         didSeekToStartTime = true
-        let target = CMTime(seconds: startTime, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        let target = CMTime(seconds: startTime, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -316,7 +317,7 @@ final class NativePlayerViewController: UIViewController {
         isScrubbing = false
         let target = CMTime(
             seconds: Double(timeSlider.value),
-            preferredTimescale: CMTimeScale(NSEC_PER_SEC)
+            preferredTimescale: 600
         )
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
     }

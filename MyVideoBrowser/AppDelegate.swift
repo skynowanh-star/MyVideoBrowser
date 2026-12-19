@@ -1,6 +1,23 @@
 import AVFoundation
 import UIKit
 
+/// Single source of truth for interface orientation. The app delegate
+/// returns `lockMask` for the window, so forcing a single mask here
+/// rotates the interface even when the user enabled Portrait
+/// Orientation Lock in Control Center (the geometry request is an
+/// explicit app request, not autorotation).
+final class OrientationManager {
+    static var lockMask: UIInterfaceOrientationMask = .portrait
+
+    @MainActor
+    static func force(_ mask: UIInterfaceOrientationMask, on vc: UIViewController) {
+        lockMask = mask
+        vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+        guard let scene = vc.view.window?.windowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+}
+
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
 
@@ -10,6 +27,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     ) -> Bool {
         configureAudioSession()
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationManager.lockMask
     }
 
     func application(

@@ -70,6 +70,10 @@ final class VideoOverlayView: UIView {
         isHidden = true
     }
 
+    func showResumeBanner(seconds: Double, onRestart: @escaping () -> Void) {
+        controlsView.showResumeBanner(seconds: seconds, onRestart: onRestart)
+    }
+
     func update(currentTime: Double, duration: Double, paused: Bool, rate: Double) {
         controlsView.update(
             currentTime: currentTime,

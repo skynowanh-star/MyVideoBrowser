@@ -724,6 +724,23 @@ extension BrowserViewController: VideoOverlayViewDelegate {
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.setRate(\(rate));")
     }
 
+    func overlay(_ overlay: VideoOverlayView, didSetTemporaryRate rate: Double) {
+        // Press-and-hold boost in the video frame; selected rate in the
+        // controls is untouched and restored on release.
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.setRate(\(rate));")
+    }
+
+    func overlay(_ overlay: VideoOverlayView, didToggleLoop isLooping: Bool) {
+        evaluateInVideoFrame(
+            "window.__playerControl && window.__playerControl.setLoop(\(isLooping));"
+        )
+    }
+
+    func overlay(_ overlay: VideoOverlayView, didToggleGestures enabled: Bool) {
+        // Swipe gestures live inside PlayerControlsView; nothing to do.
+        _ = enabled
+    }
+
     func overlayDidTapExit(_ overlay: VideoOverlayView) {
         exitTheaterFallback()
     }

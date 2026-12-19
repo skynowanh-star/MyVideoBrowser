@@ -15,8 +15,20 @@ final class NativePlayerViewController: UIViewController {
     /// the browser can sync the web video back to the same spot.
     var onClose: ((Double) -> Void)?
 
+    /// Called when the stream still fails after the Referer retry: the
+    /// browser should dismiss this player (already done here) and switch
+    /// to the web Theater Mode fallback instead of leaving a black screen.
+    var onFailureFallback: ((Double) -> Void)?
+
     private let streamURL: URL
+    /// Primary headers: Referer is the player iframe URL.
     private let httpHeaders: [String: String]
+    /// Retry headers: Referer is the parent page URL. Nil when identical.
+    private let fallbackHTTPHeaders: [String: String]?
+    private var didRetryWithFallbackReferer = false
+    private var didFallBackToTheater = false
+    private var isClosing = false
+    private var itemStatusObservation: NSKeyValueObservation?
     private let startTime: Double
     private var desiredRate: Float
 
@@ -40,9 +52,16 @@ final class NativePlayerViewController: UIViewController {
     private let rates: [Float] = [1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 0
 
-    init(streamURL: URL, httpHeaders: [String: String], startTime: Double, rate: Double) {
+    init(
+        streamURL: URL,
+        httpHeaders: [String: String],
+        fallbackHTTPHeaders: [String: String]? = nil,
+        startTime: Double,
+        rate: Double
+    ) {
         self.streamURL = streamURL
         self.httpHeaders = httpHeaders
+        self.fallbackHTTPHeaders = fallbackHTTPHeaders
         self.startTime = max(0, startTime)
         self.desiredRate = Float(rate > 0 ? rate : 1)
         super.init(nibName: nil, bundle: nil)
@@ -74,6 +93,7 @@ final class NativePlayerViewController: UIViewController {
         setupPlayer()
         setupControls()
         layoutControls()
+        observeAppLifecycle()
         startPlayback()
     }
 
@@ -88,19 +108,24 @@ final class NativePlayerViewController: UIViewController {
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)
         }
+        itemStatusObservation?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - Player setup
 
-    private func setupPlayer() {
+    private func makePlayerItem(headers: [String: String]) -> AVPlayerItem {
         let asset = AVURLAsset(
             url: streamURL,
             // The AVURLAssetHTTPHeaderFieldsKey constant is not exposed to
             // Swift, so the documented string key is used directly.
-            options: ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders]
+            options: ["AVURLAssetHTTPHeaderFieldsKey": headers]
         )
-        let item = AVPlayerItem(asset: asset)
-        player = AVPlayer(playerItem: item)
+        return AVPlayerItem(asset: asset)
+    }
+
+    private func setupPlayer() {
+        player = AVPlayer(playerItem: makePlayerItem(headers: httpHeaders))
         player.allowsExternalPlayback = true
 
         playerLayer = AVPlayerLayer(player: player)
@@ -113,6 +138,7 @@ final class NativePlayerViewController: UIViewController {
             pictureInPictureController?.canStartPictureInPictureAutomaticallyFromInline = true
         }
 
+        observeCurrentItemStatus()
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             DispatchQueue.main.async {
@@ -122,15 +148,80 @@ final class NativePlayerViewController: UIViewController {
         }
     }
 
+    private func observeCurrentItemStatus() {
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.checkItemStatus() }
+        }
+    }
+
     private func checkItemStatus() {
         guard let item = player.currentItem else { return }
         if item.status == .failed {
-            let message = item.error?.localizedDescription ?? "Không rõ lỗi"
-            statusLabel.text = "Không phát được luồng này.\n\(message)"
-            statusLabel.isHidden = false
+            handleItemFailure(item)
         } else if item.status == .readyToPlay {
             statusLabel.isHidden = true
             seekToStartTimeIfNeeded()
+        }
+    }
+
+    /// Stream failed (often a 403 from Referer checking). Retry exactly
+    /// once with the parent-page Referer; if that also fails, hand back to
+    /// the browser's Theater Mode fallback rather than a black screen.
+    private func handleItemFailure(_ item: AVPlayerItem) {
+        guard !isClosing, !didFallBackToTheater else { return }
+        if !didRetryWithFallbackReferer, let fallbackHTTPHeaders {
+            didRetryWithFallbackReferer = true
+            let position = player.currentTime().seconds
+            let resumeTime = position.isFinite && position > 1 ? position : startTime
+            didSeekToStartTime = false
+            player.replaceCurrentItem(with: makePlayerItem(headers: fallbackHTTPHeaders))
+            observeCurrentItemStatus()
+            if resumeTime > 1 {
+                let target = CMTime(seconds: resumeTime, preferredTimescale: 600)
+                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                didSeekToStartTime = true
+            }
+            player.play()
+            player.rate = desiredRate
+            return
+        }
+        didFallBackToTheater = true
+        let position = player.currentTime().seconds
+        player.pause()
+        dismiss(animated: true) { [weak self] in
+            self?.onFailureFallback?(position.isFinite && position > 0 ? position : self?.startTime ?? 0)
+        }
+    }
+
+    // MARK: - Background audio
+
+    private func observeAppLifecycle() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(appWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    @objc private func appDidEnterBackground() {
+        // Detach the player from its layer so iOS does not pause audio
+        // when the screen locks. PiP keeps the layer attached.
+        guard pictureInPictureController?.isPictureInPictureActive != true else { return }
+        playerLayer.player = nil
+    }
+
+    @objc private func appWillEnterForeground() {
+        if playerLayer.player == nil {
+            playerLayer.player = player
         }
     }
 
@@ -275,6 +366,8 @@ final class NativePlayerViewController: UIViewController {
     // MARK: - Actions
 
     @objc private func closeTapped() {
+        guard !isClosing, !didFallBackToTheater else { return }
+        isClosing = true
         let position = player.currentTime().seconds
         player.pause()
         dismiss(animated: true) { [weak self] in

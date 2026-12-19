@@ -95,7 +95,9 @@ final class NativePlayerViewController: UIViewController {
     private func setupPlayer() {
         let asset = AVURLAsset(
             url: streamURL,
-            options: [AVURLAssetHTTPHeaderFieldsKey: httpHeaders]
+            // The AVURLAssetHTTPHeaderFieldsKey constant is not exposed to
+            // Swift, so the documented string key is used directly.
+            options: ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders]
         )
         let item = AVPlayerItem(asset: asset)
         player = AVPlayer(playerItem: item)

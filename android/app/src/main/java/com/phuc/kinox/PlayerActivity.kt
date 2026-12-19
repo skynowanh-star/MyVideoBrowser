@@ -19,14 +19,27 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 class PlayerActivity : AppCompatActivity() {
+    companion object { const val RESULT_FALLBACK_THEATER = 1001 }
     private lateinit var player: ExoPlayer
     private lateinit var seekBar: SeekBar
     private lateinit var timeLabel: TextView
     private lateinit var hud: TextView
     private lateinit var banner: LinearLayout
+    private lateinit var controlsContainer: LinearLayout
+    private lateinit var gestureView: View
+    private var startAtSec = 0.0
+    private var playerReady = false
+    private var seekApplied = false
+    private var fallbackSent = false
+    private var playerReleased = false
+    private var readyTimeoutJob: Job? = null
     private var pageUrl = ""; private var pageTitle = ""
     private var locked = false; private var looping = false; private var scrubbing = false
     private var selectedRate = 1f; private var rateBeforeBoost = 1f
@@ -35,7 +48,7 @@ class PlayerActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            if (::player.isInitialized && !scrubbing) {
+            if (::player.isInitialized && !playerReleased && !scrubbing) {
                 val pos = player.currentPosition.coerceAtLeast(0); val dur = player.duration.coerceAtLeast(0)
                 if (dur > 0) seekBar.progress = (pos * 1000 / dur).toInt()
                 timeLabel.text = "${fmtTime(pos / 1000.0)} / ${fmtTime(dur / 1000.0)}"
@@ -54,14 +67,21 @@ class PlayerActivity : AppCompatActivity() {
         pageUrl = intent.getStringExtra("pageUrl") ?: stream; pageTitle = intent.getStringExtra("title") ?: ""
         val referer = intent.getStringExtra("referer") ?: pageUrl
         val ua = intent.getStringExtra("ua") ?: ""
-        val startAt = intent.getDoubleExtra("startAt", 0.0)
+        val origin = intent.getStringExtra("origin")?.ifBlank { originOf(referer) } ?: originOf(referer)
+        val cookie = intent.getStringExtra("cookie") ?: ""
+        val startAt = intent.getDoubleExtra("startAt", 0.0); startAtSec = startAt
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val playerView = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
+        val headers = mutableMapOf<String, String>()
+        if (ua.isNotBlank()) headers["User-Agent"] = ua
+        if (referer.isNotBlank()) headers["Referer"] = referer
+        if (origin.isNotBlank()) headers["Origin"] = origin
+        if (cookie.isNotBlank()) headers["Cookie"] = cookie
         val dsFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-            .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(mapOf("Referer" to referer, "Origin" to originOf(referer))) }
+            .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
         val item = MediaItem.Builder().setUri(Uri.parse(stream))
             .apply { if (stream.contains(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8) }.build()
         val source = if (stream.contains(".m3u8")) HlsMediaSource.Factory(dsFactory).createMediaSource(item)
@@ -70,16 +90,26 @@ class PlayerActivity : AppCompatActivity() {
         player.setMediaSource(source); player.prepare()
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY && startAt >= 10) {
-                    player.seekTo((startAt * 1000).toLong()); showBanner(startAt)
+                if (state == Player.STATE_READY) {
+                    playerReady = true; readyTimeoutJob?.cancel()
+                    if (startAt >= 10 && !seekApplied) {
+                        seekApplied = true
+                        player.seekTo((startAt * 1000).toLong()); showBanner(startAt)
+                    }
                 }
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
             }
+            override fun onPlayerError(error: PlaybackException) { fallbackToTheater() }
         })
         player.playWhenReady = true
+        readyTimeoutJob = lifecycleScope.launch {
+            delay(5000)
+            if (!playerReady || player.duration <= 0) fallbackToTheater()
+        }
 
         // Gesture layer
-        val gesture = View(this); root.addView(gesture, FrameLayout.LayoutParams(-1, -1))
+        val gesture = View(this); gestureView = gesture
+        root.addView(gesture, FrameLayout.LayoutParams(-1, -1))
         attachGestures(gesture)
 
         hud = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f; setPadding(28, 14, 28, 14)
@@ -87,6 +117,7 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(hud, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 18) }
+        controlsContainer = controls
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         top.addView(btn("✕") { saveHistory(); finish() })
         top.addView(TextView(this).apply { text = pageTitle; setTextColor(Color.WHITE); textSize = 15f; maxLines = 1 },
@@ -218,16 +249,46 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
     }
+    private fun fallbackToTheater() {
+        if (fallbackSent || isFinishing) return
+        fallbackSent = true; readyTimeoutJob?.cancel()
+        setResult(RESULT_FALLBACK_THEATER, android.content.Intent().putExtra("startAt", startAtSec))
+        if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
+        finish()
+    }
     private fun enterPip() {
+        if (!playerReady || !::player.isInitialized || player.duration <= 0) {
+            Toast.makeText(this, "Đợi video tải xong để bật PiP", Toast.LENGTH_SHORT).show(); return
+        }
         try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (e: Exception) {}
     }
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        val vis = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        if (::controlsContainer.isInitialized) controlsContainer.visibility = vis
+        if (::gestureView.isInitialized) gestureView.visibility = vis
+        if (::hud.isInitialized) hud.visibility = View.GONE
+    }
     private fun saveHistory() {
-        if (::player.isInitialized && player.duration > 0)
+        if (::player.isInitialized && !playerReleased && player.duration > 0)
             WatchHistoryManager.save(pageUrl, pageTitle, player.currentPosition / 1000.0, player.duration / 1000.0)
     }
     override fun onPause() { super.onPause(); saveHistory() }
+    override fun onStop() {
+        super.onStop()
+        if (!isInPictureInPictureMode && !isChangingConfigurations && !fallbackSent) {
+            saveHistory(); handler.removeCallbacks(ticker)
+            readyTimeoutJob?.cancel()
+            if (::player.isInitialized && !playerReleased) {
+                player.pause(); player.release(); playerReleased = true
+            }
+            finishAndRemoveTask()
+        }
+    }
     override fun onDestroy() {
         handler.removeCallbacks(ticker); sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
-        if (::player.isInitialized) player.release(); super.onDestroy()
+        readyTimeoutJob?.cancel()
+        if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
+        super.onDestroy()
     }
 }

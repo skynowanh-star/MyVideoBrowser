@@ -44,11 +44,16 @@ final class BrowserViewController: UIViewController {
     /// command must be evaluated in this frame or it silently does nothing.
     private var activeVideoFrame: WKFrameInfo?
     private var detectedStreamURL: URL?
+    /// Priority of detectedStreamURL: 3 currentSrc, 2 XHR/fetch,
+    /// 1 performance entries. Lower priority never overwrites higher.
+    private var detectedStreamPriority = 0
     /// document.referrer of the video frame (usually the parent film page).
     private var streamReferrer: String?
     /// window.location.href of the frame that owns the video (the player
     /// iframe URL). Preferred as the primary Referer for the CDN.
     private var streamFrameURL: String?
+    /// window.location.origin of the video frame, sent as Origin header.
+    private var streamFrameOrigin: String?
     private var streamUserAgent: String?
     private var lastCurrentTime: Double = 0
     private var lastDuration: Double = 0
@@ -304,8 +309,10 @@ final class BrowserViewController: UIViewController {
     private func resetVideoState() {
         activeVideoFrame = nil
         detectedStreamURL = nil
+        detectedStreamPriority = 0
         streamReferrer = nil
         streamFrameURL = nil
+        streamFrameOrigin = nil
         streamUserAgent = nil
         lastCurrentTime = 0
         lastDuration = 0
@@ -396,6 +403,8 @@ final class BrowserViewController: UIViewController {
             if fallbackReferer == primaryReferer { fallbackReferer = nil }
         }
         let userAgent = streamUserAgent
+        let primaryOrigin = streamFrameOrigin ?? Self.originString(from: primaryReferer)
+        let fallbackOrigin = Self.originString(from: fallbackReferer)
         let startTime = lastCurrentTime
         let rate = lastRate
         let parentURL = webView.url?.absoluteString
@@ -409,13 +418,16 @@ final class BrowserViewController: UIViewController {
                 referrers: [primaryReferer, fallbackReferer, parentURL]
             )
 
-            func makeHeaders(referer: String?) -> [String: String] {
+            func makeHeaders(referer: String?, origin: String?) -> [String: String] {
                 var headers: [String: String] = [:]
                 if let userAgent, !userAgent.isEmpty {
                     headers["User-Agent"] = userAgent
                 }
                 if let referer, !referer.isEmpty {
                     headers["Referer"] = referer
+                }
+                if let origin, !origin.isEmpty {
+                    headers["Origin"] = origin
                 }
                 if !cookieHeader.isEmpty {
                     headers["Cookie"] = cookieHeader
@@ -425,8 +437,10 @@ final class BrowserViewController: UIViewController {
 
             let player = NativePlayerViewController(
                 streamURL: streamURL,
-                httpHeaders: makeHeaders(referer: primaryReferer),
-                fallbackHTTPHeaders: fallbackReferer.map { makeHeaders(referer: $0) },
+                httpHeaders: makeHeaders(referer: primaryReferer, origin: primaryOrigin),
+                fallbackHTTPHeaders: fallbackReferer.map {
+                    makeHeaders(referer: $0, origin: fallbackOrigin)
+                },
                 startTime: startTime,
                 rate: rate,
                 title: self.webView.title
@@ -445,7 +459,7 @@ final class BrowserViewController: UIViewController {
                 guard let self else { return }
                 self.isNativePlayerPresented = false
                 self.enterTheaterFallback(
-                    reason: "lỗi AVPlayer \(errorCode.map(String.init) ?? "?")"
+                    reason: "lỗi AVPlayer \(errorCode.map(String.init) ?? "?") [\(Self.shortStreamLabel(streamURL))]"
                 )
                 if position > 0 {
                     self.evaluateInVideoFrame(
@@ -482,6 +496,23 @@ final class BrowserViewController: UIViewController {
         return matching
             .map { "\($0.name)=\($0.value)" }
             .joined(separator: "; ")
+    }
+
+    /// `scheme://host[:port]` of a URL string, for the Origin header.
+    static func originString(from urlString: String?) -> String? {
+        guard let urlString, let url = URL(string: urlString),
+              let scheme = url.scheme, let host = url.host else { return nil }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    /// Short diagnostic label like `cdn.example.com/...mp4` for the toast.
+    static func shortStreamLabel(_ url: URL) -> String {
+        let host = url.host ?? "?"
+        let ext = url.pathExtension.lowercased()
+        return ext.isEmpty ? host : "\(host)/...\(ext)"
     }
 
     /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
@@ -626,10 +657,19 @@ extension BrowserViewController: WKScriptMessageHandler {
            !stream.isEmpty,
            let url = URL(string: stream),
            Self.isCleanStreamURL(url) {
-            detectedStreamURL = url
+            let priority = (body["streamPriority"] as? NSNumber)?.intValue ?? 2
+            // currentSrc (3) > XHR/fetch (2) > performance (1): a worse
+            // source never overwrites a better link already found.
+            if detectedStreamURL == nil || priority >= detectedStreamPriority {
+                detectedStreamURL = url
+                detectedStreamPriority = priority
+            }
             if event == "streamDetected", activeVideoFrame == nil {
                 activeVideoFrame = message.frameInfo
             }
+        }
+        if let frameOrigin = body["frameOrigin"] as? String, !frameOrigin.isEmpty {
+            streamFrameOrigin = frameOrigin
         }
         if let referrer = body["referrer"] as? String, !referrer.isEmpty {
             streamReferrer = referrer

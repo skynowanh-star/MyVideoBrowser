@@ -5,11 +5,20 @@ protocol VideoOverlayViewDelegate: AnyObject {
     func overlay(_ overlay: VideoOverlayView, didSeekTo seconds: Double)
     func overlay(_ overlay: VideoOverlayView, didSeekBy seconds: Double)
     func overlay(_ overlay: VideoOverlayView, didChangeRate rate: Double)
+    func overlay(_ overlay: VideoOverlayView, didSetTemporaryRate rate: Double)
+    func overlay(_ overlay: VideoOverlayView, didToggleLoop isLooping: Bool)
+    func overlay(_ overlay: VideoOverlayView, didToggleGestures enabled: Bool)
     func overlayDidTapExit(_ overlay: VideoOverlayView)
     func overlayDidTapRotate(_ overlay: VideoOverlayView)
     func overlayDidTapPiP(_ overlay: VideoOverlayView)
     func overlay(_ overlay: VideoOverlayView, didToggleFill isFill: Bool)
     func overlaySleepTimerDidFire(_ overlay: VideoOverlayView)
+}
+
+extension VideoOverlayViewDelegate {
+    func overlay(_ overlay: VideoOverlayView, didSetTemporaryRate rate: Double) {}
+    func overlay(_ overlay: VideoOverlayView, didToggleLoop isLooping: Bool) {}
+    func overlay(_ overlay: VideoOverlayView, didToggleGestures enabled: Bool) {}
 }
 
 /// Native control layer shown above the web video in Theater mode.
@@ -88,6 +97,18 @@ extension VideoOverlayView: PlayerControlsViewDelegate {
 
     func playerControls(_ controls: PlayerControlsView, didChangeRate rate: Double) {
         delegate?.overlay(self, didChangeRate: rate)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didSetTemporaryRate rate: Double) {
+        delegate?.overlay(self, didSetTemporaryRate: rate)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didToggleLoop isLooping: Bool) {
+        delegate?.overlay(self, didToggleLoop: isLooping)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didToggleGestures enabled: Bool) {
+        delegate?.overlay(self, didToggleGestures: enabled)
     }
 
     func playerControlsDidTapClose(_ controls: PlayerControlsView) {

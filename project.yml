@@ -12,6 +12,14 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: MyVideoBrowser
+    preBuildScripts:
+      - name: Generate AppIcon
+        basedOnDependencyAnalysis: false
+        script: |
+          # AppIcon.png is stored base64-encoded because the push
+          # connector only carries UTF-8 text; decode it before the
+          # asset catalog compiles.
+          base64 -D -i "$SRCROOT/Tools/AppIcon.png.b64" -o "$SRCROOT/MyVideoBrowser/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
     info:
       path: MyVideoBrowser/Info.plist
       properties:
@@ -46,6 +54,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_PREVIEWS: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
 
 schemes:
   MyVideoBrowser:

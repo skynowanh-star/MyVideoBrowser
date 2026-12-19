@@ -21,10 +21,14 @@ final class NativePlayerViewController: UIViewController {
     var onFailureFallback: ((Double, Int?) -> Void)?
 
     private let streamURL: URL
-    /// Primary headers: Referer is the player iframe URL.
-    private let httpHeaders: [String: String]
-    /// Retry headers: Referer is the parent page URL. Nil when identical.
-    private let fallbackHTTPHeaders: [String: String]?
+    /// Attempt 1: Referer = frameURL, Origin = frameOrigin.
+    private let referer: String?
+    private let origin: String?
+    private let userAgent: String?
+    private let cookieHeader: String
+    /// Attempt 2 (retry): Referer = pageURL, Origin = scheme://host of it.
+    private let fallbackReferer: String?
+    private let fallbackOrigin: String?
     private var didRetryWithFallbackReferer = false
     private var didFallBackToTheater = false
     private var isClosing = false
@@ -48,15 +52,23 @@ final class NativePlayerViewController: UIViewController {
 
     init(
         streamURL: URL,
-        httpHeaders: [String: String],
-        fallbackHTTPHeaders: [String: String]? = nil,
+        referer: String?,
+        origin: String?,
+        userAgent: String?,
+        cookieHeader: String,
+        fallbackReferer: String? = nil,
+        fallbackOrigin: String? = nil,
         startTime: Double,
         rate: Double,
         title: String? = nil
     ) {
         self.streamURL = streamURL
-        self.httpHeaders = httpHeaders
-        self.fallbackHTTPHeaders = fallbackHTTPHeaders
+        self.referer = referer
+        self.origin = origin
+        self.userAgent = userAgent
+        self.cookieHeader = cookieHeader
+        self.fallbackReferer = fallbackReferer
+        self.fallbackOrigin = fallbackOrigin
         self.startTime = max(0, startTime)
         self.desiredRate = Float(rate > 0 ? rate : 1)
         self.playerTitle = title
@@ -111,18 +123,48 @@ final class NativePlayerViewController: UIViewController {
 
     // MARK: - Player setup
 
-    private func makePlayerItem(headers: [String: String]) -> AVPlayerItem {
-        let asset = AVURLAsset(
-            url: streamURL,
-            // The AVURLAssetHTTPHeaderFieldsKey constant is not exposed to
-            // Swift, so the documented string key is used directly.
+    /// Builds the asset with the full header set CDNs check. Origin is
+    /// dropped when empty or the literal "null" (opaque origin).
+    private func makeAsset(
+        url: URL,
+        referer: String?,
+        origin: String?,
+        userAgent: String?,
+        cookieHeader: String
+    ) -> AVURLAsset {
+        var headers: [String: String] = [:]
+        if let userAgent, !userAgent.isEmpty {
+            headers["User-Agent"] = userAgent
+        }
+        if let referer, !referer.isEmpty {
+            headers["Referer"] = referer
+        }
+        if let origin, !origin.isEmpty, origin != "null" {
+            headers["Origin"] = origin
+        }
+        if !cookieHeader.isEmpty {
+            headers["Cookie"] = cookieHeader
+        }
+        // The AVURLAssetHTTPHeaderFieldsKey constant is not exposed to
+        // Swift, so the documented string key is used directly.
+        return AVURLAsset(
+            url: url,
             options: ["AVURLAssetHTTPHeaderFieldsKey": headers]
         )
-        return AVPlayerItem(asset: asset)
+    }
+
+    private func makePlayerItem(referer: String?, origin: String?) -> AVPlayerItem {
+        AVPlayerItem(asset: makeAsset(
+            url: streamURL,
+            referer: referer,
+            origin: origin,
+            userAgent: userAgent,
+            cookieHeader: cookieHeader
+        ))
     }
 
     private func setupPlayer() {
-        player = AVPlayer(playerItem: makePlayerItem(headers: httpHeaders))
+        player = AVPlayer(playerItem: makePlayerItem(referer: referer, origin: origin))
         player.allowsExternalPlayback = true
 
         playerLayer = AVPlayerLayer(player: player)
@@ -167,12 +209,12 @@ final class NativePlayerViewController: UIViewController {
     /// the browser's Theater Mode fallback rather than a black screen.
     private func handleItemFailure(_ item: AVPlayerItem) {
         guard !isClosing, !didFallBackToTheater else { return }
-        if !didRetryWithFallbackReferer, let fallbackHTTPHeaders {
+        if !didRetryWithFallbackReferer, let fallbackReferer {
             didRetryWithFallbackReferer = true
             let position = player.currentTime().seconds
             let resumeTime = position.isFinite && position > 1 ? position : startTime
             didSeekToStartTime = false
-            player.replaceCurrentItem(with: makePlayerItem(headers: fallbackHTTPHeaders))
+            player.replaceCurrentItem(with: makePlayerItem(referer: fallbackReferer, origin: fallbackOrigin))
             observeCurrentItemStatus()
             if resumeTime > 1 {
                 let target = CMTime(seconds: resumeTime, preferredTimescale: 600)

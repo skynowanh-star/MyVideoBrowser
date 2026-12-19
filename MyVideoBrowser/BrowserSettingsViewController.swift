@@ -28,6 +28,8 @@ final class BrowserSettingsViewController: UIViewController {
     var onClearData: ((String, Date?) -> Void)?
     /// Hunt a different free proxy; browser owns the async work.
     var onHuntFreeProxy: (() -> Void)?
+    /// Ad-block toggle changed; browser applies rules + reloads.
+    var onAdBlockChange: ((Bool) -> Void)?
 
     private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
     private let dangerRed = UIColor(red: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1)
@@ -47,6 +49,8 @@ final class BrowserSettingsViewController: UIViewController {
     private let manualStack = UIStackView()
     private let applyButton = UIButton(type: .system)
     private let clearButton = UIButton(type: .system)
+    private let adBlockSwitch = UISwitch()
+    private let introSegment = UISegmentedControl(items: ["60s", "85s", "90s", "120s"])
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -76,6 +80,7 @@ final class BrowserSettingsViewController: UIViewController {
         ])
 
         buildPositionSection()
+        buildPlayerSection()
         buildBypassSection()
         buildPrivacySection()
         refreshFromPreferences()
@@ -88,6 +93,26 @@ final class BrowserSettingsViewController: UIViewController {
         styleSegment(positionSegment)
         positionSegment.addTarget(self, action: #selector(positionChanged), for: .valueChanged)
         stack.addArrangedSubview(positionSegment)
+    }
+
+    private func buildPlayerSection() {
+        stack.addArrangedSubview(sectionLabel("Trình phát & Quảng cáo"))
+        let adBlockRow = UIStackView()
+        adBlockRow.axis = .horizontal
+        adBlockRow.alignment = .center
+        adBlockRow.spacing = 10
+        let adBlockLabel = bodyLabel("Chặn quảng cáo & Pop-up")
+        adBlockLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        adBlockSwitch.onTintColor = accentCyan
+        adBlockSwitch.addTarget(self, action: #selector(adBlockChanged), for: .valueChanged)
+        adBlockRow.addArrangedSubview(adBlockLabel)
+        adBlockRow.addArrangedSubview(adBlockSwitch)
+        stack.addArrangedSubview(adBlockRow)
+
+        stack.addArrangedSubview(bodyLabel("Nhảy Intro"))
+        styleSegment(introSegment)
+        introSegment.addTarget(self, action: #selector(introChanged), for: .valueChanged)
+        stack.addArrangedSubview(introSegment)
     }
 
     private func buildBypassSection() {
@@ -216,6 +241,10 @@ final class BrowserSettingsViewController: UIViewController {
 
     private func refreshFromPreferences() {
         positionSegment.selectedSegmentIndex = AddressBarPosition.current == .top ? 0 : 1
+        adBlockSwitch.isOn = AdBlockManager.shared.isEnabled
+        let introOptions = [60, 85, 90, 120]
+        introSegment.selectedSegmentIndex =
+            introOptions.firstIndex(of: PlayerPreferences.shared.introSkipSeconds) ?? 2
         let manager = BypassManager.shared
         bypassSegment.selectedSegmentIndex = BypassMode.allCases.firstIndex(of: manager.mode) ?? 0
         autoFallbackSwitch.isOn = manager.autoFallbackToProxy
@@ -244,6 +273,16 @@ final class BrowserSettingsViewController: UIViewController {
         let position: AddressBarPosition = positionSegment.selectedSegmentIndex == 0 ? .top : .bottom
         AddressBarPosition.current = position
         onAddressPositionChange?(position)
+    }
+
+    @objc private func adBlockChanged() {
+        onAdBlockChange?(adBlockSwitch.isOn)
+    }
+
+    @objc private func introChanged() {
+        let introOptions = [60, 85, 90, 120]
+        let index = max(0, min(introSegment.selectedSegmentIndex, introOptions.count - 1))
+        PlayerPreferences.shared.introSkipSeconds = introOptions[index]
     }
 
     @objc private func bypassModeChanged() {

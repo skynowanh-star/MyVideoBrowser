@@ -23,16 +23,22 @@ final class BrowserViewController: UIViewController {
     private static let homeURL = URL(string: "https://www.google.com")!
 
     private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
-    private let bottomGlassBar = UIVisualEffectView(
+    /// Address bar container (URL pill + progress), dockable top/bottom.
+    private let addressContainer = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    )
+    /// Bottom navigation toolbar, always docked at the bottom.
+    private let navToolbar = UIVisualEffectView(
         effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
     )
     private let urlPill = UIView()
     private let navigationStack = UIStackView()
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
-    private let reloadButton = UIButton(type: .system)
     private let homeButton = UIButton(type: .system)
     private let historyButton = UIButton(type: .system)
+    private let shieldButton = UIButton(type: .system)
+    private let settingsButton = UIButton(type: .system)
     private let urlTextField = UITextField()
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private let floatingPlayerButton = UIButton(type: .system)
@@ -40,10 +46,17 @@ final class BrowserViewController: UIViewController {
 
     private var webView: WKWebView!
     private var progressObservation: NSKeyValueObservation?
-    private var webViewTopBrowserConstraint: NSLayoutConstraint!
-    private var webViewTopFullScreenConstraint: NSLayoutConstraint!
-    private var webViewBottomBrowserConstraint: NSLayoutConstraint!
-    private var webViewBottomFullScreenConstraint: NSLayoutConstraint!
+    private var topModeConstraints: [NSLayoutConstraint] = []
+    private var bottomModeConstraints: [NSLayoutConstraint] = []
+    private var theaterConstraints: [NSLayoutConstraint] = []
+    private var toastHideTask: DispatchWorkItem?
+    private var lastAutoFallbackURL: String?
+    private let blockedBanner = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    )
+    private let blockedBannerLabel = UILabel()
+    private let blockedBannerButton = UIButton(type: .system)
+    private var blockedBannerHideTask: DispatchWorkItem?
 
     // MARK: Video state reported by the injected script
 
@@ -114,6 +127,16 @@ final class BrowserViewController: UIViewController {
             name: UIApplication.willResignActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        updateShieldButton()
+        if BypassManager.shared.mode != .off {
+            Task { await BypassManager.shared.apply(to: webView.configuration.websiteDataStore) }
+        }
         loadHome()
     }
 
@@ -124,6 +147,12 @@ final class BrowserViewController: UIViewController {
 
     @objc private func appWillResignActive() {
         saveHistoryNow()
+    }
+
+    @objc private func appWillEnterForeground() {
+        BypassManager.shared.restartDPIOnForeground(
+            dataStore: webView.configuration.websiteDataStore
+        )
     }
 
     // MARK: - Watch history
@@ -211,15 +240,20 @@ final class BrowserViewController: UIViewController {
         }
     }
 
+    private func styleGlassBar(_ bar: UIVisualEffectView) {
+        bar.layer.cornerRadius = 20
+        bar.clipsToBounds = true
+        bar.layer.borderWidth = 0.8
+        bar.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bar)
+    }
+
     private func setupGlassBrowserUI() {
-        // Dark glass bottom bar: URL pill on top, navigation row below.
-        bottomGlassBar.layer.cornerRadius = 20
-        bottomGlassBar.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-        bottomGlassBar.clipsToBounds = true
-        bottomGlassBar.layer.borderWidth = 0.8
-        bottomGlassBar.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
-        bottomGlassBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomGlassBar)
+        // Address container and nav toolbar are separate glass bars so
+        // the address bar can dock at the top or above the toolbar.
+        styleGlassBar(addressContainer)
+        styleGlassBar(navToolbar)
 
         urlPill.backgroundColor = UIColor.white.withAlphaComponent(0.09)
         urlPill.layer.cornerRadius = 18
@@ -227,7 +261,7 @@ final class BrowserViewController: UIViewController {
         urlPill.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
         urlPill.clipsToBounds = true
         urlPill.translatesAutoresizingMaskIntoConstraints = false
-        bottomGlassBar.contentView.addSubview(urlPill)
+        addressContainer.contentView.addSubview(urlPill)
 
         urlTextField.borderStyle = .none
         urlTextField.textColor = .white
@@ -249,13 +283,14 @@ final class BrowserViewController: UIViewController {
         progressView.trackTintColor = .clear
         progressView.isHidden = true
         progressView.translatesAutoresizingMaskIntoConstraints = false
-        bottomGlassBar.contentView.addSubview(progressView)
+        addressContainer.contentView.addSubview(progressView)
 
         configureBarButton(backButton, symbol: "chevron.backward", action: #selector(backTapped))
         configureBarButton(forwardButton, symbol: "chevron.forward", action: #selector(forwardTapped))
         configureBarButton(homeButton, symbol: "house", action: #selector(homeTapped))
-        configureBarButton(reloadButton, symbol: "arrow.clockwise", action: #selector(reloadTapped))
         configureBarButton(historyButton, symbol: "clock.arrow.circlepath", action: #selector(historyTapped))
+        configureBarButton(shieldButton, symbol: "shield.lefthalf.filled", action: #selector(shieldTapped))
+        configureBarButton(settingsButton, symbol: "gearshape", action: #selector(settingsTapped))
 
         navigationStack.axis = .horizontal
         navigationStack.distribution = .fillEqually
@@ -264,9 +299,51 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(backButton)
         navigationStack.addArrangedSubview(forwardButton)
         navigationStack.addArrangedSubview(homeButton)
-        navigationStack.addArrangedSubview(reloadButton)
         navigationStack.addArrangedSubview(historyButton)
-        bottomGlassBar.contentView.addSubview(navigationStack)
+        navigationStack.addArrangedSubview(shieldButton)
+        navigationStack.addArrangedSubview(settingsButton)
+        navToolbar.contentView.addSubview(navigationStack)
+        setupBlockedBanner()
+    }
+
+    private func setupBlockedBanner() {
+        blockedBanner.layer.cornerRadius = 16
+        blockedBanner.clipsToBounds = true
+        blockedBanner.layer.borderWidth = 0.8
+        blockedBanner.layer.borderColor = accentCyan.withAlphaComponent(0.6).cgColor
+        blockedBanner.alpha = 0
+        blockedBanner.isHidden = true
+        blockedBanner.translatesAutoresizingMaskIntoConstraints = false
+        blockedBannerLabel.text = "Trang bị chặn sâu?"
+        blockedBannerLabel.textColor = .white
+        blockedBannerLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        blockedBannerLabel.translatesAutoresizingMaskIntoConstraints = false
+        blockedBannerButton.setTitle("Săn Proxy Free", for: .normal)
+        blockedBannerButton.setTitleColor(accentCyan, for: .normal)
+        blockedBannerButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        blockedBannerButton.translatesAutoresizingMaskIntoConstraints = false
+        blockedBannerButton.addTarget(self, action: #selector(blockedBannerTapped), for: .touchUpInside)
+        blockedBanner.contentView.addSubview(blockedBannerLabel)
+        blockedBanner.contentView.addSubview(blockedBannerButton)
+        NSLayoutConstraint.activate([
+            blockedBannerLabel.leadingAnchor.constraint(
+                equalTo: blockedBanner.contentView.leadingAnchor, constant: 14
+            ),
+            blockedBannerLabel.centerYAnchor.constraint(
+                equalTo: blockedBanner.contentView.centerYAnchor
+            ),
+            blockedBannerButton.leadingAnchor.constraint(
+                equalTo: blockedBannerLabel.trailingAnchor, constant: 12
+            ),
+            blockedBannerButton.trailingAnchor.constraint(
+                equalTo: blockedBanner.contentView.trailingAnchor, constant: -14
+            ),
+            blockedBannerButton.centerYAnchor.constraint(
+                equalTo: blockedBanner.contentView.centerYAnchor
+            ),
+            blockedBanner.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        view.addSubview(blockedBanner)
     }
 
     private func configureBarButton(_ button: UIButton, symbol: String, action: Selector) {
@@ -398,29 +475,19 @@ final class BrowserViewController: UIViewController {
     }
 
     private func layoutViews() {
-        webViewTopBrowserConstraint = webView.topAnchor.constraint(
-            equalTo: view.safeAreaLayoutGuide.topAnchor
-        )
-        webViewTopFullScreenConstraint = webView.topAnchor.constraint(equalTo: view.topAnchor)
-        webViewBottomBrowserConstraint = webView.bottomAnchor.constraint(
-            equalTo: bottomGlassBar.topAnchor
-        )
-        webViewBottomFullScreenConstraint = webView.bottomAnchor.constraint(
-            equalTo: view.bottomAnchor
-        )
-
+        // Static internal layout of both glass bars.
         NSLayoutConstraint.activate([
-            webViewTopBrowserConstraint,
-            webViewBottomBrowserConstraint,
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            bottomGlassBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomGlassBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomGlassBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            addressContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            addressContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            navToolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            navToolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            navToolbar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             urlPill.topAnchor.constraint(
-                equalTo: bottomGlassBar.contentView.topAnchor, constant: 10
+                equalTo: addressContainer.contentView.topAnchor, constant: 10
             ),
             urlPill.leadingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
@@ -429,18 +496,23 @@ final class BrowserViewController: UIViewController {
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
             ),
             urlPill.heightAnchor.constraint(equalToConstant: 36),
+            urlPill.bottomAnchor.constraint(
+                equalTo: addressContainer.contentView.bottomAnchor, constant: -10
+            ),
 
             urlTextField.topAnchor.constraint(equalTo: urlPill.topAnchor),
             urlTextField.bottomAnchor.constraint(equalTo: urlPill.bottomAnchor),
             urlTextField.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor, constant: 14),
             urlTextField.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor, constant: -8),
 
-            progressView.topAnchor.constraint(equalTo: bottomGlassBar.contentView.topAnchor),
+            progressView.bottomAnchor.constraint(equalTo: addressContainer.contentView.bottomAnchor),
             progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
 
-            navigationStack.topAnchor.constraint(equalTo: urlPill.bottomAnchor, constant: 6),
+            navigationStack.topAnchor.constraint(
+                equalTo: navToolbar.contentView.topAnchor, constant: 2
+            ),
             navigationStack.leadingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
             ),
@@ -453,15 +525,10 @@ final class BrowserViewController: UIViewController {
             ),
 
             historyToast.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            historyToast.bottomAnchor.constraint(
-                equalTo: bottomGlassBar.topAnchor, constant: -14
-            ),
+            blockedBanner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
             floatingPlayerButton.trailingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14
-            ),
-            floatingPlayerButton.bottomAnchor.constraint(
-                equalTo: bottomGlassBar.topAnchor, constant: -14
             ),
             floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
 
@@ -470,6 +537,51 @@ final class BrowserViewController: UIViewController {
             overlayView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             overlayView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
+
+        // Top mode: address docked under the safe area, web view between
+        // address bar and nav toolbar; floating UI sits above the toolbar.
+        topModeConstraints = [
+            addressContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.topAnchor.constraint(equalTo: addressContainer.bottomAnchor),
+            webView.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
+            historyToast.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
+            blockedBanner.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
+            floatingPlayerButton.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14)
+        ]
+        // Bottom mode: address directly above the nav toolbar.
+        bottomModeConstraints = [
+            addressContainer.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: addressContainer.topAnchor),
+            historyToast.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
+            blockedBanner.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
+            floatingPlayerButton.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14)
+        ]
+        theaterConstraints = [
+            webView.topAnchor.constraint(equalTo: view.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ]
+        applyAddressBarPosition(AddressBarPosition.current, animated: false)
+    }
+
+    private func applyAddressBarPosition(_ position: AddressBarPosition, animated: Bool) {
+        NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
+        switch position {
+        case .top:
+            addressContainer.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            NSLayoutConstraint.activate(topModeConstraints)
+        case .bottom:
+            addressContainer.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            NSLayoutConstraint.activate(bottomModeConstraints)
+        }
+        navToolbar.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        if animated {
+            UIView.animate(withDuration: 0.25) {
+                self.view.layoutIfNeeded()
+            }
+        } else {
+            view.layoutIfNeeded()
+        }
     }
 
     // MARK: - Navigation
@@ -527,14 +639,139 @@ final class BrowserViewController: UIViewController {
         if webView.canGoForward { webView.goForward() }
     }
 
-    @objc private func reloadTapped() {
-        cancelAutoPlayFromHistory()
-        webView.reload()
-    }
-
     @objc private func homeTapped() {
         cancelAutoPlayFromHistory()
         loadHome()
+    }
+
+    @objc private func shieldTapped() {
+        settingsTapped()
+    }
+
+    @objc private func settingsTapped() {
+        let settings = BrowserSettingsViewController()
+        settings.onAddressPositionChange = { [weak self] position in
+            self?.applyAddressBarPosition(position, animated: true)
+        }
+        settings.onApplyBypass = { [weak self] in
+            guard let self else { return }
+            Task {
+                let ok = await BypassManager.shared.apply(
+                    to: self.webView.configuration.websiteDataStore
+                )
+                self.updateShieldButton()
+                if BypassManager.shared.mode == .autoProxy,
+                   BypassManager.shared.activeAutoProxyHost.isEmpty {
+                    self.huntFreeProxy(reloadAfter: true)
+                } else if ok {
+                    self.webView.reload()
+                } else {
+                    self.showToast("Chưa áp dụng được vượt chặn (cần iOS 17+ / đủ host-port)", seconds: 3)
+                }
+            }
+        }
+        settings.onHuntFreeProxy = { [weak self] in
+            self?.huntFreeProxy(reloadAfter: true)
+        }
+        settings.onClearData = { [weak self] label, since in
+            self?.clearWebData(label: label, since: since)
+        }
+        let navigation = UINavigationController(rootViewController: settings)
+        navigation.modalPresentationStyle = .pageSheet
+        navigation.navigationBar.backgroundColor = UIColor(
+            red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1
+        )
+        present(navigation, animated: true)
+    }
+
+    private func updateShieldButton() {
+        switch BypassManager.shared.mode {
+        case .off:
+            shieldButton.tintColor = .white
+        case .dpi:
+            shieldButton.tintColor = accentCyan
+        case .autoProxy, .manualProxy:
+            shieldButton.tintColor = UIColor(
+                red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1
+            )
+        }
+    }
+
+    /// Generic glass toast reusing the history toast pill.
+    private func showToast(_ text: String, seconds: Double) {
+        historyToastLabel.text = text
+        toastHideTask?.cancel()
+        showHistoryToast()
+        let task = DispatchWorkItem { [weak self] in
+            self?.hideHistoryToast()
+            self?.historyToastLabel.text = "Đang mở lại video..."
+        }
+        toastHideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: task)
+    }
+
+    private func huntFreeProxy(reloadAfter: Bool) {
+        showToast("Đang săn Proxy Free...", seconds: 12)
+        Task {
+            guard let found = await FreeProxyHunter.findFastestProxy() else {
+                showToast("Không tìm được Proxy Free khả dụng", seconds: 3)
+                return
+            }
+            let manager = BypassManager.shared
+            manager.activeAutoProxyHost = found.host
+            manager.activeAutoProxyPort = found.port
+            manager.mode = .autoProxy
+            let ok = await manager.apply(to: webView.configuration.websiteDataStore)
+            updateShieldButton()
+            showToast("Đã qua Proxy Free \(found.host):\(found.port)", seconds: 3)
+            if ok, reloadAfter {
+                webView.reload()
+            }
+        }
+    }
+
+    @objc private func blockedBannerTapped() {
+        hideBlockedBanner()
+        huntFreeProxy(reloadAfter: true)
+    }
+
+    private func showBlockedBanner() {
+        blockedBannerHideTask?.cancel()
+        blockedBanner.isHidden = false
+        UIView.animate(withDuration: 0.2) { self.blockedBanner.alpha = 1 }
+        let task = DispatchWorkItem { [weak self] in
+            self?.hideBlockedBanner()
+        }
+        blockedBannerHideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: task)
+    }
+
+    private func hideBlockedBanner() {
+        blockedBannerHideTask?.cancel()
+        blockedBannerHideTask = nil
+        UIView.animate(withDuration: 0.2, animations: {
+            self.blockedBanner.alpha = 0
+        }, completion: { _ in
+            self.blockedBanner.isHidden = true
+        })
+    }
+
+    private func clearWebData(label: String, since: Date?) {
+        if let since {
+            WatchHistoryManager.shared.clear(since: since)
+        } else {
+            WatchHistoryManager.shared.clearAll()
+            URLCache.shared.removeAllCachedResponses()
+        }
+        let store = webView.configuration.websiteDataStore
+        store.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: since ?? .distantPast
+        ) { [weak self] in
+            guard let self else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            self.showToast("Đã xóa dữ liệu (\(label))", seconds: 2)
+        }
     }
 
     @objc private func historyTapped() {
@@ -653,6 +890,12 @@ final class BrowserViewController: UIViewController {
     }
 
     private func openPlayer(autoPlay: Bool) {
+        // Through a proxy/DPI tunnel AVPlayer would bypass the tunnel
+        // (it does not use the web view proxy), so stay in Theater.
+        if BypassManager.shared.mode != .off {
+            enterTheaterFallback(autoPlay: autoPlay)
+            return
+        }
         if let streamURL = detectedStreamURL,
            !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
             openNativePlayer(streamURL: streamURL)
@@ -794,12 +1037,11 @@ final class BrowserViewController: UIViewController {
         webView.scrollView.backgroundColor = .black
         webView.scrollView.contentInset = .zero
         additionalSafeAreaInsets = .zero
-        bottomGlassBar.isHidden = true
+        addressContainer.isHidden = true
+        navToolbar.isHidden = true
         progressView.isHidden = true
-        webViewTopBrowserConstraint.isActive = false
-        webViewBottomBrowserConstraint.isActive = false
-        webViewTopFullScreenConstraint.isActive = true
-        webViewBottomFullScreenConstraint.isActive = true
+        NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
+        NSLayoutConstraint.activate(theaterConstraints)
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
 
@@ -853,11 +1095,10 @@ final class BrowserViewController: UIViewController {
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
         overlayView.hide()
-        bottomGlassBar.isHidden = false
-        webViewTopFullScreenConstraint.isActive = false
-        webViewBottomFullScreenConstraint.isActive = false
-        webViewTopBrowserConstraint.isActive = true
-        webViewBottomBrowserConstraint.isActive = true
+        addressContainer.isHidden = false
+        navToolbar.isHidden = false
+        NSLayoutConstraint.deactivate(theaterConstraints)
+        applyAddressBarPosition(AddressBarPosition.current, animated: false)
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
     }
@@ -902,6 +1143,27 @@ extension BrowserViewController: WKNavigationDelegate {
     ) {
         progressView.isHidden = true
         updateNavigationButtons()
+        let nsError = error as NSError
+        // -999 is a cancelled load (redirect / stopLoading), not a block.
+        guard nsError.code != NSURLErrorCancelled,
+              BypassManager.shared.mode == .dpi else { return }
+        let blockCodes: Set<Int> = [
+            NSURLErrorTimedOut,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorSecureConnectionFailed
+        ]
+        guard blockCodes.contains(nsError.code) else { return }
+        let failedURL = (nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+            ?? webView.url?.absoluteString ?? ""
+        guard !failedURL.isEmpty, lastAutoFallbackURL != failedURL else { return }
+        lastAutoFallbackURL = failedURL
+        if BypassManager.shared.autoFallbackToProxy {
+            showToast("DPI không qua, đang săn Proxy Free...", seconds: 12)
+            huntFreeProxy(reloadAfter: true)
+        } else {
+            showBlockedBanner()
+        }
     }
 }
 

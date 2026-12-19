@@ -6,7 +6,7 @@ import UIKit
 /// stream URL was sniffed from the web page — the "Cốc Cốc style" player.
 ///
 /// The asset is created with HTTP header fields (User-Agent, Referer,
-/// Cookie) so CDNs that check them do not answer 403. Supports Picture in
+/// Origin, Cookie) so CDNs that check them do not answer 403. Supports Picture in
 /// Picture and background audio playback (`.playback` audio session +
 /// `UIBackgroundModes: audio` are configured by the app).
 final class NativePlayerViewController: UIViewController {
@@ -101,6 +101,7 @@ final class NativePlayerViewController: UIViewController {
     }
 
     deinit {
+        controlsView.cancelSleepTimer()
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)
         }
@@ -183,6 +184,7 @@ final class NativePlayerViewController: UIViewController {
             return
         }
         didFallBackToTheater = true
+        controlsView.cancelSleepTimer()
         let errorCode = (item.error as NSError?)?.code
         let position = player.currentTime().seconds
         player.pause()
@@ -335,6 +337,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     func playerControlsDidTapClose(_ controls: PlayerControlsView) {
         guard !isClosing, !didFallBackToTheater else { return }
         isClosing = true
+        controlsView.cancelSleepTimer()
         let position = player.currentTime().seconds
         player.pause()
         dismiss(animated: true) { [weak self] in

@@ -4,7 +4,7 @@ import UIKit
 /// Tapping a row loads that page in the browser; swipe deletes a row.
 final class WatchHistoryViewController: UIViewController {
 
-    var onSelectURL: ((URL) -> Void)?
+    var onSelectURL: ((String) -> Void)?
 
     private let accentCyan = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
     private let tableView = UITableView(frame: .zero, style: .plain)
@@ -104,9 +104,15 @@ extension WatchHistoryViewController: UITableViewDataSource, UITableViewDelegate
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard let url = URL(string: items[indexPath.row].url) else { return }
-        dismiss(animated: true) { [weak self] in
-            self?.onSelectURL?(url)
+        let targetURL = items[indexPath.row].url
+        let callback = onSelectURL
+        // Run the callback only after the sheet has fully dismissed,
+        // on the main queue, so the load is never swallowed by the
+        // dismissal animation.
+        dismiss(animated: true) {
+            DispatchQueue.main.async {
+                callback?(targetURL)
+            }
         }
     }
 

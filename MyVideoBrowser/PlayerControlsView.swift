@@ -149,6 +149,7 @@ final class PlayerControlsView: UIView {
     /// Call when the player screen appears: unlock and show the bars.
     func resetForPresentation() {
         cancelSleepTimer()
+        isScrubbing = false
         isLocked = false
         isFill = false
         gesturesEnabled = true
@@ -216,14 +217,19 @@ final class PlayerControlsView: UIView {
     }
 
     func update(currentTime: Double, duration: Double, paused: Bool, rate: Double) {
-        self.duration = max(0, duration.isFinite ? duration : 0)
-        timeSlider.maximumValue = Float(max(self.duration, 0.01))
-        if !isScrubbing {
-            let current = currentTime.isFinite ? currentTime : 0
-            timeSlider.value = Float(min(max(current, 0), max(self.duration, 0.01)))
+        // Only trust finite, positive durations: a transient 0/NaN from
+        // the web player must not wipe the slider range or labels and
+        // freeze the time UI at 0:00.
+        if duration.isFinite, duration > 0 {
+            self.duration = duration
+            timeSlider.maximumValue = Float(duration)
+            durationLabel.text = Self.formatTime(duration)
+        }
+        if !isScrubbing, currentTime.isFinite {
+            let current = max(currentTime, 0)
+            timeSlider.value = Float(min(current, max(self.duration, 0.01)))
             currentTimeLabel.text = Self.formatTime(current)
         }
-        durationLabel.text = Self.formatTime(self.duration)
         let playSymbol = paused ? "play.fill" : "pause.fill"
         centerPlayPauseButton.setImage(UIImage(systemName: playSymbol), for: .normal)
         // While boosting, the reported rate is temporary; never
@@ -1096,6 +1102,15 @@ final class PlayerControlsView: UIView {
     private func seekBy(_ seconds: Double) {
         let sec = Int(abs(seconds).rounded())
         showHUD(seconds < 0 ? "-\(sec)s" : "+\(sec)s")
+        // Optimistic progress update so the slider/labels move now,
+        // not on the next 500ms sync tick.
+        isScrubbing = false
+        let target = min(
+            max(Double(timeSlider.value) + seconds, 0),
+            max(duration, Double(timeSlider.maximumValue))
+        )
+        timeSlider.value = Float(target)
+        currentTimeLabel.text = Self.formatTime(target)
         delegate?.playerControls(self, didSeekBy: seconds)
     }
 

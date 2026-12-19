@@ -1,0 +1,48 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build Release (unsigned)
+        run: |
+          xcodebuild \
+            -project MyVideoBrowser.xcodeproj \
+            -scheme MyVideoBrowser \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/MyVideoBrowser.app"
+          test -d "$APP_PATH"
+          rm -rf Payload MyBrowser.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/MyVideoBrowser.app
+          zip -r MyBrowser.ipa Payload
+          ls -lh MyBrowser.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyBrowser-ipa
+          path: MyBrowser.ipa
+          if-no-files-found: error

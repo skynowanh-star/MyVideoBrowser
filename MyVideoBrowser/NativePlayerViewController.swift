@@ -113,6 +113,7 @@ final class NativePlayerViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        overrideUserInterfaceStyle = .dark
         view.backgroundColor = .black
         setupPlayer()
         setupControls()

@@ -43,6 +43,7 @@ final class BrowserViewController: UIViewController {
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private let floatingPlayerButton = UIButton(type: .system)
     private let overlayView = VideoOverlayView()
+    private let speedDialView = SpeedDialView()
 
     private var webView: WKWebView!
     private var progressObservation: NSKeyValueObservation?
@@ -119,6 +120,7 @@ final class BrowserViewController: UIViewController {
         setupGlassBrowserUI()
         setupHistoryToast()
         setupFloatingButton()
+        setupSpeedDial()
         setupOverlay()
         layoutViews()
         NotificationCenter.default.addObserver(
@@ -137,7 +139,8 @@ final class BrowserViewController: UIViewController {
         if BypassManager.shared.mode != .off {
             Task { await BypassManager.shared.apply(to: webView.configuration.websiteDataStore) }
         }
-        loadHome()
+        // Home screen is the speed dial, not a web page.
+        showSpeedDial()
     }
 
     deinit {
@@ -222,6 +225,7 @@ final class BrowserViewController: UIViewController {
         userContentController.addUserScript(userScript)
         userContentController.add(WeakScriptMessageHandler(delegate: self), name: "videoBridge")
         configuration.userContentController = userContentController
+        AdBlockManager.shared.apply(to: userContentController)
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
@@ -474,6 +478,34 @@ final class BrowserViewController: UIViewController {
         view.addSubview(overlayView)
     }
 
+    private func setupSpeedDial() {
+        speedDialView.translatesAutoresizingMaskIntoConstraints = false
+        speedDialView.isHidden = true
+        speedDialView.onSelectItem = { [weak self] item in
+            guard let self else { return }
+            self.hideSpeedDial()
+            self.cancelAutoPlayFromHistory()
+            self.webView.load(URLRequest(url: Self.normalizedURL(from: item.url)))
+        }
+        speedDialView.onSelectHistory = { [weak self] item in
+            self?.openHistoryURL(item.url)
+        }
+        // Above the web view, below floating button / overlay / bars.
+        view.insertSubview(speedDialView, aboveSubview: webView)
+    }
+
+    private func showSpeedDial() {
+        speedDialView.refresh()
+        speedDialView.isHidden = false
+        urlTextField.text = ""
+        updateFloatingButtonVisibility()
+    }
+
+    private func hideSpeedDial() {
+        speedDialView.isHidden = true
+        updateFloatingButtonVisibility()
+    }
+
     private func layoutViews() {
         // Static internal layout of both glass bars.
         NSLayoutConstraint.activate([
@@ -532,6 +564,11 @@ final class BrowserViewController: UIViewController {
             ),
             floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
 
+            speedDialView.topAnchor.constraint(equalTo: webView.topAnchor),
+            speedDialView.leadingAnchor.constraint(equalTo: webView.leadingAnchor),
+            speedDialView.trailingAnchor.constraint(equalTo: webView.trailingAnchor),
+            speedDialView.bottomAnchor.constraint(equalTo: webView.bottomAnchor),
+
             overlayView.topAnchor.constraint(equalTo: view.topAnchor),
             overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             overlayView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -586,11 +623,8 @@ final class BrowserViewController: UIViewController {
 
     // MARK: - Navigation
 
-    private func loadHome() {
-        webView.load(URLRequest(url: Self.homeURL))
-    }
-
     private func loadAddress(_ rawText: String) {
+        hideSpeedDial()
         cancelAutoPlayFromHistory()
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -630,18 +664,20 @@ final class BrowserViewController: UIViewController {
     }
 
     @objc private func backTapped() {
+        hideSpeedDial()
         cancelAutoPlayFromHistory()
         if webView.canGoBack { webView.goBack() }
     }
 
     @objc private func forwardTapped() {
+        hideSpeedDial()
         cancelAutoPlayFromHistory()
         if webView.canGoForward { webView.goForward() }
     }
 
     @objc private func homeTapped() {
         cancelAutoPlayFromHistory()
-        loadHome()
+        showSpeedDial()
     }
 
     @objc private func shieldTapped() {
@@ -672,6 +708,12 @@ final class BrowserViewController: UIViewController {
         }
         settings.onHuntFreeProxy = { [weak self] in
             self?.huntFreeProxy(reloadAfter: true)
+        }
+        settings.onAdBlockChange = { [weak self] enabled in
+            guard let self else { return }
+            if AdBlockManager.shared.setEnabled(enabled), self.speedDialView.isHidden {
+                self.webView.reload()
+            }
         }
         settings.onClearData = { [weak self] label, since in
             self?.clearWebData(label: label, since: since)
@@ -774,10 +816,10 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    @objc private func historyTapped() {
-        let history = WatchHistoryViewController()
-        history.onSelectURL = { [weak self] urlString in
-            guard let self else { return }
+    /// One-tap history reopen shared by the history sheet and the
+    /// speed-dial "Đang xem dở" cards.
+    private func openHistoryURL(_ urlString: String) {
+            hideSpeedDial()
             let encoded = urlString.addingPercentEncoding(
                 withAllowedCharacters: .urlFragmentAllowed
             ) ?? urlString
@@ -802,10 +844,16 @@ final class BrowserViewController: UIViewController {
             self.webView.stopLoading()
             // Force a fresh load even when the URL matches the page
             // already open (tapping the current episode in history).
-            self.webView.load(URLRequest(
+            webView.load(URLRequest(
                 url: url,
                 cachePolicy: .reloadIgnoringLocalCacheData
             ))
+    }
+
+    @objc private func historyTapped() {
+        let history = WatchHistoryViewController()
+        history.onSelectURL = { [weak self] urlString in
+            self?.openHistoryURL(urlString)
         }
         let navigation = UINavigationController(rootViewController: history)
         navigation.modalPresentationStyle = .pageSheet
@@ -836,7 +884,7 @@ final class BrowserViewController: UIViewController {
         // While browsing normally the ONLY video UI is this small pill.
         // The seek bar / lock / exit live exclusively inside the theater
         // overlay or the native player, never floating over the web page.
-        floatingPlayerButton.isHidden = isTheaterActive || !hasDetectedVideo
+        floatingPlayerButton.isHidden = isTheaterActive || !hasDetectedVideo || !speedDialView.isHidden
     }
 
     // MARK: - JavaScript evaluation (frame-correct)
@@ -1039,6 +1087,7 @@ final class BrowserViewController: UIViewController {
         additionalSafeAreaInsets = .zero
         addressContainer.isHidden = true
         navToolbar.isHidden = true
+        speedDialView.isHidden = true
         progressView.isHidden = true
         NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
         NSLayoutConstraint.activate(theaterConstraints)
@@ -1176,11 +1225,31 @@ extension BrowserViewController: WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        // Open target="_blank" links in the same web view.
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+        // target="_blank" / window.open: never spawn a real second
+        // web view. Same main domain loads in place; with ad-block on,
+        // a cross-domain pop-up is treated as a popunder and blocked.
+        guard navigationAction.targetFrame == nil,
+              let url = navigationAction.request.url else { return nil }
+        let requestDomain = Self.mainDomain(of: url.host)
+        let currentDomain = Self.mainDomain(of: webView.url?.host)
+        if AdBlockManager.shared.isEnabled,
+           let requestDomain, let currentDomain,
+           requestDomain != currentDomain {
+            showToast("Đã chặn 1 trang quảng cáo", seconds: 1.5)
+            return nil
         }
+        hideSpeedDial()
+        webView.load(navigationAction.request)
         return nil
+    }
+
+    /// Registrable-ish main domain: last two labels, so m./www.
+    /// subdomains of the same site compare equal.
+    static func mainDomain(of host: String?) -> String? {
+        guard let host = host?.lowercased(), !host.isEmpty else { return nil }
+        let labels = host.split(separator: ".")
+        guard labels.count > 2 else { return host }
+        return labels.suffix(2).joined(separator: ".")
     }
 }
 

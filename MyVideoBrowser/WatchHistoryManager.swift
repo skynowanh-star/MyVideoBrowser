@@ -27,6 +27,11 @@ final class WatchHistoryManager {
     static func normalized(_ urlString: String) -> String {
         guard var components = URLComponents(string: urlString) else { return urlString }
         components.fragment = nil
+        // m.youtube.com and www.youtube.com are the same video page;
+        // canonicalize so history never keeps two rows for one video.
+        if components.host?.lowercased() == "m.youtube.com" {
+            components.host = "www.youtube.com"
+        }
         return components.string ?? urlString
     }
 
@@ -77,7 +82,17 @@ final class WatchHistoryManager {
         guard let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: data)
         else { return }
+        // Merge duplicates already on disk (e.g. m./www. YouTube rows
+        // saved before normalization): keep the newest row per key.
+        var seen = Set<String>()
         items = decoded
+            .map { item -> WatchHistoryItem in
+                var copy = item
+                copy.url = Self.normalized(item.url)
+                return copy
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .filter { seen.insert($0.url).inserted }
     }
 
     private func persist() {

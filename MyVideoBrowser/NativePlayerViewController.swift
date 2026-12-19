@@ -55,6 +55,7 @@ final class NativePlayerViewController: UIViewController {
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 1
     private var didNotifyReadyToPlay = false
+    private var isLooping = false
 
     init(
         streamURL: URL,
@@ -257,6 +258,12 @@ final class NativePlayerViewController: UIViewController {
         )
         center.addObserver(
             self,
+            selector: #selector(playerItemDidPlayToEnd(_:)),
+            name: .AVPlayerItemDidPlayToEndTime,
+            object: nil
+        )
+        center.addObserver(
+            self,
             selector: #selector(appWillEnterForeground),
             name: UIApplication.willEnterForegroundNotification,
             object: nil
@@ -268,6 +275,15 @@ final class NativePlayerViewController: UIViewController {
         // when the screen locks. PiP keeps the layer attached.
         guard pictureInPictureController?.isPictureInPictureActive != true else { return }
         playerLayer.player = nil
+    }
+
+    @objc private func playerItemDidPlayToEnd(_ notification: Notification) {
+        guard isLooping,
+              let item = notification.object as? AVPlayerItem,
+              item === player.currentItem else { return }
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.play()
+        player.rate = desiredRate
     }
 
     @objc private func appWillEnterForeground() {
@@ -383,6 +399,24 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         if player.rate != 0 {
             player.rate = desiredRate
         }
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didSetTemporaryRate rate: Double) {
+        // Press-and-hold boost: temporary only, desiredRate (the user's
+        // selected rate) is untouched. Setting player.rate while paused
+        // would start playback, so only apply while playing.
+        if player.rate != 0 {
+            player.rate = Float(rate)
+        }
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didToggleLoop isLooping: Bool) {
+        self.isLooping = isLooping
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didToggleGestures enabled: Bool) {
+        // Swipe gestures live inside PlayerControlsView; nothing to do.
+        _ = enabled
     }
 
     func playerControlsDidTapClose(_ controls: PlayerControlsView) {

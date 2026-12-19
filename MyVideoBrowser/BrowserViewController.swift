@@ -32,6 +32,7 @@ final class BrowserViewController: UIViewController {
     private let forwardButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
     private let homeButton = UIButton(type: .system)
+    private let historyButton = UIButton(type: .system)
     private let urlTextField = UITextField()
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private let floatingPlayerButton = UIButton(type: .system)
@@ -75,6 +76,8 @@ final class BrowserViewController: UIViewController {
     /// Reopening a stream from one of these goes straight to Theater
     /// instead of flashing a black native player first.
     private var failedNativeHosts: Set<String> = []
+    private var lastHistorySaveTime: CFTimeInterval = 0
+    private var didResumeCurrentSession = false
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         OrientationManager.lockMask
@@ -95,11 +98,61 @@ final class BrowserViewController: UIViewController {
         setupFloatingButton()
         setupOverlay()
         layoutViews()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
         loadHome()
     }
 
     deinit {
         progressObservation?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func appWillResignActive() {
+        saveHistoryNow()
+    }
+
+    // MARK: - Watch history
+
+    /// Saves the current web-video position under the film page URL.
+    private func saveHistoryNow() {
+        // While the native player is up it owns history saving; the web
+        // video is paused at a stale position and must not overwrite it.
+        guard !isNativePlayerPresented,
+              let pageURL = webView?.url?.absoluteString else { return }
+        lastHistorySaveTime = CACurrentMediaTime()
+        WatchHistoryManager.shared.save(
+            url: pageURL,
+            title: webView.title,
+            currentTime: lastCurrentTime,
+            duration: lastDuration
+        )
+    }
+
+    private func saveHistoryThrottled() {
+        let now = CACurrentMediaTime()
+        guard now - lastHistorySaveTime >= 5 else { return }
+        saveHistoryNow()
+    }
+
+    /// Saved resume position for the current page, or nil. Only resumes
+    /// forward: if the web video is already at/past the saved spot the
+    /// user is not pulled backwards.
+    private func resumePosition() -> Double? {
+        guard !didResumeCurrentSession,
+              let pageURL = webView.url?.absoluteString,
+              let item = WatchHistoryManager.shared.item(for: pageURL)
+        else { return nil }
+        let duration = lastDuration > 30 ? lastDuration : item.duration
+        guard item.currentTime >= 10,
+              item.currentTime < duration - 15,
+              item.currentTime > lastCurrentTime + 5
+        else { return nil }
+        return item.currentTime
     }
 
     // MARK: - Setup
@@ -192,6 +245,7 @@ final class BrowserViewController: UIViewController {
         configureBarButton(forwardButton, symbol: "chevron.forward", action: #selector(forwardTapped))
         configureBarButton(homeButton, symbol: "house", action: #selector(homeTapped))
         configureBarButton(reloadButton, symbol: "arrow.clockwise", action: #selector(reloadTapped))
+        configureBarButton(historyButton, symbol: "clock.arrow.circlepath", action: #selector(historyTapped))
 
         navigationStack.axis = .horizontal
         navigationStack.distribution = .fillEqually
@@ -201,6 +255,7 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(forwardButton)
         navigationStack.addArrangedSubview(homeButton)
         navigationStack.addArrangedSubview(reloadButton)
+        navigationStack.addArrangedSubview(historyButton)
         bottomGlassBar.contentView.addSubview(navigationStack)
     }
 
@@ -382,6 +437,19 @@ final class BrowserViewController: UIViewController {
         loadHome()
     }
 
+    @objc private func historyTapped() {
+        let history = WatchHistoryViewController()
+        history.onSelectURL = { [weak self] url in
+            self?.webView.load(URLRequest(url: url))
+        }
+        let navigation = UINavigationController(rootViewController: history)
+        navigation.modalPresentationStyle = .pageSheet
+        navigation.navigationBar.backgroundColor = UIColor(
+            red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1
+        )
+        present(navigation, animated: true)
+    }
+
     private func resetVideoState() {
         activeVideoFrame = nil
         detectedStreamURL = nil
@@ -395,6 +463,7 @@ final class BrowserViewController: UIViewController {
         lastRate = 1
         hasDetectedVideo = false
         isVideoPlaying = false
+        didResumeCurrentSession = false
         updateFloatingButtonVisibility()
     }
 
@@ -482,7 +551,9 @@ final class BrowserViewController: UIViewController {
         let userAgent = streamUserAgent
         let primaryOrigin = streamFrameOrigin ?? Self.originString(from: primaryReferer)
         let fallbackOrigin = Self.originString(from: fallbackReferer)
-        let startTime = lastCurrentTime
+        let resume = resumePosition()
+        let startTime = resume ?? lastCurrentTime
+        if resume != nil { didResumeCurrentSession = true }
         let rate = lastRate
         let parentURL = webView.url?.absoluteString
 
@@ -505,10 +576,13 @@ final class BrowserViewController: UIViewController {
                 fallbackOrigin: fallbackOrigin,
                 startTime: startTime,
                 rate: rate,
-                title: self.webView.title
+                title: self.webView.title,
+                pageURL: parentURL,
+                resumeBannerSeconds: resume ?? 0
             )
             player.onClose = { [weak self] position in
                 self?.isNativePlayerPresented = false
+                self?.didResumeCurrentSession = false
                 guard position > 0 else { return }
                 self?.evaluateInVideoFrame(
                     "window.__playerControl && window.__playerControl.seekTo(\(position));"
@@ -527,7 +601,7 @@ final class BrowserViewController: UIViewController {
                 if let host = streamURL.host?.lowercased() {
                     self.failedNativeHosts.insert(host)
                 }
-                self.enterTheaterFallback()
+                self.enterTheaterFallback(resume: false)
                 if position > 0 {
                     self.evaluateInVideoFrame(
                         "window.__playerControl && window.__playerControl.seekTo(\(position));"
@@ -578,7 +652,7 @@ final class BrowserViewController: UIViewController {
     /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
     /// theater: hide browser chrome, stretch the iframe (main frame) and
     /// the video inside it (video frame), show the native overlay controls.
-    private func enterTheaterFallback() {
+    private func enterTheaterFallback(resume: Bool = true) {
         isTheaterActive = true
         // Black backdrop + web view cover the ENTIRE screen (topAnchor to
         // bottomAnchor, no safe-area gap) so the website header cannot
@@ -611,9 +685,22 @@ final class BrowserViewController: UIViewController {
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
         overlayView.setTitle(webView.title)
         overlayView.show()
+        if resume, let position = resumePosition() {
+            didResumeCurrentSession = true
+            evaluateInVideoFrame(
+                "window.__playerControl && window.__playerControl.seekTo(\(position));"
+            )
+            overlayView.showResumeBanner(seconds: position) { [weak self] in
+                self?.evaluateInVideoFrame(
+                    "window.__playerControl && window.__playerControl.seekTo(0);"
+                )
+            }
+        }
     }
 
     private func exitTheaterFallback() {
+        saveHistoryNow()
+        didResumeCurrentSession = false
         isTheaterActive = false
         view.backgroundColor = UIColor(red: 11 / 255, green: 15 / 255, blue: 23 / 255, alpha: 1)
         OrientationManager.force(.portrait, on: self)
@@ -756,6 +843,11 @@ extension BrowserViewController: WKScriptMessageHandler {
                 paused: paused,
                 rate: rate
             )
+            if event == "pause" {
+                saveHistoryNow()
+            } else if !paused {
+                saveHistoryThrottled()
+            }
         }
         if event == "fullscreenRequested" {
             // The web player asked for fullscreen: open the app player
@@ -841,6 +933,7 @@ extension BrowserViewController: VideoOverlayViewDelegate {
     }
 
     func overlaySleepTimerDidFire(_ overlay: VideoOverlayView) {
+        saveHistoryNow()
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
     }
 }

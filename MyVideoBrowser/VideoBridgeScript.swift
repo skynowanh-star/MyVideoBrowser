@@ -643,6 +643,10 @@ enum VideoBridgeScript {
                 send('ratechange', video);
             },
             enterTheaterMode: enterVideoTheater,
+            setLoop: function (isLooping) {
+                var video = currentVideo();
+                if (video) { video.loop = !!isLooping; }
+            },
             setFill: window.__myBrowserSetFill,
             enterPiP: window.__myBrowserEnterPiP,
             enterIframeTheater: setIframeTheater,

@@ -34,6 +34,22 @@ final class BrowserViewController: UIViewController {
 
     private var webView: WKWebView!
     private var progressObservation: NSKeyValueObservation?
+    private var webViewTopBelowBarConstraint: NSLayoutConstraint!
+    private var webViewTopFullScreenConstraint: NSLayoutConstraint!
+
+    // MARK: Video state reported by the injected script
+
+    /// Frame that owns the active `<video>`. On film sites this is a
+    /// cross-origin player iframe, NOT the main frame — every control
+    /// command must be evaluated in this frame or it silently does nothing.
+    private var activeVideoFrame: WKFrameInfo?
+    private var detectedStreamURL: URL?
+    private var streamReferrer: String?
+    private var streamUserAgent: String?
+    private var lastCurrentTime: Double = 0
+    private var lastDuration: Double = 0
+    private var lastRate: Double = 1
+    private var hasDetectedVideo = false
     private var isVideoPlaying = false
     private var isTheaterActive = false
 
@@ -42,6 +58,8 @@ final class BrowserViewController: UIViewController {
     }
 
     override var shouldAutorotate: Bool { true }
+
+    override var prefersStatusBarHidden: Bool { isTheaterActive }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -144,9 +162,7 @@ final class BrowserViewController: UIViewController {
 
     private func setupFloatingButton() {
         var configuration = UIButton.Configuration.filled()
-        configuration.title = "Trình phát riêng"
-        configuration.image = UIImage(systemName: "play.rectangle.fill")
-        configuration.imagePadding = 6
+        configuration.title = "▶ Trình phát"
         configuration.cornerStyle = .capsule
         floatingPlayerButton.configuration = configuration
         floatingPlayerButton.isHidden = true
@@ -157,11 +173,15 @@ final class BrowserViewController: UIViewController {
 
     private func setupOverlay() {
         overlayView.delegate = self
+        overlayView.isHidden = true
         overlayView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(overlayView)
     }
 
     private func layoutViews() {
+        webViewTopBelowBarConstraint = webView.topAnchor.constraint(equalTo: topBar.bottomAnchor)
+        webViewTopFullScreenConstraint = webView.topAnchor.constraint(equalTo: view.topAnchor)
+
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
             topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -198,7 +218,7 @@ final class BrowserViewController: UIViewController {
             progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
 
-            webView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            webViewTopBelowBarConstraint,
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -272,19 +292,161 @@ final class BrowserViewController: UIViewController {
         loadHome()
     }
 
-    @objc private func floatingPlayerTapped() {
-        isTheaterActive = true
-        floatingPlayerButton.isHidden = true
-        evaluatePlayerScript("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
-        overlayView.show()
+    private func resetVideoState() {
+        activeVideoFrame = nil
+        detectedStreamURL = nil
+        streamReferrer = nil
+        streamUserAgent = nil
+        lastCurrentTime = 0
+        lastDuration = 0
+        lastRate = 1
+        hasDetectedVideo = false
+        isVideoPlaying = false
+        updateFloatingButtonVisibility()
     }
 
-    private func evaluatePlayerScript(_ script: String) {
-        webView.evaluateJavaScript(script) { _, error in
+    private func updateFloatingButtonVisibility() {
+        // While browsing normally the ONLY video UI is this small pill.
+        // The seek bar / lock / exit live exclusively inside the theater
+        // overlay or the native player, never floating over the web page.
+        floatingPlayerButton.isHidden = isTheaterActive || !hasDetectedVideo
+    }
+
+    // MARK: - JavaScript evaluation (frame-correct)
+
+    /// Sends a control command to the frame that owns the `<video>`.
+    /// This is the ONLY path used for play/pause/seek/rate/theater-in-frame.
+    private func evaluateInVideoFrame(_ script: String) {
+        guard let frame = activeVideoFrame else {
+            // No frame reported yet: the video (if any) can only be in the
+            // main frame, so the default evaluation is the correct target.
+            webView.evaluateJavaScript(script) { _, error in
+                if let error {
+                    NSLog("MyVideoBrowser: player script failed: %@", error.localizedDescription)
+                }
+            }
+            return
+        }
+        webView.evaluateJavaScript(script, in: frame, in: .page) { _, error in
             if let error {
                 NSLog("MyVideoBrowser: player script failed: %@", error.localizedDescription)
             }
         }
+    }
+
+    /// Runs script in the main frame on purpose — used solely by the blob
+    /// theater fallback to stretch the player `<iframe>` element itself.
+    private func evaluateInMainFrame(_ script: String) {
+        webView.evaluateJavaScript(script) { _, error in
+            if let error {
+                NSLog("MyVideoBrowser: main-frame script failed: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Opening the dedicated player (hybrid)
+
+    @objc private func floatingPlayerTapped() {
+        if let streamURL = detectedStreamURL {
+            openNativePlayer(streamURL: streamURL)
+        } else {
+            enterTheaterFallback()
+        }
+    }
+
+    /// Case A: clean `.m3u8` / `.mp4` stream -> native AVPlayer.
+    private func openNativePlayer(streamURL: URL) {
+        // Pause the web video first, in its own frame, so audio does not
+        // double up with the native player.
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
+
+        let referrer = streamReferrer ?? webView.url?.absoluteString
+        let userAgent = streamUserAgent
+        let startTime = lastCurrentTime
+        let rate = lastRate
+
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self else { return }
+            var headers: [String: String] = [:]
+            if let userAgent, !userAgent.isEmpty {
+                headers["User-Agent"] = userAgent
+            }
+            if let referrer, !referrer.isEmpty {
+                headers["Referer"] = referrer
+            }
+            let cookieHeader = Self.cookieHeader(
+                from: cookies,
+                streamURL: streamURL,
+                referrer: referrer
+            )
+            if !cookieHeader.isEmpty {
+                headers["Cookie"] = cookieHeader
+            }
+
+            let player = NativePlayerViewController(
+                streamURL: streamURL,
+                httpHeaders: headers,
+                startTime: startTime,
+                rate: rate
+            )
+            player.onClose = { [weak self] position in
+                // Sync the web video back to where the native player stopped.
+                guard position > 0 else { return }
+                self?.evaluateInVideoFrame(
+                    "window.__playerControl && window.__playerControl.seekTo(\(position));"
+                )
+            }
+            self.present(player, animated: true)
+        }
+    }
+
+    /// Builds a `Cookie` header from cookies matching the stream host or the
+    /// referring page host, formatted as `name=value; name2=value2`.
+    static func cookieHeader(from cookies: [HTTPCookie], streamURL: URL, referrer: String?) -> String {
+        var hosts: [String] = []
+        if let host = streamURL.host { hosts.append(host.lowercased()) }
+        if let referrer, let host = URL(string: referrer)?.host {
+            hosts.append(host.lowercased())
+        }
+        let matching = cookies.filter { cookie in
+            let domain = cookie.domain.lowercased()
+            let bareDomain = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+            return hosts.contains { host in
+                host == bareDomain || host.hasSuffix("." + bareDomain)
+            }
+        }
+        return matching
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
+    /// theater: hide browser chrome, stretch the iframe (main frame) and
+    /// the video inside it (video frame), show the native overlay controls.
+    private func enterTheaterFallback() {
+        isTheaterActive = true
+        topBar.isHidden = true
+        progressView.isHidden = true
+        webViewTopBelowBarConstraint.isActive = false
+        webViewTopFullScreenConstraint.isActive = true
+        setNeedsStatusBarAppearanceUpdate()
+        updateFloatingButtonVisibility()
+
+        evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(true);")
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
+        overlayView.show()
+    }
+
+    private func exitTheaterFallback() {
+        isTheaterActive = false
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
+        evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
+        overlayView.hide()
+        topBar.isHidden = false
+        webViewTopFullScreenConstraint.isActive = false
+        webViewTopBelowBarConstraint.isActive = true
+        setNeedsStatusBarAppearanceUpdate()
+        updateFloatingButtonVisibility()
     }
 }
 
@@ -303,6 +465,7 @@ extension BrowserViewController: UITextFieldDelegate {
 extension BrowserViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         progressView.isHidden = false
+        resetVideoState()
         updateNavigationButtons()
     }
 
@@ -359,16 +522,58 @@ extension BrowserViewController: WKScriptMessageHandler {
         let paused = (body["paused"] as? NSNumber)?.boolValue ?? true
         let rate = (body["rate"] as? NSNumber)?.doubleValue ?? 1
 
-        isVideoPlaying = !paused && event != "ended"
-        overlayView.update(
-            currentTime: currentTime,
-            duration: duration,
-            paused: paused,
-            rate: rate
-        )
-        if !isTheaterActive {
-            floatingPlayerButton.isHidden = !isVideoPlaying
+        // Remember WHICH frame owns the video. Film sites embed the player
+        // in a cross-origin iframe; without this, control commands land in
+        // the main frame (which has no <video>) and do nothing.
+        let videoEvents: Set<String> = [
+            "videoDetected", "play", "pause", "timeupdate",
+            "loadedmetadata", "seeked", "ratechange", "ended",
+            "theaterOn", "theaterOff"
+        ]
+        if videoEvents.contains(event) {
+            activeVideoFrame = message.frameInfo
+            hasDetectedVideo = true
         }
+
+        if let stream = body["streamURL"] as? String,
+           !stream.isEmpty,
+           let url = URL(string: stream),
+           Self.isCleanStreamURL(url) {
+            detectedStreamURL = url
+            if event == "streamDetected", activeVideoFrame == nil {
+                activeVideoFrame = message.frameInfo
+            }
+        }
+        if let referrer = body["referrer"] as? String, !referrer.isEmpty {
+            streamReferrer = referrer
+        } else if let pageURL = body["pageURL"] as? String, !pageURL.isEmpty {
+            streamReferrer = pageURL
+        }
+        if let userAgent = body["userAgent"] as? String, !userAgent.isEmpty {
+            streamUserAgent = userAgent
+        }
+
+        if event != "streamDetected" {
+            lastCurrentTime = currentTime
+            lastDuration = duration
+            lastRate = rate
+            isVideoPlaying = !paused && event != "ended"
+            overlayView.update(
+                currentTime: currentTime,
+                duration: duration,
+                paused: paused,
+                rate: rate
+            )
+        }
+        if event == "ended" {
+            isVideoPlaying = false
+        }
+        updateFloatingButtonVisibility()
+    }
+
+    static func isCleanStreamURL(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        return path.hasSuffix(".m3u8") || path.hasSuffix(".mp4")
     }
 }
 
@@ -376,25 +581,22 @@ extension BrowserViewController: WKScriptMessageHandler {
 
 extension BrowserViewController: VideoOverlayViewDelegate {
     func overlayDidTapPlayPause(_ overlay: VideoOverlayView) {
-        evaluatePlayerScript("window.__playerControl && window.__playerControl.togglePlay();")
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.togglePlay();")
     }
 
     func overlay(_ overlay: VideoOverlayView, didSeekTo seconds: Double) {
-        evaluatePlayerScript("window.__playerControl && window.__playerControl.seekTo(\(seconds));")
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.seekTo(\(seconds));")
     }
 
     func overlay(_ overlay: VideoOverlayView, didSeekBy seconds: Double) {
-        evaluatePlayerScript("window.__playerControl && window.__playerControl.seekBy(\(seconds));")
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.seekBy(\(seconds));")
     }
 
     func overlay(_ overlay: VideoOverlayView, didChangeRate rate: Double) {
-        evaluatePlayerScript("window.__playerControl && window.__playerControl.setRate(\(rate));")
+        evaluateInVideoFrame("window.__playerControl && window.__playerControl.setRate(\(rate));")
     }
 
     func overlayDidTapExit(_ overlay: VideoOverlayView) {
-        isTheaterActive = false
-        evaluatePlayerScript("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
-        overlayView.hide()
-        floatingPlayerButton.isHidden = !isVideoPlaying
+        exitTheaterFallback()
     }
 }

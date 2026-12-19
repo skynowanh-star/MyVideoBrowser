@@ -18,7 +18,7 @@ final class NativePlayerViewController: UIViewController {
     /// Called when the stream still fails after the Referer retry: the
     /// browser should dismiss this player (already done here) and switch
     /// to the web Theater Mode fallback instead of leaving a black screen.
-    var onFailureFallback: ((Double) -> Void)?
+    var onFailureFallback: ((Double, Int?) -> Void)?
 
     private let streamURL: URL
     /// Primary headers: Referer is the player iframe URL.
@@ -42,8 +42,9 @@ final class NativePlayerViewController: UIViewController {
     private let statusLabel = UILabel()
     private let playerTitle: String?
 
-    private let rates: [Float] = [1.0, 1.25, 1.5, 2.0]
-    private var rateIndex = 0
+    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private var rateIndex = 1
+    private var playerOrientationMask: UIInterfaceOrientationMask?
 
     init(
         streamURL: URL,
@@ -77,7 +78,7 @@ final class NativePlayerViewController: UIViewController {
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        .allButUpsideDown
+        playerOrientationMask ?? .allButUpsideDown
     }
 
     override var shouldAutorotate: Bool { true }
@@ -182,10 +183,11 @@ final class NativePlayerViewController: UIViewController {
             return
         }
         didFallBackToTheater = true
+        let errorCode = (item.error as NSError?)?.code
         let position = player.currentTime().seconds
         player.pause()
         dismiss(animated: true) { [weak self] in
-            self?.onFailureFallback?(position.isFinite && position > 0 ? position : self?.startTime ?? 0)
+            self?.onFailureFallback?(position.isFinite && position > 0 ? position : self?.startTime ?? 0, errorCode)
         }
     }
 
@@ -265,6 +267,7 @@ final class NativePlayerViewController: UIViewController {
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24)
         ])
         controlsView.resetForPresentation()
+        controlsView.showToast("Chế độ: AVPlayer")
     }
 
     // MARK: - UI updates
@@ -340,7 +343,14 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     }
 
     func playerControlsDidTapRotate(_ controls: PlayerControlsView) {
-        togglePlayerOrientation()
+        let isPortrait = view.window?.windowScene?.interfaceOrientation.isPortrait ?? true
+        playerOrientationMask = isPortrait ? .landscape : .portrait
+        requestPlayerOrientation(playerOrientationMask ?? .allButUpsideDown)
+    }
+
+    func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView) {
+        player.pause()
+        updatePlayPauseButton()
     }
 
     func playerControlsDidTapPiP(_ controls: PlayerControlsView) {

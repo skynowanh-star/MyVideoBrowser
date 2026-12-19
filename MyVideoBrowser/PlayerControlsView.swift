@@ -70,6 +70,8 @@ final class PlayerControlsView: UIView {
     )
     private let resumeLabel = UILabel()
     private let resumeRestartButton = UIButton(type: .system)
+    private let introSkipButton = UIButton(type: .system)
+    private var introSkipGlass: UIVisualEffectView?
     private var resumeRestartAction: (() -> Void)?
     private var resumeHideWorkItem: DispatchWorkItem?
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
@@ -89,6 +91,7 @@ final class PlayerControlsView: UIView {
     private var sleepMinutes = 0
     private var sleepEndDate: Date?
     private var duration: Double = 0
+    private var currentTime: Double = 0
     private var isScrubbing = false
     private var isLocked = false
     private var isFill = false
@@ -160,6 +163,7 @@ final class PlayerControlsView: UIView {
         }
         updateAspectRatioButton()
         updateLoopButton()
+        updateIntroSkipButton()
         updateCenterSeekButtons()
         updateMenuTitles()
         setSideMenuOpen(false, animated: false)
@@ -224,6 +228,9 @@ final class PlayerControlsView: UIView {
             self.duration = duration
             timeSlider.maximumValue = Float(duration)
             durationLabel.text = Self.formatTime(duration)
+        }
+        if currentTime.isFinite {
+            self.currentTime = max(currentTime, 0)
         }
         if !isScrubbing, currentTime.isFinite {
             let current = max(currentTime, 0)
@@ -460,7 +467,28 @@ final class PlayerControlsView: UIView {
             resumeStack.trailingAnchor.constraint(equalTo: resumeBanner.contentView.trailingAnchor, constant: -16)
         ])
 
+        // Intro-skip pill, bottom-right above the seek bar.
+        var introConfig = UIButton.Configuration.plain()
+        introConfig.image = UIImage(systemName: "forward.end.fill")
+        introConfig.title = "+90s"
+        introConfig.baseForegroundColor = .white
+        introConfig.imagePadding = 5
+        introConfig.contentInsets = NSDirectionalEdgeInsets(
+            top: 8, leading: 14, bottom: 8, trailing: 14
+        )
+        introSkipButton.configuration = introConfig
+        introSkipButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        introSkipButton.translatesAutoresizingMaskIntoConstraints = false
+        introSkipButton.addTarget(
+            self, action: #selector(introSkipTapped), for: .touchUpInside
+        )
+        let introGlass = makeGlassView(cornerRadius: 18)
+        introGlass.contentView.addSubview(introSkipButton)
+        introSkipGlass = introGlass
+        updateIntroSkipButton()
+
         addSubview(centerControlsStack)
+        addSubview(introGlass)
         addSubview(resumeBanner)
         addSubview(unlock)
         addSubview(sideMenuView)
@@ -542,8 +570,18 @@ final class PlayerControlsView: UIView {
             hudLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
             hudLabel.heightAnchor.constraint(equalToConstant: 44),
 
+            introGlass.trailingAnchor.constraint(
+                equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12
+            ),
+            introGlass.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
+            introGlass.heightAnchor.constraint(equalToConstant: 36),
+            introSkipButton.topAnchor.constraint(equalTo: introGlass.contentView.topAnchor),
+            introSkipButton.leadingAnchor.constraint(equalTo: introGlass.contentView.leadingAnchor),
+            introSkipButton.trailingAnchor.constraint(equalTo: introGlass.contentView.trailingAnchor),
+            introSkipButton.bottomAnchor.constraint(equalTo: introGlass.contentView.bottomAnchor),
+
             resumeBanner.centerXAnchor.constraint(equalTo: centerXAnchor),
-            resumeBanner.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -12),
+            resumeBanner.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -56),
             resumeBanner.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
             resumeBanner.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -12)
         ])
@@ -637,6 +675,8 @@ final class PlayerControlsView: UIView {
         topBar.isHidden = false
         bottomBar.isHidden = false
         centerControlsStack.isHidden = false
+        introSkipGlass?.isHidden = false
+        updateIntroSkipButton()
         scheduleAutoHide()
     }
 
@@ -644,6 +684,7 @@ final class PlayerControlsView: UIView {
         topBar.isHidden = true
         bottomBar.isHidden = true
         centerControlsStack.isHidden = true
+        introSkipGlass?.isHidden = true
         setSideMenuOpen(false, animated: false)
     }
 
@@ -897,6 +938,29 @@ final class PlayerControlsView: UIView {
         scheduleAutoHide()
     }
 
+    private func updateIntroSkipButton() {
+        introSkipButton.configuration?.title =
+            "+\(PlayerPreferences.shared.introSkipSeconds)s"
+    }
+
+    @objc private func introSkipTapped() {
+        guard !isLocked else { return }
+        let skip = PlayerPreferences.shared.introSkipSeconds
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showHUD("Nhảy Intro +\(skip)s")
+        isScrubbing = false
+        if duration > 0 {
+            let target = min(currentTime + Double(skip), max(duration - 1, 0))
+            currentTime = target
+            timeSlider.value = Float(target)
+            currentTimeLabel.text = Self.formatTime(target)
+            delegate?.playerControls(self, didSeekTo: target)
+        } else {
+            delegate?.playerControls(self, didSeekBy: Double(skip))
+        }
+        scheduleAutoHide()
+    }
+
     @objc private func sleepTapped(_ sender: UIButton) {
         cancelAutoHide()
         let sheet = UIAlertController(
@@ -1110,6 +1174,7 @@ final class PlayerControlsView: UIView {
             max(duration, Double(timeSlider.maximumValue))
         )
         timeSlider.value = Float(target)
+        currentTime = target
         currentTimeLabel.text = Self.formatTime(target)
         delegate?.playerControls(self, didSeekBy: seconds)
     }
@@ -1174,7 +1239,7 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
         // belongs to those controls — never turn it into
         // tap/double-tap/pan/long-press gestures (dragging the slider
         // must not become a seek swipe, and buttons must receive taps).
-        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) || view.isDescendant(of: resumeBanner) { return false }
+        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) || view.isDescendant(of: resumeBanner) || (introSkipGlass.map { view.isDescendant(of: $0) } ?? false) { return false }
         return true
     }
 }

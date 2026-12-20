@@ -36,24 +36,7 @@ jobs:
             adb shell am start -n com.phuc.kinox/.MainActivity
             sleep 8
             adb exec-out screencap -p > kinox-home.png
-            adb shell uiautomator dump /sdcard/window_dump.xml
-            adb pull /sdcard/window_dump.xml window_dump.xml
-            python3 - <<'PY'
-            import re, subprocess
-            xml = open('window_dump.xml', encoding='utf-8').read()
-            m = re.search(r'content-desc="Menu tiện ích"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
-            if not m:
-                m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*content-desc="Menu tiện ích"', xml)
-            if m:
-                x = (int(m.group(1)) + int(m.group(3))) // 2
-                y = (int(m.group(2)) + int(m.group(4))) // 2
-            else:
-                size = subprocess.check_output(['adb','shell','wm','size']).decode()
-                w,h = map(int, re.search(r'(\d+)x(\d+)', size).groups())
-                x, y = int(w*0.9), h-60
-            print('tap menu', x, y)
-            subprocess.run(['adb','shell','input','tap',str(x),str(y)])
-            PY
+            SIZE=$(adb shell wm size | tr -d '\r' | sed 's/.*: //'); W=${SIZE%x*}; H=${SIZE#*x}; X=$((W * 9 / 10)); Y=$((H - 160)); echo "tap menu $X $Y size $SIZE"; adb shell input tap $X $Y
             sleep 2
             adb exec-out screencap -p > kinox-menu.png
             adb shell dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' || true
@@ -64,4 +47,3 @@ jobs:
           path: |
             kinox-home.png
             kinox-menu.png
-            window_dump.xml

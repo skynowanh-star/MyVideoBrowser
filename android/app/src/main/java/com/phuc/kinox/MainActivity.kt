@@ -21,6 +21,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlinx.coroutines.*
+import com.google.gson.Gson
+import java.io.ByteArrayInputStream
 import java.net.URL
 import kotlin.math.abs
 
@@ -36,9 +38,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pinBtn: Button
     private lateinit var shieldBtn: Button
     private lateinit var suggestBox: LinearLayout
-    private var streamUrl: String? = null
-    @Volatile private var streamHeaders: Map<String, String> = emptyMap()
-    @Volatile private var streamCookie: String = ""
+    @Volatile private var currentPageUrl: String = ""
+    @Volatile private var detectedVideoUrl: String? = null
+    @Volatile private var detectedVideoHeaders: Map<String, String> = emptyMap()
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var theaterCloseBtn: Button
@@ -49,7 +51,7 @@ class MainActivity : AppCompatActivity() {
             enterTheater(at)
         }
     }
-    private var streamPriority = Int.MAX_VALUE
+    @Volatile private var streamPriority = Int.MAX_VALUE
     private var videoTime = 0.0; private var videoDuration = 0.0
     private var theater = false
     private var autoPlayFromHistory = false
@@ -65,20 +67,8 @@ class MainActivity : AppCompatActivity() {
         root = FrameLayout(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Theme.bgTop(this@MainActivity), Theme.bgBottom(this@MainActivity))) }
-        webView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.allowContentAccess = true
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            settings.setSupportMultipleWindows(true)
-            settings.javaScriptCanOpenWindowsAutomatically = true
-            webViewClient = client; webChromeClient = chrome
-            addJavascriptInterface(Bridge(), "KinoXBridge")
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            visibility = View.GONE
-        }
-        root.addView(webView, FrameLayout.LayoutParams(-1, -1))
+        webView = createWebView()
+        root.addView(webView, 0, FrameLayout.LayoutParams(-1, -1))
         home = ScrollView(this).apply { visibility = View.VISIBLE }
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
         buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterClose()
@@ -108,6 +98,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(): WebView = WebView(this).apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.allowContentAccess = true
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.setSupportMultipleWindows(true)
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        webViewClient = client; webChromeClient = chrome
+        addJavascriptInterface(Bridge(), "KinoXBridge")
+        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        visibility = View.GONE
+    }
+    private fun recreateWebViewAfterRendererGone() {
+        runOnUiThread {
+            try {
+                if (customView != null) { root.removeView(customView); customView = null; customCallback = null }
+                theater = false; theaterCloseBtn.visibility = View.GONE
+                floatingBtn.visibility = View.GONE
+                addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                showSystemBars()
+                val old = webView
+                root.removeView(old)
+                runCatching { old.stopLoading(); old.webChromeClient = null; old.removeJavascriptInterface("KinoXBridge"); old.destroy() }
+                detectedVideoUrl = null; detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
+                currentPageUrl = ""; videoTime = 0.0; videoDuration = 0.0
+                webView = createWebView()
+                root.addView(webView, 0, FrameLayout.LayoutParams(-1, -1))
+                layoutBars(); showHome()
+                toast("Trình duyệt vừa được khôi phục, mày mở lại trang nhé")
+            } catch (e: Throwable) {
+                android.util.Log.e("KinoX", "recreateWebViewAfterRendererGone failed", e)
+            }
+        }
+    }
     private fun glass(r: Float, fill: Int) = GradientDrawable().apply {
         cornerRadius = r; setColor(fill); setStroke(1, Theme.border(this@MainActivity)) }
     private fun label(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
@@ -362,7 +389,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun openHistoryUrl(url: String) {
         hideHome(); autoPlayFromHistory = true
-        streamUrl = null; streamPriority = Int.MAX_VALUE
+        detectedVideoUrl = null; streamPriority = Int.MAX_VALUE
         val target = normalizeUrl(url); urlField.setText(target)
         toast("Đang mở lại video...")
         webView.stopLoading(); webView.loadUrl(target)
@@ -380,22 +407,29 @@ class MainActivity : AppCompatActivity() {
         val saved = WatchHistoryManager.item(page)
         val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
-        val useTheater = BypassManager.mode != BypassMode.OFF || streamUrl == null ||
+        val useTheater = BypassManager.mode != BypassMode.OFF || detectedVideoUrl == null ||
             page.contains("youtube.com") || page.contains("facebook.com")
         if (useTheater) enterTheater(startAt)
         else {
-            val h = streamHeaders
-            val referer = h["Referer"] ?: h["referer"] ?: page
-            val origin = h["Origin"] ?: h["origin"] ?: try {
-                val u = Uri.parse(referer); "${u.scheme}://${u.host}" } catch (e: Exception) { "" }
-            val cookie = streamCookie.ifBlank {
-                listOfNotNull(CookieManager.getInstance().getCookie(streamUrl ?: ""),
-                    CookieManager.getInstance().getCookie(page)).distinct().joinToString("; ") }
+            val headers = HashMap(detectedVideoHeaders)
+            fun putIfMissing(key: String, value: String) {
+                if (value.isNotBlank() && headers.keys.none { it.equals(key, true) }) headers[key] = value
+            }
+            putIfMissing("Referer", page)
+            val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: page
+            putIfMissing("Origin", try { val u = Uri.parse(referer); "${u.scheme}://${u.host}" } catch (e: Exception) { "" })
+            putIfMissing("User-Agent", webView.settings.userAgentString ?: "")
+            if (headers.keys.none { it.equals("Cookie", true) }) {
+                val cookie = runCatching {
+                    listOfNotNull(CookieManager.getInstance().getCookie(detectedVideoUrl ?: ""),
+                        CookieManager.getInstance().getCookie(page)).distinct().joinToString("; ")
+                }.getOrDefault("")
+                putIfMissing("Cookie", cookie)
+            }
             playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
-                putExtra("stream", streamUrl); putExtra("pageUrl", page)
-                putExtra("title", webView.title ?: ""); putExtra("referer", referer)
-                putExtra("origin", origin); putExtra("cookie", cookie)
-                putExtra("ua", h["User-Agent"] ?: h["user-agent"] ?: webView.settings.userAgentString ?: "")
+                putExtra("stream", detectedVideoUrl); putExtra("pageUrl", page)
+                putExtra("title", webView.title ?: "")
+                putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
                 putExtra("startAt", startAt) })
         }
     }
@@ -433,7 +467,7 @@ class MainActivity : AppCompatActivity() {
         layoutBars()
         webView.evaluateJavascript(
             "(function(){var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
-        if (home.visibility != View.VISIBLE && (streamUrl != null || videoDuration > 0))
+        if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
             floatingBtn.visibility = View.VISIBLE
     }
     @Deprecated("Deprecated in Java")
@@ -461,7 +495,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface fun streamDetected(url: String, priority: Int) {
             runOnUiThread {
                 if (priority <= streamPriority && (url.contains(".m3u8") || url.contains(".mp4"))) {
-                    streamUrl = url; streamPriority = priority
+                    detectedVideoUrl = url; streamPriority = priority
                     if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
                     maybeAutoPlay()
                 }
@@ -480,28 +514,46 @@ class MainActivity : AppCompatActivity() {
 
     private val client = object : WebViewClient() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-            val url = request?.url?.toString() ?: return null
-            if (AdBlockManager.shouldBlock(url)) return AdBlockManager.emptyResponse()
-            val lower = url.lowercase()
-            val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
-                !lower.startsWith("blob:") && !AdBlockManager.shouldBlock(url) &&
-                !Regex("\\.(png|jpe?g|gif|webp|svg|ico)(\\?|$)").containsMatchIn(lower)
-            if (isStream) {
-                val headers = (request.requestHeaders ?: emptyMap()).toMutableMap()
-                val pageUrl = view?.url ?: ""
-                if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotBlank())
-                    headers["Referer"] = pageUrl
-                val cookies = listOfNotNull(CookieManager.getInstance().getCookie(url),
-                    if (pageUrl.isNotBlank()) CookieManager.getInstance().getCookie(pageUrl) else null)
-                    .distinct().joinToString("; ")
-                runOnUiThread {
-                    if (2 <= streamPriority) { streamUrl = url; streamPriority = 2
-                        streamHeaders = headers; streamCookie = cookies }
-                    if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
-                    maybeAutoPlay()
+            try {
+                val url = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
+                if (AdBlockManager.isAdUrl(url)) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
+                val lower = url.lowercase()
+                val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
+                    !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url) &&
+                    !Regex("\.(png|jpe?g|gif|webp|svg|ico)(\?|$)").containsMatchIn(lower)
+                if (isStream) {
+                    val headers = HashMap<String, String>()
+                    request.requestHeaders?.let { headers.putAll(it) }
+                    val pageUrl = currentPageUrl
+                    val cookie = runCatching {
+                        val fromVideo = CookieManager.getInstance().getCookie(url)
+                        val fromPage = if (pageUrl.isNotEmpty()) CookieManager.getInstance().getCookie(pageUrl) else null
+                        listOfNotNull(fromVideo, fromPage).distinct().joinToString("; ")
+                    }.getOrNull()
+                    if (!cookie.isNullOrEmpty() && headers.keys.none { it.equals("Cookie", true) }) headers["Cookie"] = cookie
+                    if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotEmpty()) headers["Referer"] = pageUrl
+                    if (2 <= streamPriority) {
+                        detectedVideoUrl = url; detectedVideoHeaders = headers; streamPriority = 2
+                    }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed &&
+                            home.visibility != View.VISIBLE && !theater && customView == null) {
+                            floatingBtn.visibility = View.VISIBLE
+                        }
+                        if (!isFinishing && !isDestroyed) maybeAutoPlay()
+                    }
+                }
+            } catch (_: Throwable) {
+                // Không bao giờ để lỗi bắt stream giết app trên WebView IO thread.
             }
-            return null
+            return super.shouldInterceptRequest(view, request)
+        }
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            android.util.Log.e("KinoX", "WebView render process gone, didCrash=" + (detail?.didCrash() ?: false))
+            recreateWebViewAfterRendererGone()
+            return true
         }
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val url = request?.url?.toString() ?: return false
@@ -514,10 +566,12 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            currentPageUrl = url ?: ""
             progress.visibility = View.VISIBLE
             if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
         }
         override fun onPageFinished(view: WebView?, url: String?) {
+            currentPageUrl = url ?: ""
             progress.visibility = View.GONE
             webView.evaluateJavascript(bridgeJs, null)
             if (Prefs.adBlock) webView.evaluateJavascript(AdBlockManager.CSS_JS, null)
@@ -586,7 +640,7 @@ class MainActivity : AppCompatActivity() {
                 addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 showSystemBars(); layoutBars()
-                if (home.visibility != View.VISIBLE && (streamUrl != null || videoDuration > 0))
+                if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
                     floatingBtn.visibility = View.VISIBLE
             }
         }
@@ -708,5 +762,5 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         if (videoDuration > 0) webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
     }
-    override fun onDestroy() { scope.cancel(); webView.destroy(); super.onDestroy() }
+    override fun onDestroy() { scope.cancel(); runCatching { webView.destroy() }; super.onDestroy() }
 }

@@ -23,6 +23,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 
 class PlayerActivity : AppCompatActivity() {
     companion object { const val RESULT_FALLBACK_THEATER = 999 }
@@ -80,6 +82,15 @@ class PlayerActivity : AppCompatActivity() {
         if (referer.isNotBlank()) headers["Referer"] = referer
         if (origin.isNotBlank()) headers["Origin"] = origin
         if (cookie.isNotBlank()) headers["Cookie"] = cookie
+        // Headers chính thức truyền bằng JSON String (EXTRA_HEADERS_JSON), không dùng Serializable.
+        runCatching {
+            val json = intent.getStringExtra("EXTRA_HEADERS_JSON")
+            if (!json.isNullOrBlank()) {
+                val type = object : TypeToken<Map<String, String>>() {}.type
+                val parsed: Map<String, String>? = Gson().fromJson(json, type)
+                parsed?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) headers[k] = v }
+            }
+        }
         val dsFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
             .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }

@@ -41,6 +41,9 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     var onVolume: (Float) -> Float = { 0.5f }
     /** PlayerActivity đặt callback riêng cho nút web; null = chạm xuyên web. */
     var onWebButton: (() -> Unit)? = null
+    var onNextEpisode: (() -> Unit)? = null
+    var onDownload: (() -> Unit)? = null
+    private var nextEpisodeAvailable = false
     var longPressRate: Float
         get() = Prefs.holdSpeed
         set(v) { Prefs.holdSpeed = v }
@@ -86,6 +89,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     private val playBtn: ImageButton
     private val introPill: TextView
+    private val nextPill: TextView
+    private val pillRow: LinearLayout
     private val seekBar: SeekBar
     private val currentLabel = TextView(context).apply {
         setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.MONOSPACE
@@ -255,7 +260,23 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             setOnClickListener {
                 onSeekBy(introSkip.toDouble()); showHud("Nhảy Intro +${introSkip}s"); pokeControls() }
         }
-        addView(introPill, LayoutParams(-2, dp(36), Gravity.BOTTOM or Gravity.END).apply {
+        nextPill = TextView(context).apply {
+            text = "Tập sau"; textSize = 13f; setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setBackgroundResource(R.drawable.bg_glass_pill)
+            setPadding(dp(14), 0, dp(14), 0)
+            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_next, 0, 0, 0)
+            compoundDrawablePadding = dp(5)
+            isClickable = true; visibility = View.GONE
+            setOnClickListener { onNextEpisode?.invoke(); pokeControls() }
+        }
+        pillRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        pillRow.addView(nextPill, LinearLayout.LayoutParams(-2, dp(36)).apply { rightMargin = dp(10) })
+        pillRow.addView(introPill, LinearLayout.LayoutParams(-2, dp(36)))
+        addView(pillRow, LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(16); bottomMargin = dp(14 + 42 + 12) })
 
         addView(hud, LayoutParams(-2, -2, Gravity.CENTER).apply { bottomMargin = dp(120) })
@@ -374,6 +395,11 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             replayNum.text = Prefs.seekSeconds.toString()
             forwardNum.text = Prefs.seekSeconds.toString()
             refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, dp(48)))
+        panel.addView(menuRow("download", R.drawable.ic_menu_download, "Tải phim về máy") {
+            closeMenu()
+            val cb = onDownload
+            if (cb != null) cb() else Toast.makeText(context, "Chưa bắt được link tải", Toast.LENGTH_SHORT).show()
+            pokeControls() }, LinearLayout.LayoutParams(-1, dp(48)))
         return panel
     }
 
@@ -521,7 +547,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private fun setControlsVisible(show: Boolean) {
         val v = if (show && !locked && !webMode) View.VISIBLE else View.GONE
         topBar.visibility = v; bottomBar.visibility = v; centerControls.visibility = v
-        introPill.visibility = v
+        pillRow.visibility = v
+        refreshNextPill()
         topScrim.visibility = v; bottomScrim.visibility = v
         if (v == View.GONE) closeMenu()
     }
@@ -581,6 +608,17 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         closeMenu()
         visibility = View.GONE
     }
+    fun setNextEpisodeAvailable(available: Boolean) {
+        nextEpisodeAvailable = available; refreshNextPill()
+    }
+    private fun refreshNextPill() {
+        val nearEnd = duration > 0 && duration - currentTime in 0.0..30.0
+        val controlsShown = topBar.visibility == View.VISIBLE
+        nextPill.visibility = if (nextEpisodeAvailable && !locked && !webMode &&
+            (controlsShown || nearEnd)) View.VISIBLE else View.GONE
+        if (nextEpisodeAvailable && nearEnd && !locked && !webMode)
+            pillRow.visibility = View.VISIBLE
+    }
     fun update(time: Double, dur: Double, isPaused: Boolean) {
         currentTime = time; if (dur > 0) duration = dur; paused = isPaused
         playBtn.setImageResource(if (paused) R.drawable.ic_player_play else R.drawable.ic_player_pause)
@@ -589,5 +627,6 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             currentLabel.text = fmtTime(currentTime)
             totalLabel.text = fmtTime(duration)
         }
+        refreshNextPill()
     }
 }

@@ -39,7 +39,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progress: ProgressBar
     private lateinit var floatingBtn: Button
     private lateinit var pinBtn: Button
-    private lateinit var shieldBtn: Button
+    private lateinit var reloadBtn: Button
+    private lateinit var addressPill: LinearLayout
+    private lateinit var bypassDot: View
+    private lateinit var incognitoIcon: ImageView
+    private lateinit var tabCountLabel: TextView
+    private lateinit var webContainer: FrameLayout
+    private var nextEpisodeUrl: String? = null
+    private var theaterPlaying = false
+    private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
     @Volatile private var currentPageUrl: String = ""
     @Volatile private var detectedVideoUrl: String? = null
@@ -55,6 +63,8 @@ class MainActivity : AppCompatActivity() {
             toast("Đang chuyển sang chế độ Theater...")
             val at = result.data?.getDoubleExtra("startAt", videoTime) ?: videoTime
             enterTheater(at)
+        } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
+            result.data?.getStringExtra("nextUrl")?.let { openNextEpisode(it) }
         }
     }
     @Volatile private var streamPriority = Int.MAX_VALUE
@@ -73,8 +83,12 @@ class MainActivity : AppCompatActivity() {
         root = FrameLayout(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Theme.bgTop(this@MainActivity), Theme.bgBottom(this@MainActivity))) }
-        webView = createWebView()
-        root.addView(webView, 0, FrameLayout.LayoutParams(-1, -1))
+        webContainer = FrameLayout(this)
+        root.addView(webContainer, 0, FrameLayout.LayoutParams(-1, -1))
+        val firstTab = BrowserTab(webView = createWebView(incognito = false), isIncognito = false)
+        TabManager.tabs.clear(); TabManager.add(firstTab)
+        webView = firstTab.webView
+        webContainer.addView(webView, FrameLayout.LayoutParams(-1, -1))
         home = ScrollView(this).apply { visibility = View.VISIBLE }
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
         buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay()
@@ -84,7 +98,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 runCatching { AdBlockManager.init() }
-                WatchHistoryManager.load(); SpeedDialManager.load()
+                WatchHistoryManager.load(); SpeedDialManager.load(); DownloadManager.init(this@MainActivity)
                 if (BypassManager.mode != BypassMode.OFF) BypassManager.apply()
             } catch (e: Exception) { }
             withContext(Dispatchers.Main) { buildHome(); updateShield() }
@@ -105,7 +119,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(): WebView = WebView(this).apply {
+    private fun createWebView(incognito: Boolean = false): WebView = WebView(this).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
@@ -113,11 +127,124 @@ class MainActivity : AppCompatActivity() {
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = true
+        if (incognito) {
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.saveFormData = false
+            settings.savePassword = false
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
+        }
+        applyWebPrefs(this)
         webViewClient = client; webChromeClient = chrome
         addJavascriptInterface(Bridge(), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
         visibility = View.GONE
+    }
+
+    private val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    private var defaultUa: String? = null
+    private fun applyWebPrefs(wv: WebView) {
+        if (defaultUa == null) defaultUa = wv.settings.userAgentString
+        if (Prefs.desktopSite) {
+            wv.settings.userAgentString = desktopUa
+            wv.settings.useWideViewPort = true
+            wv.settings.loadWithOverviewMode = true
+        } else {
+            wv.settings.userAgentString = defaultUa
+            wv.settings.useWideViewPort = false
+            wv.settings.loadWithOverviewMode = false
+        }
+    }
+    private fun forceDarkJs(): String = if (Prefs.forceDarkWeb && !theater)
+        """(function(){var st=document.getElementById('kinox-force-dark');if(!st){st=document.createElement('style');st.id='kinox-force-dark';(document.head||document.documentElement).appendChild(st);}st.textContent='html{filter:invert(90%) hue-rotate(180deg)!important;background:#111!important}img,video,picture,iframe,canvas{filter:invert(100%) hue-rotate(180deg)!important}';})();"""
+    else """(function(){var st=document.getElementById('kinox-force-dark');if(st)st.remove();})();"""
+    private fun applyForceDarkAll() {
+        TabManager.tabs.forEach { runCatching { it.webView.evaluateJavascript(forceDarkJs(), null) } }
+    }
+    private fun setDesktopSite(on: Boolean) {
+        Prefs.desktopSite = on
+        TabManager.tabs.forEach { applyWebPrefs(it.webView) }
+        if (home.visibility != View.VISIBLE) webView.reload()
+        toast(if (on) "Chế độ Máy tính: Bật" else "Chế độ Máy tính: Tắt")
+    }
+    private fun setForceDark(on: Boolean) {
+        Prefs.forceDarkWeb = on; applyForceDarkAll()
+        toast(if (on) "Ép nền tối web: Bật" else "Ép nền tối web: Tắt")
+    }
+
+    // ---------- Đa tab / ẩn danh ----------
+    private fun activeTab(): BrowserTab? = TabManager.active
+    private fun isIncognitoActive() = activeTab()?.isIncognito == true
+    private fun updateTabButton() {
+        if (::tabCountLabel.isInitialized) tabCountLabel.text = TabManager.tabs.size.toString()
+    }
+    private fun syncAddressChrome() {
+        val incog = isIncognitoActive()
+        if (::incognitoIcon.isInitialized) incognitoIcon.visibility = if (incog) View.VISIBLE else View.GONE
+        if (::addressPill.isInitialized) {
+            addressPill.background = GradientDrawable().apply {
+                cornerRadius = dp(21).toFloat(); setColor(Theme.pill(this@MainActivity))
+                setStroke(dp(if (incog) 2 else 1),
+                    if (incog) Color.parseColor("#A855F7") else Theme.border(this@MainActivity))
+            }
+        }
+        val onHome = home.visibility == View.VISIBLE
+        if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
+        if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
+        updateShield(); updateTabButton()
+    }
+    private fun newTab(incognito: Boolean, url: String? = null) {
+        activeTab()?.capture()
+        val tab = BrowserTab(webView = createWebView(incognito), isIncognito = incognito)
+        TabManager.add(tab)
+        webContainer.addView(tab.webView, FrameLayout.LayoutParams(-1, -1))
+        switchTab(tab)
+        if (!url.isNullOrBlank()) navigate(url) else showHome()
+        toast(if (incognito) "Tab ẩn danh mới" else "Tab mới")
+    }
+    private fun switchTab(tab: BrowserTab) {
+        activeTab()?.let { if (it.id != tab.id) { it.capture(); it.homeVisible = home.visibility == View.VISIBLE } }
+        TabManager.activeId = tab.id
+        webView = tab.webView
+        TabManager.tabs.forEach { it.webView.visibility = if (it.id == tab.id && !tab.homeVisible) View.VISIBLE else View.GONE }
+        detectedVideoUrl = null; detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
+        videoTime = 0.0; videoDuration = 0.0; nextEpisodeUrl = null
+        currentPageUrl = tab.url
+        floatingBtn.visibility = View.GONE
+        urlField.setText(tab.url)
+        if (tab.homeVisible || tab.url.isBlank()) showHome() else hideHome()
+        layoutBars(); syncAddressChrome()
+        if (!tab.homeVisible && tab.url.isNotBlank()) scanNextEpisode()
+    }
+    private fun closeTab(tab: BrowserTab) {
+        val wasActive = tab.id == TabManager.activeId
+        val hadIncognito = tab.isIncognito
+        TabManager.remove(tab)
+        runCatching {
+            tab.webView.stopLoading(); tab.webView.webChromeClient = null
+            tab.webView.removeJavascriptInterface("KinoXBridge")
+            tab.webView.removeJavascriptInterface("KinoXTheaterBridge")
+            if (hadIncognito) { tab.webView.clearCache(true); tab.webView.clearFormData(); tab.webView.clearHistory() }
+            webContainer.removeView(tab.webView); tab.webView.destroy()
+        }
+        if (hadIncognito && TabManager.count(true) == 0) {
+            // Dọn phiên ẩn danh: cache/form của các webView ẩn danh đã xóa ở trên.
+            runCatching { WebStorage.getInstance().deleteAllData() }
+        }
+        if (TabManager.tabs.isEmpty()) {
+            val t = BrowserTab(webView = createWebView(false), isIncognito = false)
+            TabManager.add(t); webContainer.addView(t.webView, FrameLayout.LayoutParams(-1, -1))
+            switchTab(t); showHome(); return
+        }
+        if (wasActive) TabManager.active?.let { switchTab(it) }
+        updateTabButton(); syncAddressChrome()
+    }
+    private fun showTabGrid() {
+        TabGridDialog(this,
+            onSelect = { switchTab(it) },
+            onClose = { closeTab(it) },
+            onNewTab = { incog -> newTab(incog) }
+        ).show()
     }
     private fun recreateWebViewAfterRendererGone() {
         runOnUiThread {
@@ -129,12 +256,14 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 exitFullscreen()
                 val old = webView
-                root.removeView(old)
+                webContainer.removeView(old)
                 runCatching { old.stopLoading(); old.webChromeClient = null; old.removeJavascriptInterface("KinoXBridge"); old.removeJavascriptInterface("KinoXTheaterBridge"); old.destroy() }
                 detectedVideoUrl = null; detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
                 currentPageUrl = ""; videoTime = 0.0; videoDuration = 0.0
-                webView = createWebView()
-                root.addView(webView, 0, FrameLayout.LayoutParams(-1, -1))
+                val incog = isIncognitoActive()
+                webView = createWebView(incog)
+                activeTab()?.let { it.webView = webView; it.url = ""; it.homeVisible = true }
+                webContainer.addView(webView, FrameLayout.LayoutParams(-1, -1))
                 layoutBars(); showHome()
                 toast("Trình duyệt vừa được khôi phục, mày mở lại trang nhé")
             } catch (e: Throwable) {
@@ -158,6 +287,17 @@ class MainActivity : AppCompatActivity() {
         addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(6), dp(12), dp(6)) }
         val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             background = glass(dp(21).toFloat(), Theme.pill(this@MainActivity)); setPadding(dp(14), 0, dp(6), 0) }
+        addressPill = pill
+        bypassDot = View(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#38BDF8")) }
+            visibility = View.GONE
+        }
+        pill.addView(bypassDot, LinearLayout.LayoutParams(dp(6), dp(6)).apply { rightMargin = dp(8) })
+        incognitoIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_incognito); setColorFilter(Color.parseColor("#A855F7"))
+            visibility = View.GONE; contentDescription = "Ẩn danh"
+        }
+        pill.addView(incognitoIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(6) })
         pill.addView(label("🔍", 15f, Theme.sub(this)))
         urlField = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
@@ -175,25 +315,95 @@ class MainActivity : AppCompatActivity() {
         pill.addView(urlField, LinearLayout.LayoutParams(0, dp(42), 1f))
         pinBtn = Button(this).apply { text = "📌"; background = null; setOnClickListener { togglePin() } }
         pill.addView(pinBtn)
-        pill.addView(Button(this).apply { text = "↻"; background = null; setTextColor(Theme.text(this@MainActivity))
-            setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } })
+        reloadBtn = Button(this).apply { text = "↻"; background = null; setTextColor(Theme.text(this@MainActivity))
+            setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } }
+        pill.addView(reloadBtn)
         addressBar.addView(pill, LinearLayout.LayoutParams(-1, dp(42)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE }
         addressBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
         root.addView(addressBar, FrameLayout.LayoutParams(-1, -2))
     }
+    private fun navIconBtn(iconRes: Int, desc: String, click: () -> Unit) = ImageButton(this).apply {
+        setImageResource(iconRes); setColorFilter(Theme.text(this@MainActivity))
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        val pad = dp(14); setPadding(pad, pad, pad, pad)
+        background = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
+        contentDescription = desc
+        setOnClickListener { click() }
+        layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+    }
     private fun buildToolbar() {
         toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(if (Theme.dark(this@MainActivity)) Color.argb(200, 13, 17, 26) else Color.argb(220, 255, 255, 255)) }
-        toolbar.addView(iconBtn("‹") { if (webView.canGoBack()) { hideHome(); webView.goBack() } })
-        toolbar.addView(iconBtn("›") { if (webView.canGoForward()) { hideHome(); webView.goForward() } })
-        toolbar.addView(iconBtn("⌂") { showHome() })
-        toolbar.addView(iconBtn("🕘") { showHistory() })
-        shieldBtn = iconBtn("🛡") { showSettings() }; toolbar.addView(shieldBtn)
-        toolbar.addView(iconBtn("⚙") { showSettings() })
-        root.addView(toolbar, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM))
+        // Đường kẻ hairline 0.5dp phía trên thanh kính mờ.
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(View(this).apply { setBackgroundColor(Theme.border(this@MainActivity)) },
+            LinearLayout.LayoutParams(-1, 1))
+        toolbar.addView(navIconBtn(R.drawable.ic_nav_back, "Lùi") {
+            if (webView.canGoBack()) { hideHome(); webView.goBack() } })
+        toolbar.addView(navIconBtn(R.drawable.ic_nav_forward, "Tiến") {
+            if (webView.canGoForward()) { hideHome(); webView.goForward() } })
+        toolbar.addView(navIconBtn(R.drawable.ic_nav_home, "Trang chủ") { showHome() })
+        // Nút Đa Tab: khung vuông cố định 22x22dp, không giãn ngang.
+        val tabBtn = FrameLayout(this).apply {
+            isClickable = true; contentDescription = "Đa Tab"
+            setOnClickListener { showTabGrid() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+        }
+        val tabSquare = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(6).toFloat(); setColor(Color.TRANSPARENT)
+                setStroke((1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Theme.text(this@MainActivity))
+            }
+        }
+        tabCountLabel = TextView(this).apply {
+            text = TabManager.tabs.size.toString(); textSize = 12f
+            setTextColor(Theme.text(this@MainActivity)); gravity = Gravity.CENTER
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        tabSquare.addView(tabCountLabel, FrameLayout.LayoutParams(-1, -1))
+        tabBtn.addView(tabSquare, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        toolbar.addView(tabBtn)
+        toolbar.addView(navIconBtn(R.drawable.ic_nav_more, "Menu tiện ích") { showUtilityMenu() })
+        wrap.addView(toolbar, LinearLayout.LayoutParams(-1, dp(52)))
+        root.addView(wrap, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         updateShield()
+    }
+    private fun showUtilityMenu() {
+        val dialog = BottomSheetDialog(this)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(14), dp(10), dp(22))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat(); setColor(Theme.bg(this@MainActivity))
+                setStroke(1, Theme.border(this@MainActivity)) } }
+        fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
+                isClickable = true; setOnClickListener { dialog.dismiss(); click() } }
+            r.addView(ImageView(this).apply { setImageResource(icon); setColorFilter(Theme.text(this@MainActivity)) },
+                LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(14) })
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(label(title, 16f, Theme.text(this)))
+            if (subtitle != null) texts.addView(label(subtitle, 12f, Theme.sub(this)))
+            r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            if (tick) r.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_menu_check); setColorFilter(Theme.accent(this@MainActivity)) },
+                LinearLayout.LayoutParams(dp(20), dp(20)))
+            col.addView(r)
+        }
+        row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
+        row(R.drawable.ic_menu_download, "Phim đã tải") {
+            startActivity(Intent(this, DownloadsActivity::class.java)) }
+        val bypassState = when (BypassManager.mode) {
+            BypassMode.OFF -> "Tắt"; BypassMode.DPI -> "DPI"; else -> "Proxy" }
+        row(R.drawable.ic_menu_shield, "Vượt chặn mạng", bypassState) { showSettings() }
+        row(R.drawable.ic_menu_desktop, "Chế độ Máy tính", null, Prefs.desktopSite) {
+            setDesktopSite(!Prefs.desktopSite) }
+        row(R.drawable.ic_menu_moon, "Ép nền tối web", null, Prefs.forceDarkWeb) {
+            setForceDark(!Prefs.forceDarkWeb) }
+        row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
+        dialog.setContentView(col); dialog.show()
     }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
@@ -210,6 +420,8 @@ class MainActivity : AppCompatActivity() {
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
             onExit = { exitTheater() }
+            onNextEpisode = { nextEpisodeUrl?.let { openNextEpisode(it) } }
+            onDownload = { downloadCurrent() }
             onTogglePlay = { theaterCmd("playpause", 0.0) }
             onSeekTo = { theaterCmd("seekto", it) }
             onSeekBy = { theaterCmd("seekby", it) }
@@ -319,7 +531,7 @@ class MainActivity : AppCompatActivity() {
             topMargin = if (bottom) 0 else dp(28); bottomMargin = if (bottom) dp(64) else 0 }
         addressBar.requestLayout()
         val topPad = if (bottom) dp(28) else dp(88); val botPad = if (bottom) dp(124) else dp(64)
-        webView.setPadding(0, topPad, 0, botPad); home.setPadding(0, topPad, 0, botPad)
+        TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, botPad) }; home.setPadding(0, topPad, 0, botPad)
         (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin = if (bottom) dp(130) else dp(74)
     }
     private fun applyTheme() {
@@ -330,20 +542,33 @@ class MainActivity : AppCompatActivity() {
         updateShield()
     }
     private fun updateShield() {
-        if (!::shieldBtn.isInitialized) return
-        shieldBtn.setTextColor(when (BypassManager.mode) {
-            BypassMode.OFF -> Theme.text(this); BypassMode.DPI -> Color.parseColor("#38BDF8")
-            else -> Color.parseColor("#F59E0B") })
+        if (!::bypassDot.isInitialized) return
+        when (BypassManager.mode) {
+            BypassMode.OFF -> bypassDot.visibility = View.GONE
+            BypassMode.DPI -> {
+                bypassDot.visibility = View.VISIBLE
+                (bypassDot.background as? GradientDrawable)?.setColor(Color.parseColor("#38BDF8"))
+            }
+            else -> {
+                bypassDot.visibility = View.VISIBLE
+                (bypassDot.background as? GradientDrawable)?.setColor(Color.parseColor("#F59E0B"))
+            }
+        }
     }
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     // ---------- Home ----------
     private fun showHome() {
         home.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
+        activeTab()?.homeVisible = true
         if (webView.url.isNullOrBlank()) webView.visibility = View.GONE
-        buildHome()
+        buildHome(); syncAddressChrome()
     }
-    private fun hideHome() { home.visibility = View.GONE; webView.visibility = View.VISIBLE }
+    private fun hideHome() {
+        home.visibility = View.GONE; webView.visibility = View.VISIBLE
+        activeTab()?.homeVisible = false
+        syncAddressChrome()
+    }
     private fun buildHome() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(32), dp(20), dp(24)); gravity = Gravity.CENTER_HORIZONTAL }
@@ -507,6 +732,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("stream", detectedVideoUrl); putExtra("pageUrl", page)
                 putExtra("title", webView.title ?: "")
                 putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
+                putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
                 putExtra("startAt", startAt) })
         }
     }
@@ -523,7 +749,10 @@ class MainActivity : AppCompatActivity() {
         theaterContainer.visibility = View.VISIBLE
         enterFullscreen()
         theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+        theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
         theaterOverlay.update(videoTime, videoDuration, false)
+        runCatching { webView.evaluateJavascript(forceDarkJs(), null) }
+        registerTheaterPlayback()
         theaterOverlay.bringToFront()
         toast("Theater KinoX" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
         // Tìm nguồn video: direct thì điều khiển webView chính, iframe thì nạp riêng
@@ -643,7 +872,7 @@ class MainActivity : AppCompatActivity() {
             var v=window.__kinoxVideo||document.querySelector('video');
             if(!v)return;
             try{
-              if(type==='playpause'){v.paused?v.play():v.pause();}
+              if(type==='playpause'){v.paused?v.play():v.pause();}else if(type==='play'){v.play();}
               else if(type==='seekto'){v.currentTime=Math.min((v.duration||val)-1,Math.max(0,val));}
               else if(type==='seekby'){v.currentTime=Math.min((v.duration||1e9)-1,Math.max(0,(v.currentTime||0)+val));}
               else if(type==='rate'){v.playbackRate=val;}
@@ -738,7 +967,7 @@ class MainActivity : AppCompatActivity() {
             }
             if(vid){
               try{
-                if(type==='playpause'){vid.paused?vid.play():vid.pause();}
+                if(type==='playpause'){vid.paused?vid.play():vid.pause();}else if(type==='play'){vid.play();}
                 else if(type==='seekto'){vid.currentTime=Math.min((vid.duration||val)-1,Math.max(0,val));}
                 else if(type==='seekby'){vid.currentTime=Math.min((vid.duration||1e9)-1,Math.max(0,(vid.currentTime||0)+val));}
                 else if(type==='rate'){vid.playbackRate=val;}
@@ -778,6 +1007,73 @@ class MainActivity : AppCompatActivity() {
             "delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
         if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
             floatingBtn.visibility = View.VISIBLE
+        applyForceDarkAll()
+        if (!theaterPlaying) PlaybackControl.stop(this)
+    }
+    private fun registerTheaterPlayback() {
+        PlaybackControl.handler = object : PlaybackControl.Handler {
+            override fun onPlayPause() = theaterCmd("playpause", 0.0)
+            override fun onPlay() = theaterCmd("play", 0.0)
+            override fun onPause() = theaterCmd("pause", 0.0)
+            override fun onSeekBy(seconds: Double) = theaterCmd("seekby", seconds)
+            override fun onSeekTo(seconds: Double) = theaterCmd("seekto", seconds)
+        }
+    }
+    private fun downloadCurrent() {
+        val stream = detectedVideoUrl
+        if (stream.isNullOrBlank()) { toast("Chưa bắt được link phim để tải"); return }
+        val headers = HashMap(detectedVideoHeaders)
+        if (headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = currentPageUrl
+        if (headers.keys.none { it.equals("User-Agent", true) })
+            headers["User-Agent"] = webView.settings.userAgentString ?: ""
+        val item = DownloadManager.enqueue(this, webView.title ?: "Phim KinoX", stream, headers)
+        toast("Đang tải phim về máy…")
+        scope.launch {
+            var last = -1
+            while (item.status == "downloading") {
+                if (item.progress != last && item.progress % 25 == 0 && item.progress > 0) {
+                    last = item.progress; toast("Tải phim: ${item.progress}%")
+                }
+                delay(1000)
+            }
+            toast(if (item.status == "done") "Đã tải xong, xem ở Phim đã tải" else "Tải phim lỗi")
+        }
+    }
+    private fun scanNextEpisode() {
+        if (home.visibility == View.VISIBLE) return
+        val js = """(function(){
+          var links=Array.from(document.querySelectorAll('a[href]'));
+          function abs(h){try{return new URL(h,location.href).href;}catch(e){return '';}}
+          var keys=['tập tiếp','tập sau','next','tiếp theo'];
+          for(var i=0;i<links.length;i++){
+            var t=(links[i].textContent||'').trim().toLowerCase();
+            var href=abs(links[i].getAttribute('href')||'');
+            if(href&&href!==location.href&&keys.some(function(k){return t.indexOf(k)>=0;}))return href;
+          }
+          var act=document.querySelector('.active a[href],a.active[href],.current a[href],a.current[href],.active,.current');
+          if(act){
+            var parent=act.closest('li')||act;
+            var sib=parent.nextElementSibling;
+            while(sib){
+              var a=sib.querySelector? (sib.matches('a[href]')?sib:sib.querySelector('a[href]')):null;
+              if(a){var h=abs(a.getAttribute('href')||'');if(h&&h!==location.href)return h;}
+              sib=sib.nextElementSibling;
+            }
+            var all=links;var idx=all.indexOf(act.matches&&act.matches('a[href]')?act:act.querySelector('a[href]'));
+            if(idx>=0&&all[idx+1]){var h2=abs(all[idx+1].getAttribute('href')||'');if(h2&&h2!==location.href)return h2;}
+          }
+          return '';
+        })()"""
+        webView.evaluateJavascript(js) { raw ->
+            val url = try { JsonParser.parseString(raw).asString } catch (e: Exception) { "" }
+            nextEpisodeUrl = url.takeIf { it.startsWith("http") }
+            if (::theaterOverlay.isInitialized) theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
+        }
+    }
+    private fun openNextEpisode(url: String) {
+        if (theater) exitTheater()
+        toast("Đang mở tập sau…")
+        openHistoryUrl(url)
     }
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
@@ -796,7 +1092,7 @@ class MainActivity : AppCompatActivity() {
                 videoTime = time; if (duration > 0) videoDuration = duration
                 if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
                 val now = System.currentTimeMillis()
-                if (now - lastSave >= 5000) { lastSave = now
+                if (now - lastSave >= 5000 && !isIncognitoActive()) { lastSave = now
                     webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
                 if (duration > 30) maybeAutoPlay()
             }
@@ -816,13 +1112,18 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 videoTime = time; if (duration > 0) videoDuration = duration
                 if (theater) theaterOverlay.update(time, duration, paused)
+                theaterPlaying = !paused
+                PlaybackControl.update(this@MainActivity, webView.title ?: "KinoX", !paused, time, duration)
                 val now = System.currentTimeMillis()
-                if (now - lastSave >= 5000 && duration > 30) { lastSave = now
+                if (now - lastSave >= 5000 && duration > 30 && !isIncognitoActive()) { lastSave = now
                     webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
             }
         }
     }
     private val bridgeJs = """(function(){if(window.__kinox)return;window.__kinox=1;
+        try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
+        Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
+        document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(e){}
         function report(u,p){try{if(u&&(u.indexOf('.m3u8')>=0||u.indexOf('.mp4')>=0)&&!/ads|doubleclick|analytics|favicon/.test(u))KinoXBridge.streamDetected(u,p);}catch(e){}}
         var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){report(u,2);return ox.apply(this,arguments);};
         var of=window.fetch;window.fetch=function(u){try{report(typeof u==='string'?u:u.url,2);}catch(e){}return of.apply(this,arguments);};
@@ -858,7 +1159,7 @@ class MainActivity : AppCompatActivity() {
                     // Ưu tiên .m3u8 hơn .mp4; Referer giữ nguyên của iframe trong requestHeaders,
                     // chỉ bổ sung URL trang khi request không có Referer (ở trên).
                     val prio = if (lower.contains(".m3u8")) 1 else 2
-                    if (prio <= streamPriority) {
+                    if (view === webView && prio <= streamPriority) {
                         detectedVideoUrl = url; detectedVideoHeaders = headers; streamPriority = prio
                     }
                     runOnUiThread {
@@ -882,7 +1183,7 @@ class MainActivity : AppCompatActivity() {
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val url = request?.url?.toString() ?: return false
             if (Prefs.adBlock && request?.isForMainFrame == true) {
-                val cur = mainDomain(Uri.parse(webView.url ?: "").host)
+                val cur = mainDomain(Uri.parse(view?.url ?: "").host)
                 val next = mainDomain(request.url.host)
                 if (cur.isNotBlank() && next.isNotBlank() && cur != next &&
                     AdBlockManager.shouldBlock(url)) { toast("Đã chặn 1 trang quảng cáo"); return true }
@@ -890,19 +1191,33 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            val tab = TabManager.tabs.firstOrNull { it.webView === view }
+            if (tab != null && url != null) { tab.url = url }
+            if (view !== webView) return
             currentPageUrl = url ?: ""
+            detectedVideoUrl = null; streamPriority = Int.MAX_VALUE; nextEpisodeUrl = null
             progress.visibility = View.VISIBLE
             if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
         }
         override fun onPageFinished(view: WebView?, url: String?) {
+            val tab = TabManager.tabs.firstOrNull { it.webView === view }
+            if (tab != null && url != null) {
+                tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
+            }
+            view?.evaluateJavascript(bridgeJs, null)
+            if (Prefs.adBlock) view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+            view?.evaluateJavascript(forceDarkJs(), null)
+            if (view !== webView) return
             currentPageUrl = url ?: ""
             progress.visibility = View.GONE
-            webView.evaluateJavascript(bridgeJs, null)
-            if (Prefs.adBlock) webView.evaluateJavascript(AdBlockManager.CSS_JS, null)
             if (url != null && url.startsWith("http")) {
-                Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
+                if (!isIncognitoActive()) {
+                    Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
+                }
                 pinBtn.text = if (SpeedDialManager.contains(url)) "📍" else "📌"
+                scanNextEpisode()
             }
+            syncAddressChrome()
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame != true) return
@@ -1036,7 +1351,9 @@ class MainActivity : AppCompatActivity() {
                 listOf("dark", "light", "system").indexOf(Prefs.theme).coerceAtLeast(0)) {
                 Prefs.theme = listOf("dark", "light", "system")[it]; applyTheme(); dialog.dismiss(); showSettings() },
             segmentRow("Thanh địa chỉ", listOf("Mép trên", "Mép dưới"), if (Prefs.addressBottom) 1 else 0) {
-                Prefs.addressBottom = it == 1; layoutBars() }))
+                Prefs.addressBottom = it == 1; layoutBars() },
+            switchRow("Ép nền tối cho web", Prefs.forceDarkWeb) { setForceDark(it) },
+            switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) }))
         col.addView(card("TRẢI NGHIỆM XEM",
             switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlock) { Prefs.adBlock = it; webView.reload() },
             segmentRow("Nhảy Intro", listOf("60s", "85s", "90s", "120s"),
@@ -1076,7 +1393,18 @@ class MainActivity : AppCompatActivity() {
         deleteRow.addView(label("🗑  Xóa lịch sử & dữ liệu web", 15f, Color.parseColor("#FF453A")),
             LinearLayout.LayoutParams(0, -2, 1f))
         deleteRow.addView(label("›", 18f, Theme.sub(this)))
-        col.addView(card("QUYỀN RIÊNG TƯ", deleteRow))
+        col.addView(card("QUYỀN RIÊNG TƯ",
+            switchRow("Khóa ứng dụng (Vân tay / Khuôn mặt)", Prefs.appLock) { on ->
+                if (on && !AppLockManager.canUse(this)) {
+                    toast("Máy chưa có vân tay/khuôn mặt hoặc PIN")
+                    Prefs.appLock = false; dialog.dismiss(); showSettings()
+                } else {
+                    Prefs.appLock = on
+                    AppLockManager.unlockedThisSession = true
+                    toast(if (on) "Đã bật khóa ứng dụng" else "Đã tắt khóa ứng dụng")
+                }
+            },
+            deleteRow))
         scroll.addView(col); dialog.setContentView(scroll); dialog.show()
     }
     private fun showDeleteData() {
@@ -1088,13 +1416,33 @@ class MainActivity : AppCompatActivity() {
             if (spans[i] == Long.MAX_VALUE) { Prefs.lastUrl = ""; Prefs.lastTitle = "" }
             CookieManager.getInstance().removeAllCookies(null)
             WebStorage.getInstance().deleteAllData()
-            webView.clearCache(true); webView.clearHistory()
+            TabManager.tabs.forEach { it.webView.clearCache(true); it.webView.clearHistory() }
             toast("Đã xóa dữ liệu (${labels[i]})"); buildHome()
         }.setNegativeButton("Hủy", null).show()
     }
     override fun onPause() {
         super.onPause()
-        if (videoDuration > 0) webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
+        // Phát nền: KHÔNG webView.onPause() khi đang phát, để tiếng chạy tiếp khi khóa màn hình.
+        if (videoDuration > 0 && !isIncognitoActive())
+            webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
     }
-    override fun onDestroy() { scope.cancel(); destroyTheaterWebView(); runCatching { webView.destroy() }; super.onDestroy() }
+    override fun onStop() {
+        super.onStop(); stoppedAt = System.currentTimeMillis()
+        if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+    override fun onStart() {
+        super.onStart()
+        val awayLong = stoppedAt == 0L || System.currentTimeMillis() - stoppedAt > 60_000
+        if (Prefs.appLock && awayLong && ::root.isInitialized) {
+            AppLockManager.unlockedThisSession = false
+            AppLockManager.lockAndPrompt(this, root)
+        }
+    }
+    override fun onDestroy() {
+        scope.cancel(); destroyTheaterWebView()
+        PlaybackControl.stop(this)
+        TabManager.tabs.forEach { runCatching { it.webView.destroy() } }
+        TabManager.tabs.clear()
+        super.onDestroy()
+    }
 }

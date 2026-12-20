@@ -36,6 +36,9 @@ object Prefs {
     var swipeGestures: Boolean get() = sp.getBoolean("pref_swipe_gestures", true); set(v) = sp.edit().putBoolean("pref_swipe_gestures", v).apply()
     var lastUrl: String get() = sp.getString("last_visited_url", "") ?: ""; set(v) = sp.edit().putString("last_visited_url", v).apply()
     var lastTitle: String get() = sp.getString("last_visited_title", "") ?: ""; set(v) = sp.edit().putString("last_visited_title", v).apply()
+    var forceDarkWeb: Boolean get() = sp.getBoolean("pref_force_dark_web", false); set(v) = sp.edit().putBoolean("pref_force_dark_web", v).apply()
+    var desktopSite: Boolean get() = sp.getBoolean("pref_desktop_site", false); set(v) = sp.edit().putBoolean("pref_desktop_site", v).apply()
+    var appLock: Boolean get() = sp.getBoolean("pref_app_lock_biometric", false); set(v) = sp.edit().putBoolean("pref_app_lock_biometric", v).apply()
 }
 
 object Theme {

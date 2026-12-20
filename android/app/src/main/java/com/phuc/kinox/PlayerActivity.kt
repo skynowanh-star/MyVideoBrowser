@@ -15,6 +15,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.*
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.session.MediaSession
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -27,7 +29,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 
 class PlayerActivity : AppCompatActivity() {
-    companion object { const val RESULT_FALLBACK_THEATER = 999 }
+    companion object { const val RESULT_FALLBACK_THEATER = 999; const val RESULT_NEXT_EPISODE = 998 }
     private lateinit var player: ExoPlayer
     private lateinit var hud: TextView
     private lateinit var banner: LinearLayout
@@ -40,6 +42,8 @@ class PlayerActivity : AppCompatActivity() {
     private var fallbackJob: Job? = null
     private lateinit var playerView: PlayerView
     private var pageUrl = ""; private var pageTitle = ""
+    private var streamUrl = ""; private var offline = false
+    private var mediaSession: MediaSession? = null
     private var looping = false
     private var selectedRate = 1f
     private var sleepHandler = Handler(Looper.getMainLooper()); private var sleepRunnable: Runnable? = null
@@ -51,6 +55,8 @@ class PlayerActivity : AppCompatActivity() {
                 val pos = player.currentPosition.coerceAtLeast(0); val dur = player.duration.coerceAtLeast(0)
                 if (::overlay.isInitialized)
                     overlay.update(pos / 1000.0, dur / 1000.0, !player.isPlaying)
+                PlaybackControl.update(this@PlayerActivity, pageTitle.ifBlank { "KinoX" },
+                    player.isPlaying, pos / 1000.0, dur / 1000.0)
                 val now = System.currentTimeMillis()
                 if (player.isPlaying && now - lastSave >= 5000) { lastSave = now; saveHistory() }
             }
@@ -63,6 +69,8 @@ class PlayerActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val stream = intent.getStringExtra("stream") ?: run { finish(); return }
+        streamUrl = stream; offline = intent.getBooleanExtra("offline", false)
+        if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         pageUrl = intent.getStringExtra("pageUrl") ?: stream; pageTitle = intent.getStringExtra("title") ?: ""
         val referer = intent.getStringExtra("referer") ?: pageUrl
         val ua = intent.getStringExtra("ua") ?: ""
@@ -88,14 +96,29 @@ class PlayerActivity : AppCompatActivity() {
                 parsed?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) headers[k] = v }
             }
         }
-        val dsFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+        val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
             .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
-        val item = MediaItem.Builder().setUri(Uri.parse(stream))
-            .apply { if (stream.contains(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8) }.build()
+        val dsFactory: androidx.media3.datasource.DataSource.Factory =
+            if (offline && stream.contains(".m3u8")) {
+                CacheDataSource.Factory()
+                    .setCache(DownloadCache.get(this))
+                    .setUpstreamDataSourceFactory(httpFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            } else httpFactory
+        val item = MediaItem.Builder()
+            .setUri(if (stream.startsWith("/")) Uri.fromFile(java.io.File(stream)) else Uri.parse(stream))
+            .apply {
+                if (stream.contains(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8)
+                if (offline && stream.contains(".m3u8")) setCustomCacheKey(stream)
+                setMediaMetadata(MediaMetadata.Builder().setTitle(pageTitle).build())
+            }.build()
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build(); playerView.player = player
+        runCatching { mediaSession = MediaSession.Builder(this, player).build() }
+        registerPlaybackControl()
         player.setMediaItem(item); player.prepare()
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -168,9 +191,43 @@ class PlayerActivity : AppCompatActivity() {
                     else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
             onWebButton = { showHud("ExoPlayer không có nút web") }
+            onNextEpisode = {
+                val next = intent.getStringExtra("nextEpisodeUrl") ?: ""
+                if (next.isNotBlank()) {
+                    saveHistory()
+                    setResult(RESULT_NEXT_EPISODE, android.content.Intent().putExtra("nextUrl", next))
+                    finish()
+                }
+            }
+            onDownload = {
+                if (offline) showHud("Phim này đã tải về máy")
+                else {
+                    val hdrs = HashMap<String, String>()
+                    runCatching {
+                        val type = object : TypeToken<Map<String, String>>() {}.type
+                        val parsed: Map<String, String>? =
+                            Gson().fromJson(intent.getStringExtra("EXTRA_HEADERS_JSON") ?: "{}", type)
+                        parsed?.let { hdrs.putAll(it) }
+                    }
+                    val item = DownloadManager.enqueue(this@PlayerActivity,
+                        pageTitle.ifBlank { "Phim KinoX" }, streamUrl, hdrs)
+                    Toast.makeText(this@PlayerActivity, "Đang tải phim về máy…", Toast.LENGTH_SHORT).show()
+                    lifecycleScope.launch {
+                        var last = -1
+                        while (item.status == "downloading") {
+                            if (item.progress != last && item.progress % 25 == 0 && item.progress > 0) {
+                                last = item.progress; showHud("Tải phim: ${item.progress}%")
+                            }
+                            delay(1000)
+                        }
+                        showHud(if (item.status == "done") "Đã tải xong" else "Tải phim lỗi")
+                    }
+                }
+            }
         }
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         overlay.show(pageTitle, Prefs.introSkip)
+        overlay.setNextEpisodeAvailable(!intent.getStringExtra("nextEpisodeUrl").isNullOrBlank())
         overlay.update(startAt, 0.0, false)
         setContentView(root)
         handler.post(ticker)
@@ -218,7 +275,24 @@ class PlayerActivity : AppCompatActivity() {
             6 -> { looping = !looping; showHud(if (looping) "Lặp lại: Bật" else "Lặp lại: Tắt") }
         } }.show()
     }
+    private fun registerPlaybackControl() {
+        PlaybackControl.handler = object : PlaybackControl.Handler {
+            override fun onPlayPause() { if (player.isPlaying) player.pause() else player.play() }
+            override fun onPlay() { player.play() }
+            override fun onPause() { player.pause(); saveHistory() }
+            override fun onSeekBy(seconds: Double) { seekBy(seconds) }
+            override fun onSeekTo(seconds: Double) { player.seekTo((seconds * 1000).toLong()) }
+        }
+    }
     private fun triggerTheaterFallback() {
+        if (offline) {
+            if (!isFallbackTriggered) {
+                isFallbackTriggered = true
+                Toast.makeText(this, "Không phát được bản offline này", Toast.LENGTH_LONG).show()
+                finish()
+            }
+            return
+        }
         if (isFallbackTriggered || isFinishing) return
         isFallbackTriggered = true; fallbackJob?.cancel()
         setResult(RESULT_FALLBACK_THEATER, android.content.Intent().putExtra("startAt", startAtSec))
@@ -245,17 +319,18 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() { super.onPause(); saveHistory() }
     override fun onStop() {
         super.onStop()
-        if (!isInPictureInPictureMode) {
-            saveHistory()
-            if (::player.isInitialized && !playerReleased) player.pause()
-            if (isFinishing && ::player.isInitialized && !playerReleased) {
-                player.release(); playerReleased = true
-            }
+        // Phát nền: không pause khi ẩn app/tắt màn hình, chỉ lưu lịch sử.
+        saveHistory()
+        if (isFinishing && ::player.isInitialized && !playerReleased) {
+            PlaybackControl.stop(this)
+            runCatching { mediaSession?.release() }; mediaSession = null
+            player.release(); playerReleased = true
         }
     }
     override fun onDestroy() {
         handler.removeCallbacks(ticker); sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
         fallbackJob?.cancel()
+        runCatching { mediaSession?.release() }; mediaSession = null
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
         super.onDestroy()
     }

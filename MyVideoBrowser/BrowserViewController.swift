@@ -77,6 +77,25 @@ final class BrowserViewController: UIViewController {
     /// cross-origin player iframe, NOT the main frame — every control
     /// command must be evaluated in this frame or it silently does nothing.
     private var activeVideoFrame: WKFrameInfo?
+
+    /// One sniffed source on the current tab. Several can coexist on
+    /// multi-video pages; selection is by score, never DOM order.
+    struct DetectedVideo {
+        var url: URL
+        var title: String
+        var duration: Double
+        var isHLS: Bool
+        var headers: [String: String]
+        var timestamp: Date
+        var score: Double
+        var isLastPlayed: Bool
+        var isPlaying: Bool
+        var priority: Int
+        var frame: WKFrameInfo?
+    }
+    private var detectedVideos: [DetectedVideo] = []
+    private var manualSelectedVideoURL: URL?
+    private var suppressFloatingTapUntil: Date?
     private var detectedStreamURL: URL?
     /// Priority of detectedStreamURL: 1 currentSrc, 2 XHR/fetch,
     /// 3 performance entries. Lower number wins; overwrite only when
@@ -950,6 +969,11 @@ final class BrowserViewController: UIViewController {
         floatingPlayerButton.isHidden = true
         floatingPlayerButton.translatesAutoresizingMaskIntoConstraints = false
         floatingPlayerButton.addTarget(self, action: #selector(floatingPlayerTapped), for: .touchUpInside)
+        let longPress = UILongPressGestureRecognizer(
+            target: self, action: #selector(floatingPlayerLongPressed(_:))
+        )
+        longPress.minimumPressDuration = 0.45
+        floatingPlayerButton.addGestureRecognizer(longPress)
 
         let pillBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
         pillBlur.isUserInteractionEnabled = false
@@ -1481,6 +1505,8 @@ final class BrowserViewController: UIViewController {
 
     private func resetVideoState() {
         activeVideoFrame = nil
+        detectedVideos = []
+        manualSelectedVideoURL = nil
         detectedStreamURL = nil
         detectedStreamPriority = Int.max
         streamReferrer = nil
@@ -1547,9 +1573,176 @@ final class BrowserViewController: UIViewController {
         return String(json.dropFirst().dropLast())
     }
 
+    // MARK: - Detected video selection
+
+    private static func isAdStreamURL(_ url: URL) -> Bool {
+        let lowered = url.absoluteString.lowercased()
+        let keywords = [
+            "banner", "ads", "advert", "promo", "sponsor", "popup",
+            "doubleclick", "exoclick", "gif", "preview", "short_ad",
+            "vast", "vpaid"
+        ]
+        if keywords.contains(where: { lowered.contains($0) }) {
+            return true
+        }
+        let words = lowered.split {
+            !$0.isLetter && !$0.isNumber
+        }.map(String.init)
+        return words.contains("bet") || words.contains("88")
+            || words.contains("club")
+    }
+
+    private func mergeDetectedVideo(_ incoming: DetectedVideo) {
+        guard !Self.isAdStreamURL(incoming.url) else { return }
+        // Known-short network streams are banners/previews unless the
+        // DOM scorer already validated the exact element as the sole
+        // large audible clip the user played (score carries that).
+        if incoming.duration > 0, incoming.duration < 30,
+           !incoming.isLastPlayed {
+            return
+        }
+        if let index = detectedVideos.firstIndex(where: {
+            $0.url == incoming.url
+        }) {
+            var existing = detectedVideos[index]
+            existing.title = incoming.title.isEmpty
+                ? existing.title : incoming.title
+            if incoming.duration > 0 { existing.duration = incoming.duration }
+            existing.headers.merge(incoming.headers) { _, new in new }
+            existing.timestamp = max(existing.timestamp, incoming.timestamp)
+            existing.score = max(existing.score, incoming.score)
+            existing.isLastPlayed = incoming.isLastPlayed
+            existing.isPlaying = incoming.isPlaying
+            existing.priority = min(existing.priority, incoming.priority)
+            if incoming.frame != nil { existing.frame = incoming.frame }
+            detectedVideos[index] = existing
+        } else {
+            detectedVideos.append(incoming)
+        }
+        // Keep the list bounded; drop lowest-scored stale sources.
+        if detectedVideos.count > 16 {
+            detectedVideos.sort {
+                selectionScore($0) > selectionScore($1)
+            }
+            detectedVideos = Array(detectedVideos.prefix(16))
+        }
+        syncDetectedSelection()
+    }
+
+    private func selectionScore(_ video: DetectedVideo) -> Double {
+        var score = video.score
+        if video.isHLS { score += 60 }
+        if video.duration >= 120 { score += 40 }
+        else if video.duration >= 30 { score += 20 }
+        if video.isLastPlayed { score += 150 }
+        if video.isPlaying { score += 80 }
+        score += Double(max(0, 3 - video.priority)) * 10
+        // Mild recency tie-break for multi-episode pages.
+        let age = Date().timeIntervalSince(video.timestamp)
+        score += max(0, 20 - age / 30)
+        return score
+    }
+
+    private func bestDetectedVideo() -> DetectedVideo? {
+        if let manualSelectedVideoURL,
+           let manual = detectedVideos.first(where: {
+               $0.url == manualSelectedVideoURL
+           }) {
+            return manual
+        }
+        return detectedVideos.max {
+            selectionScore($0) < selectionScore($1)
+        }
+    }
+
+    /// Legacy single-stream state mirrors the scored winner, so a
+    /// short/stray .mp4 never overwrites the main .m3u8.
+    private func syncDetectedSelection() {
+        guard let best = bestDetectedVideo() else {
+            detectedStreamURL = nil
+            detectedStreamPriority = Int.max
+            return
+        }
+        detectedStreamURL = best.url
+        detectedStreamPriority = best.priority
+        if let referer = best.headers["Referer"], !referer.isEmpty {
+            streamFrameURL = referer
+        }
+        if let origin = best.headers["Origin"], !origin.isEmpty {
+            streamFrameOrigin = origin
+        }
+        if let userAgent = best.headers["User-Agent"], !userAgent.isEmpty {
+            streamUserAgent = userAgent
+        }
+        if best.duration > 0 { lastDuration = best.duration }
+        hasDetectedVideo = true
+    }
+
+    private static func formatDuration(_ seconds: Double) -> String {
+        guard seconds > 0, seconds.isFinite else { return "--:--" }
+        let total = Int(seconds.rounded())
+        if total >= 3600 {
+            return String(
+                format: "%d:%02d:%02d",
+                total / 3600, (total % 3600) / 60, total % 60
+            )
+        }
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    @objc private func floatingPlayerLongPressed(
+        _ gesture: UILongPressGestureRecognizer
+    ) {
+        guard gesture.state == .began else { return }
+        suppressFloatingTapUntil = Date().addingTimeInterval(1)
+        let sorted = detectedVideos.sorted {
+            selectionScore($0) > selectionScore($1)
+        }
+        guard sorted.count >= 2 else {
+            showToast("Trang này chỉ có 1 video hợp lệ", seconds: 1.5)
+            return
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let sheet = UIAlertController(
+            title: "Chọn video", message: nil, preferredStyle: .actionSheet
+        )
+        for (index, video) in sorted.enumerated() {
+            var label = video.title.isEmpty
+                ? "Video \(index + 1)" : video.title
+            label += " · \(Self.formatDuration(video.duration))"
+            if video.isHLS { label += " · HLS" }
+            if let host = video.url.host { label += " · \(host)" }
+            if video.isLastPlayed || video.isPlaying {
+                label += " (Đang xem)"
+            }
+            sheet.addAction(UIAlertAction(title: label, style: .default) {
+                [weak self] _ in
+                guard let self else { return }
+                self.manualSelectedVideoURL = video.url
+                if let frame = video.frame {
+                    self.activeVideoFrame = frame
+                }
+                self.syncDetectedSelection()
+                self.openPlayer(autoPlay: false)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = floatingPlayerButton
+            popover.sourceRect = floatingPlayerButton.bounds
+        }
+        present(sheet, animated: true)
+    }
+
     // MARK: - Opening the dedicated player (hybrid)
 
     @objc private func floatingPlayerTapped() {
+        if let suppressFloatingTapUntil,
+           Date() < suppressFloatingTapUntil {
+            return
+        }
+        manualSelectedVideoURL = nil
+        syncDetectedSelection()
         openPlayer(autoPlay: false)
     }
 
@@ -1560,7 +1753,16 @@ final class BrowserViewController: UIViewController {
             enterTheaterFallback(autoPlay: autoPlay)
             return
         }
+        syncDetectedSelection()
+        if let best = bestDetectedVideo() {
+            if let frame = best.frame { activeVideoFrame = frame }
+            let literal = Self.javaScriptStringLiteral(best.url.absoluteString)
+            evaluateInVideoFrame(
+                "window.__playerControl && window.__playerControl.selectVideo(\(literal));"
+            )
+        }
         if let streamURL = detectedStreamURL,
+           Self.isCleanStreamURL(streamURL),
            !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
             openNativePlayer(streamURL: streamURL)
         } else {
@@ -1577,7 +1779,9 @@ final class BrowserViewController: UIViewController {
         // Primary Referer: the player iframe URL itself (most film CDNs
         // check the embedded player's domain). Retry Referer: the parent
         // page (document.referrer of the video frame, else the main URL).
-        let primaryReferer = streamFrameURL
+        let selected = bestDetectedVideo()
+        let primaryReferer = selected?.headers["Referer"]
+            ?? streamFrameURL
             ?? activeVideoFrame?.request.url?.absoluteString
         var fallbackReferer = streamReferrer
         if fallbackReferer == nil || fallbackReferer?.isEmpty == true {
@@ -1587,8 +1791,9 @@ final class BrowserViewController: UIViewController {
             fallbackReferer = webView.url?.absoluteString
             if fallbackReferer == primaryReferer { fallbackReferer = nil }
         }
-        let userAgent = streamUserAgent
-        let primaryOrigin = streamFrameOrigin ?? Self.originString(from: primaryReferer)
+        let userAgent = selected?.headers["User-Agent"] ?? streamUserAgent
+        let primaryOrigin = selected?.headers["Origin"]
+            ?? streamFrameOrigin ?? Self.originString(from: primaryReferer)
         let fallbackOrigin = Self.originString(from: fallbackReferer)
         let resume = resumePosition()
         let startTime = resume ?? lastCurrentTime
@@ -1599,11 +1804,15 @@ final class BrowserViewController: UIViewController {
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self else { return }
             // Cookies only for stream host + iframe host + parent host.
-            let cookieHeader = Self.cookieHeader(
+            var cookieHeader = Self.cookieHeader(
                 from: cookies,
                 streamURL: streamURL,
                 referrers: [primaryReferer, fallbackReferer, parentURL]
             )
+            if cookieHeader.isEmpty,
+               let selectedCookie = selected?.headers["Cookie"] {
+                cookieHeader = selectedCookie
+            }
 
             let player = NativePlayerViewController(
                 streamURL: streamURL,
@@ -1822,6 +2031,29 @@ extension BrowserViewController: UITextFieldDelegate {
 // MARK: - WKNavigationDelegate
 
 extension BrowserViewController: WKNavigationDelegate {
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard AdBlockManager.shared.isEnabled,
+              navigationAction.targetFrame?.isMainFrame == true,
+              let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let currentHost = webView.url?.host?.lowercased(),
+              let targetHost = url.host?.lowercased(),
+              Self.mainDomain(of: currentHost)
+                != Self.mainDomain(of: targetHost),
+              AdBlockManager.isBlockedRedirect(url)
+        else {
+            decisionHandler(.allow)
+            return
+        }
+        showToast("Đã chặn 1 trang quảng cáo", seconds: 1.5)
+        decisionHandler(.cancel)
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         progressView.isHidden = false
@@ -1898,8 +2130,9 @@ extension BrowserViewController: WKUIDelegate {
         let requestDomain = Self.mainDomain(of: url.host)
         let currentDomain = Self.mainDomain(of: webView.url?.host)
         if AdBlockManager.shared.isEnabled,
-           let requestDomain, let currentDomain,
-           requestDomain != currentDomain {
+           AdBlockManager.isBlockedRedirect(url)
+            || (requestDomain != nil && currentDomain != nil
+                && requestDomain != currentDomain) {
             showToast("Đã chặn 1 trang quảng cáo", seconds: 1.5)
             return nil
         }
@@ -1938,14 +2171,69 @@ extension BrowserViewController: WKScriptMessageHandler {
         // Remember WHICH frame owns the video. Film sites embed the player
         // in a cross-origin iframe; without this, control commands land in
         // the main frame (which has no <video>) and do nothing.
+        let isValidVideo = (body["isValidVideo"] as? NSNumber)?.boolValue ?? false
         let videoEvents: Set<String> = [
             "videoDetected", "play", "pause", "timeupdate",
             "loadedmetadata", "seeked", "ratechange", "ended",
             "theaterOn", "theaterOff"
         ]
-        if videoEvents.contains(event) {
+        if videoEvents.contains(event), isValidVideo {
             activeVideoFrame = message.frameInfo
             hasDetectedVideo = true
+        }
+
+        var headers: [String: String] = [:]
+        if let frameURL = body["frameURL"] as? String, !frameURL.isEmpty {
+            headers["Referer"] = frameURL
+            streamFrameURL = frameURL
+        } else if let pageURL = body["pageURL"] as? String, !pageURL.isEmpty {
+            headers["Referer"] = pageURL
+            streamFrameURL = pageURL
+        }
+        if let frameOrigin = body["frameOrigin"] as? String, !frameOrigin.isEmpty {
+            headers["Origin"] = frameOrigin
+            streamFrameOrigin = frameOrigin
+        }
+        if let referrer = body["referrer"] as? String, !referrer.isEmpty {
+            streamReferrer = referrer
+        }
+        if let userAgent = body["userAgent"] as? String, !userAgent.isEmpty {
+            headers["User-Agent"] = userAgent
+            streamUserAgent = userAgent
+        }
+        let pageTitle = body["title"] as? String ?? webView.title ?? ""
+
+        // DOM candidates from the scorer (multi-video pages).
+        if let rawCandidates = body["candidates"] as? [Any] {
+            let candidates = rawCandidates.compactMap {
+                $0 as? [String: Any]
+            }
+            for candidate in candidates {
+                guard let raw = candidate["url"] as? String,
+                      let url = URL(string: raw),
+                      Self.isCleanStreamURL(url)
+                else { continue }
+                mergeDetectedVideo(DetectedVideo(
+                    url: url,
+                    title: candidate["title"] as? String ?? pageTitle,
+                    duration: (candidate["duration"] as? NSNumber)?
+                        .doubleValue ?? 0,
+                    isHLS: (candidate["isHLS"] as? NSNumber)?.boolValue
+                        ?? url.path.lowercased().hasSuffix(".m3u8"),
+                    headers: headers,
+                    timestamp: Date(),
+                    score: (candidate["score"] as? NSNumber)?.doubleValue ?? 0,
+                    isLastPlayed: (candidate["isLastPlayed"] as? NSNumber)?
+                        .boolValue ?? false,
+                    isPlaying: !((candidate["paused"] as? NSNumber)?
+                        .boolValue ?? true),
+                    priority: 1,
+                    frame: message.frameInfo
+                ))
+            }
+            if !candidates.isEmpty, isValidVideo {
+                activeVideoFrame = message.frameInfo
+            }
         }
 
         if let stream = body["streamURL"] as? String,
@@ -1953,32 +2241,28 @@ extension BrowserViewController: WKScriptMessageHandler {
            let url = URL(string: stream),
            Self.isCleanStreamURL(url) {
             let priority = (body["streamPriority"] as? NSNumber)?.intValue ?? 2
-            // 1 currentSrc, 2 XHR/fetch, 3 performance: overwrite only
-            // when new priority <= current priority.
-            if detectedStreamURL == nil || priority <= detectedStreamPriority {
-                detectedStreamURL = url
-                detectedStreamPriority = priority
-            }
-            if event == "streamDetected", activeVideoFrame == nil {
+            mergeDetectedVideo(DetectedVideo(
+                url: url,
+                title: pageTitle,
+                // Payload duration belongs to the DOM owner, which may
+                // not be this network source; candidate merge fills it.
+                duration: 0,
+                isHLS: url.path.lowercased().hasSuffix(".m3u8"),
+                headers: headers,
+                timestamp: Date(),
+                score: (body["score"] as? NSNumber)?.doubleValue ?? 0,
+                isLastPlayed: (body["isLastPlayed"] as? NSNumber)?
+                    .boolValue ?? false,
+                isPlaying: !paused,
+                priority: priority,
+                frame: message.frameInfo
+            ))
+            if activeVideoFrame == nil {
                 activeVideoFrame = message.frameInfo
             }
         }
-        if let frameOrigin = body["frameOrigin"] as? String, !frameOrigin.isEmpty {
-            streamFrameOrigin = frameOrigin
-        }
-        if let referrer = body["referrer"] as? String, !referrer.isEmpty {
-            streamReferrer = referrer
-        }
-        if let frameURL = body["frameURL"] as? String, !frameURL.isEmpty {
-            streamFrameURL = frameURL
-        } else if let pageURL = body["pageURL"] as? String, !pageURL.isEmpty {
-            streamFrameURL = pageURL
-        }
-        if let userAgent = body["userAgent"] as? String, !userAgent.isEmpty {
-            streamUserAgent = userAgent
-        }
 
-        if event != "streamDetected" {
+        if event != "streamDetected", event != "candidates", isValidVideo {
             lastCurrentTime = currentTime
             lastDuration = duration
             lastRate = rate
@@ -2007,7 +2291,7 @@ extension BrowserViewController: WKScriptMessageHandler {
             // player is already open or was just auto-opened.
             let now = Date()
             let recentlyOpened = lastAutoOpenAt.map { now.timeIntervalSince($0) < 2 } ?? false
-            if !isTheaterActive, !isNativePlayerPresented, !recentlyOpened {
+            if isValidVideo, !isTheaterActive, !isNativePlayerPresented, !recentlyOpened {
                 lastAutoOpenAt = now
                 activeVideoFrame = message.frameInfo
                 hasDetectedVideo = true
@@ -2023,7 +2307,10 @@ extension BrowserViewController: WKScriptMessageHandler {
 
     static func isCleanStreamURL(_ url: URL) -> Bool {
         let path = url.path.lowercased()
-        return path.hasSuffix(".m3u8") || path.hasSuffix(".mp4")
+        guard path.hasSuffix(".m3u8") || path.hasSuffix(".mp4") else {
+            return false
+        }
+        return !isAdStreamURL(url)
     }
 }
 

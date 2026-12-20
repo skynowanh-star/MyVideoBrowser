@@ -59,12 +59,135 @@ enum VideoBridgeScript {
         // Lower number wins; a worse source never overwrites a better link.
         var lastStreamPriority = 999;
         var reportedStreamURLs = {};
+        var lastPlayedVideo = null;
+        var lastPointerVideo = null;
+        var lastPointerAt = 0;
+        window.__kinoxLastPlayedVideo = null;
+
+        var adURLPattern = /(banner|ads|advert|promo|sponsor|popup|doubleclick|exoclick|gif|preview|short_ad|vast|vpaid)/i;
+        var adWordPattern = /(^|[^a-z0-9])(bet|88|club)([^a-z0-9]|$)/i;
+        function hasAdURLKeyword(url) {
+            return !!url && (adURLPattern.test(url) || adWordPattern.test(url));
+        }
+        function videoSource(video) {
+            return video ? (video.currentSrc || video.src || '') : '';
+        }
+        function visibleRatio(video) {
+            if (!video || !video.getBoundingClientRect) { return 0; }
+            var rect = video.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) { return 0; }
+            var visibleHeight = Math.min(rect.bottom, window.innerHeight) -
+                Math.max(rect.top, 0);
+            var visibleWidth = Math.min(rect.right, window.innerWidth) -
+                Math.max(rect.left, 0);
+            if (visibleHeight <= 0 || visibleWidth <= 0) { return 0; }
+            return Math.max(0, Math.min(1,
+                (visibleWidth * visibleHeight) / (rect.width * rect.height)));
+        }
+        function isLargeAudible(video, rect) {
+            return rect.width >= 220 && rect.height >= 130 &&
+                !video.muted && (video.volume || 0) > 0;
+        }
+        function isAdBannerVideo(video) {
+            if (!video || video.tagName !== 'VIDEO') { return true; }
+            var src = videoSource(video);
+            if (hasAdURLKeyword(src)) { return true; }
+            if (video.loop && video.muted) { return true; }
+            var rect = video.getBoundingClientRect ?
+                video.getBoundingClientRect() : { width: 0, height: 0 };
+            if (rect.width > 0 && rect.height > 0 &&
+                (rect.width < 220 || rect.height < 130 ||
+                 rect.width / rect.height > 3.2)) {
+                return true;
+            }
+            var duration = isFinite(video.duration) ? video.duration : 0;
+            if (duration > 0 && duration < 30) {
+                var videos = document.querySelectorAll('video');
+                var userPlayed = video === lastPlayedVideo ||
+                    video.__kinoxUserPlayed === true;
+                var soleLargeAudible = videos.length === 1 &&
+                    isLargeAudible(video, rect);
+                if (!(userPlayed && soleLargeAudible)) { return true; }
+            }
+            return false;
+        }
+        window.__kinoxIsAdBannerVideo = isAdBannerVideo;
+        function scoreVideo(video) {
+            if (isAdBannerVideo(video)) { return -10000; }
+            var ratio = visibleRatio(video);
+            var score = 0;
+            if (!video.paused && video.currentTime > 0 && ratio > 0.3) {
+                score += 200;
+            }
+            if (video === lastPlayedVideo && ratio > 0.2) { score += 150; }
+            if (ratio >= 0.5) { score += 100; }
+            if (/\.m3u8(\?|#|$)/i.test(videoSource(video))) { score += 60; }
+            var duration = isFinite(video.duration) ? video.duration : 0;
+            if (duration >= 120) { score += 40; }
+            else if (duration >= 30) { score += 20; }
+            if (ratio <= 0.05) { score -= 200; }
+            return score;
+        }
+        function validVideos() {
+            return Array.from(document.querySelectorAll('video'))
+                .filter(function (video) { return !isAdBannerVideo(video); });
+        }
+        function candidateInfos() {
+            return validVideos().map(function (video, index) {
+                var src = videoSource(video);
+                return {
+                    url: src ? absoluteURL(src) : '',
+                    title: video.getAttribute('aria-label') ||
+                        video.getAttribute('title') || document.title ||
+                        ('Video ' + (index + 1)),
+                    duration: isFinite(video.duration) ? video.duration : 0,
+                    currentTime: isFinite(video.currentTime) ?
+                        video.currentTime : 0,
+                    paused: !!video.paused,
+                    isHLS: /\.m3u8(\?|#|$)/i.test(src),
+                    isLastPlayed: video === lastPlayedVideo,
+                    visibleRatio: visibleRatio(video),
+                    score: scoreVideo(video)
+                };
+            }).filter(function (item) { return !!item.url; })
+              .sort(function (a, b) { return b.score - a.score; })
+              .slice(0, 12);
+        }
+        function bestVideo() {
+            var videos = validVideos();
+            if (!videos.length) { return null; }
+            videos.sort(function (a, b) {
+                var diff = scoreVideo(b) - scoreVideo(a);
+                if (diff !== 0) { return diff; }
+                if (a === lastPlayedVideo) { return -1; }
+                if (b === lastPlayedVideo) { return 1; }
+                return (b.currentTime || 0) - (a.currentTime || 0);
+            });
+            return videos[0];
+        }
+        window.__kinoxVideoCandidates = candidateInfos;
+        window.__kinoxBestVideoInfo = function () {
+            var video = bestVideo();
+            if (!video) { return null; }
+            var infos = candidateInfos();
+            return infos.length ? infos[0] : null;
+        };
+        document.addEventListener('pointerdown', function (event) {
+            var target = event.target;
+            var video = target && target.closest ?
+                target.closest('video') : null;
+            if (video) {
+                lastPointerVideo = video;
+                lastPointerAt = Date.now();
+            }
+        }, true);
 
         function isCleanStreamURL(url) {
             if (!url || typeof url !== 'string') { return false; }
             if (url.indexOf('blob:') === 0) { return false; }
             if (!/\.(m3u8|mp4)(\?|#|$)/i.test(url)) { return false; }
-            return !/(doubleclick|googlesyndication|google-analytics|googletagmanager|adservice|taboola|outbrain|prebid|\/ads?\/|analytics|favicon)/i.test(url);
+            if (hasAdURLKeyword(url)) { return false; }
+            return !/(googlesyndication|google-analytics|googletagmanager|adservice|taboola|outbrain|prebid|\/ads?\/|analytics|favicon)/i.test(url);
         }
 
         function absoluteURL(url) {
@@ -81,8 +204,8 @@ enum VideoBridgeScript {
             } catch (e) {}
         }
 
-        function basePayload(eventName, video) {
-            return {
+        function basePayload(eventName, video, extra) {
+            var payload = {
                 event: eventName,
                 currentTime: video && isFinite(video.currentTime) ? video.currentTime : 0,
                 duration: video && isFinite(video.duration) ? video.duration : 0,
@@ -94,8 +217,20 @@ enum VideoBridgeScript {
                 userAgent: navigator.userAgent || '',
                 frameURL: window.location.href,
                 frameOrigin: window.location.origin || '',
-                pageURL: window.location.href
+                pageURL: window.location.href,
+                isValidVideo: !!video && !isAdBannerVideo(video),
+                isLastPlayed: !!video && video === lastPlayedVideo,
+                score: video ? scoreVideo(video) : 0,
+                visibleRatio: video ? visibleRatio(video) : 0,
+                title: document.title || '',
+                candidates: candidateInfos()
             };
+            if (extra) {
+                Object.keys(extra).forEach(function (key) {
+                    payload[key] = extra[key];
+                });
+            }
+            return payload;
         }
 
         // Exposed for the theater sync timer / PiP / fill helpers below.
@@ -104,13 +239,17 @@ enum VideoBridgeScript {
         };
 
         function send(eventName, video) {
-            if (!video) { return; }
+            if (!video || isAdBannerVideo(video)) { return; }
             var src = video.currentSrc || video.src || '';
+            var extra = {};
             if (isCleanStreamURL(src)) {
                 lastStreamURL = absoluteURL(src);
                 lastStreamPriority = 1;
+                reportedStreamURLs[lastStreamURL] = true;
+                extra.streamURL = lastStreamURL;
+                extra.streamPriority = 1;
             }
-            post(basePayload(eventName, video));
+            post(basePayload(eventName, video, extra));
         }
 
         function reportStream(rawURL, priority) {
@@ -118,12 +257,24 @@ enum VideoBridgeScript {
             var url = absoluteURL(rawURL);
             if (!isCleanStreamURL(url)) { return; }
             var level = priority || 2;
-            if (lastStreamURL && level > lastStreamPriority) { return; }
-            if (reportedStreamURLs[url] && url === lastStreamURL) { return; }
+            if (reportedStreamURLs[url]) { return; }
             reportedStreamURLs[url] = true;
-            lastStreamURL = url;
-            lastStreamPriority = level;
-            post(basePayload('streamDetected', activeVideo));
+            // Keep every distinct source for the picker. Only promote
+            // this URL to the legacy single-stream slot when it is at
+            // least as trustworthy, so a stray short .mp4 can never
+            // overwrite the main .m3u8 in Swift's fallback state.
+            if (!lastStreamURL || level <= lastStreamPriority ||
+                (/\.m3u8(\?|#|$)/i.test(url) &&
+                 !/\.m3u8(\?|#|$)/i.test(lastStreamURL))) {
+                lastStreamURL = url;
+                lastStreamPriority = level;
+            }
+            var owner = bestVideo() || activeVideo;
+            post(basePayload('streamDetected', owner, {
+                streamURL: url,
+                streamPriority: level,
+                isValidVideo: !!owner && !isAdBannerVideo(owner)
+            }));
         }
 
         // --- Stream sniffing: hook XHR + fetch in every frame. Player
@@ -177,6 +328,7 @@ enum VideoBridgeScript {
         // loops/duplicates while its own player is already open.
         function reportFullscreenRequested() {
             var video = currentVideoSafe();
+            if (!video || isAdBannerVideo(video)) { return; }
             post(basePayload('fullscreenRequested', video));
         }
         function currentVideoSafe() {
@@ -194,12 +346,15 @@ enum VideoBridgeScript {
             video.__videoBridgeAttached = true;
             ['play', 'pause', 'ratechange', 'ended', 'loadedmetadata', 'seeked'].forEach(function (name) {
                 video.addEventListener(name, function () {
+                    if (name === 'play') { markPlayed(video); }
+                    if (isAdBannerVideo(video)) { return; }
                     activeVideo = video;
                     window.__activeVideo = video;
                     send(name, video);
                 });
             });
             video.addEventListener('timeupdate', function () {
+                if (isAdBannerVideo(video)) { return; }
                 activeVideo = video;
                 window.__activeVideo = video;
                 var now = Date.now();
@@ -208,7 +363,23 @@ enum VideoBridgeScript {
                     send('timeupdate', video);
                 }
             });
-            send('videoDetected', video);
+            if (!isAdBannerVideo(video)) {
+                send('videoDetected', video);
+            }
+        }
+
+        function markPlayed(video) {
+            if (!video || video.tagName !== 'VIDEO') { return; }
+            if (lastPointerVideo === video &&
+                Date.now() - lastPointerAt < 3000) {
+                video.__kinoxUserPlayed = true;
+            }
+            if (!isAdBannerVideo(video)) {
+                lastPlayedVideo = video;
+                window.__kinoxLastPlayedVideo = video;
+                activeVideo = video;
+                window.__activeVideo = video;
+            }
         }
 
         function prepare(video) {
@@ -228,9 +399,11 @@ enum VideoBridgeScript {
         document.addEventListener('play', function (event) {
             var target = event.target;
             if (target && target.tagName === 'VIDEO') {
+                prepare(target);
+                markPlayed(target);
+                if (isAdBannerVideo(target)) { return; }
                 activeVideo = target;
                 window.__activeVideo = target;
-                prepare(target);
                 if (theaterEnabled) {
                     target.controls = false;
                     target.removeAttribute('controls');
@@ -238,6 +411,23 @@ enum VideoBridgeScript {
                 send('play', target);
             }
         }, true);
+
+        // Refresh candidate scores while scrolling multi-video pages so
+        // Swift's picker / floating button always target the visible
+        // clip, not the first <video> in DOM order.
+        var lastCandidateSignature = '';
+        setInterval(function () {
+            var infos = candidateInfos();
+            var signature = infos.map(function (item) {
+                return item.url + ':' + item.score + ':' +
+                    (item.isLastPlayed ? 1 : 0) + ':' +
+                    (item.paused ? 1 : 0);
+            }).join('|');
+            if (signature && signature !== lastCandidateSignature) {
+                lastCandidateSignature = signature;
+                post(basePayload('candidates', bestVideo()));
+            }
+        }, 2000);
 
         if (document.readyState === 'loading') {
             document.addEventListener('DOMContentLoaded', scanVideos);
@@ -252,14 +442,12 @@ enum VideoBridgeScript {
         } catch (e) {}
 
         function currentVideo() {
-            if (activeVideo && document.contains(activeVideo)) {
+            if (theaterEnabled && activeVideo &&
+                document.contains(activeVideo) &&
+                !isAdBannerVideo(activeVideo)) {
                 return activeVideo;
             }
-            var videos = document.querySelectorAll('video');
-            for (var i = 0; i < videos.length; i++) {
-                if (!videos[i].paused) { return videos[i]; }
-            }
-            return videos.length > 0 ? videos[0] : null;
+            return bestVideo();
         }
 
         function clampTime(video, seconds) {
@@ -308,8 +496,8 @@ enum VideoBridgeScript {
                 // Re-resolve the video every tick: web players often
                 // swap the <video> element after seek/resume, and a
                 // captured stale element freezes the native time UI.
-                var current = window.__activeVideo ||
-                    document.querySelector('video');
+                var current = theaterEnabled ? currentVideo() :
+                    (bestVideo() || currentVideo());
                 if (current) {
                     window.__activeVideo = current;
                     activeVideo = current;
@@ -321,7 +509,7 @@ enum VideoBridgeScript {
         };
 
         window.__myBrowserEnterVideoTheater = function () {
-            var v = window.__activeVideo || document.querySelector('video');
+            var v = currentVideo();
             if (!v || window.__myVideoTheater) { return; }
             activeVideo = v;
             window.__activeVideo = v;
@@ -383,14 +571,14 @@ enum VideoBridgeScript {
         };
 
         window.__myBrowserSetFill = function (isFill) {
-            var v = window.__activeVideo || document.querySelector('video');
+            var v = currentVideo();
             if (v) {
                 v.style.setProperty('object-fit', isFill ? 'cover' : 'contain', 'important');
             }
         };
 
         window.__myBrowserEnterPiP = function () {
-            var v = window.__activeVideo || document.querySelector('video');
+            var v = currentVideo();
             if (v && v.webkitSupportsPresentationMode &&
                 v.webkitSupportsPresentationMode('picture-in-picture')) {
                 v.webkitSetPresentationMode('picture-in-picture');
@@ -653,8 +841,7 @@ enum VideoBridgeScript {
             // Resume from history: seek (seconds < 0 = keep position)
             // then play; if unmuted autoplay is blocked, retry muted.
             resumeAt: function (seconds) {
-                var v = window.__activeVideo ||
-                    document.querySelector('video') || currentVideo();
+                var v = currentVideo();
                 if (!v) { return; }
                 activeVideo = v;
                 window.__activeVideo = v;
@@ -702,6 +889,21 @@ enum VideoBridgeScript {
                 send('ratechange', video);
             },
             enterTheaterMode: enterVideoTheater,
+            selectVideo: function (url) {
+                var videos = validVideos();
+                for (var i = 0; i < videos.length; i++) {
+                    var src = videoSource(videos[i]);
+                    if (src && absoluteURL(src) === url) {
+                        lastPlayedVideo = videos[i];
+                        window.__kinoxLastPlayedVideo = videos[i];
+                        activeVideo = videos[i];
+                        window.__activeVideo = videos[i];
+                        send('videoDetected', videos[i]);
+                        return true;
+                    }
+                }
+                return false;
+            },
             setLoop: function (isLooping) {
                 var video = currentVideo();
                 if (video) { video.loop = !!isLooping; }

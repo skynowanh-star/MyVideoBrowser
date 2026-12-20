@@ -522,7 +522,7 @@ class MainActivity : AppCompatActivity() {
                 val lower = url.lowercase()
                 val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
                     !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url) &&
-                    !Regex("\.(png|jpe?g|gif|webp|svg|ico)(\?|$)").containsMatchIn(lower)
+                    !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower)
                 if (isStream) {
                     val headers = HashMap<String, String>()
                     request?.requestHeaders?.let { headers.putAll(it) }

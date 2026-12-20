@@ -47,8 +47,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var urlField: EditText
     private lateinit var progress: ProgressBar
     private lateinit var floatingBtn: Button
-    private lateinit var pinBtn: Button
-    private lateinit var reloadBtn: Button
+    private lateinit var pinBtn: ImageButton
+    private lateinit var reloadBtn: ImageButton
     private lateinit var addressPill: LinearLayout
     private lateinit var bypassDot: View
     private lateinit var incognitoIcon: ImageView
@@ -105,7 +105,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
         buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay()
         setContentView(root)
-        applyTheme(); layoutBars()
+        applyTheme(); layoutBars(); syncAddressChrome()
         home.visibility = View.VISIBLE; webView.visibility = View.GONE
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -113,7 +113,7 @@ class MainActivity : AppCompatActivity() {
                 WatchHistoryManager.load(); SpeedDialManager.load(); DownloadManager.init(this@MainActivity)
                 if (BypassManager.mode != BypassMode.OFF) BypassManager.apply()
             } catch (e: Exception) { }
-            withContext(Dispatchers.Main) { buildHome(); updateShield() }
+            withContext(Dispatchers.Main) { buildHome(); updateShield(); syncAddressChrome() }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
@@ -310,7 +310,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE; contentDescription = "Ẩn danh"
         }
         pill.addView(incognitoIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(6) })
-        pill.addView(label("🔍", 15f, Theme.sub(this)))
+        pill.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm" }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) })
         urlField = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
             setTextColor(Theme.text(this@MainActivity)); background = null; textSize = 15f
@@ -325,11 +325,11 @@ class MainActivity : AppCompatActivity() {
             setOnFocusChangeListener { _, has -> if (!has) suggestBox.visibility = View.GONE }
         }
         pill.addView(urlField, LinearLayout.LayoutParams(0, dp(42), 1f))
-        pinBtn = Button(this).apply { text = "📌"; background = null; setOnClickListener { togglePin() } }
-        pill.addView(pinBtn)
-        reloadBtn = Button(this).apply { text = "↻"; background = null; setTextColor(Theme.text(this@MainActivity))
+        pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
+        pill.addView(pinBtn, LinearLayout.LayoutParams(dp(40), dp(42)))
+        reloadBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_reload); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Tải lại"; setPadding(dp(8), dp(8), dp(8), dp(8))
             setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } }
-        pill.addView(reloadBtn)
+        pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(40), dp(42)))
         addressBar.addView(pill, LinearLayout.LayoutParams(-1, dp(42)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE }
@@ -579,7 +579,11 @@ class MainActivity : AppCompatActivity() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(Theme.bgTop(this), Theme.bgBottom(this)))
         root.background = grad; home.background = grad
-        window.statusBarColor = Color.TRANSPARENT; window.navigationBarColor = Theme.bg(this)
+        window.statusBarColor = Theme.bgTop(this); window.navigationBarColor = Theme.bg(this)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !Theme.dark(this@MainActivity)
+            isAppearanceLightNavigationBars = !Theme.dark(this@MainActivity)
+        }
         updateShield()
     }
     private fun updateShield() {
@@ -650,11 +654,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(32), dp(20), dp(24)); gravity = Gravity.CENTER_HORIZONTAL }
         col.addView(android.widget.ImageView(this).apply {
             setImageResource(R.drawable.ic_kinox_logo)
-            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { bottomMargin = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { bottomMargin = dp(8); gravity = Gravity.CENTER_HORIZONTAL }
         })
-        col.addView(label("KinoX", 28f, Theme.text(this), true))
+        col.addView(label("KinoX", 28f, Theme.text(this), true).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(-1, -2) })
         col.addView(label("Trình duyệt xem phim không quảng cáo", 12f, Theme.sub(this)).apply {
-            setPadding(0, dp(4), 0, dp(28)) })
+            gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(28)); layoutParams = LinearLayout.LayoutParams(-1, -2) })
         val grid = GridLayout(this).apply { columnCount = 4 }
         for (item in SpeedDialManager.all()) grid.addView(speedCell(item.title, item.url) { navigate(item.url) }
             .apply { setOnLongClickListener { editSpeed(item); true } })
@@ -664,7 +668,7 @@ class MainActivity : AppCompatActivity() {
             val card = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = glass(dp(16).toFloat(), Theme.card(this@MainActivity)); setPadding(dp(16), dp(12), dp(16), dp(12))
                 setOnClickListener { openHistoryUrl(Prefs.lastUrl) } }
-            card.addView(label("🕘  ", 18f, Theme.accent(this)))
+            card.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_history); setColorFilter(Theme.accent(this@MainActivity)) }, LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(12) })
             val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             texts.addView(label("Lần duyệt web trước", 15f, Theme.text(this), true))
             texts.addView(label(Prefs.lastUrl.removePrefix("https://").take(48), 12f, Theme.accent(this)))
@@ -691,7 +695,7 @@ class MainActivity : AppCompatActivity() {
             }
             col.addView(HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false })
         }
-        home.removeAllViews(); home.addView(col)
+        home.removeAllViews(); home.addView(col, FrameLayout.LayoutParams(-1, -2))
     }
     private fun speedCell(title: String, url: String, click: () -> Unit): LinearLayout {
         val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
@@ -747,7 +751,7 @@ class MainActivity : AppCompatActivity() {
     private fun togglePin() {
         val url = webView.url ?: return
         val pinned = SpeedDialManager.toggle(webView.title ?: "", url)
-        pinBtn.text = if (pinned) "📍" else "📌"; toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
+        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Theme.sub(this)); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
     }
 
     // ---------- Navigation ----------
@@ -1457,7 +1461,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isIncognitoActive()) {
                     Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
                 }
-                pinBtn.text = if (SpeedDialManager.contains(url)) "📍" else "📌"
+                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Theme.sub(this@MainActivity))
                 scanNextEpisode()
             }
             syncAddressChrome()

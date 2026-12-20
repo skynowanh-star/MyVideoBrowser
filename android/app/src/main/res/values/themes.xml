@@ -2,7 +2,8 @@
 <resources>
     <style name="Theme.KinoX" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="android:windowBackground">#F8FAFC</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:statusBarColor">#131B2E</item>
+        <item name="android:windowLightStatusBar">false</item>
         <item name="android:navigationBarColor">#F8FAFC</item>
     </style>
 </resources>

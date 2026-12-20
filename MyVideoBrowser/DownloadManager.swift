@@ -547,7 +547,7 @@ extension DownloadManager: URLSessionDownloadDelegate, AVAssetDownloadDelegate {
         let expected = CMTimeGetSeconds(timeRangeExpectedToLoad.duration)
         guard expected.isFinite, expected > 0 else { return }
         let loaded = loadedTimeRanges.reduce(0.0) { sum, value in
-            let seconds = CMTimeGetSeconds(value.cmTimeRangeValue.duration)
+            let seconds = CMTimeGetSeconds(value.timeRangeValue.duration)
             return sum + (seconds.isFinite ? max(0, seconds) : 0)
         }
         let fraction = loaded / expected

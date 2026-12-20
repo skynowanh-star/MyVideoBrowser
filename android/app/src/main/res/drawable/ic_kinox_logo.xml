@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Logo Home KinoX: nền tối bo góc + 2 lớp play trắng/kính mờ -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M14,4h80a10,10 0,0 1,10 10v80a10,10 0,0 1,-10 10H14A10,10 0,0 1,4 94V14A10,10 0,0 1,14 4z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="0" android:startY="0" android:endX="108" android:endY="108" android:type="linear">
+                <item android:offset="0" android:color="#2A3648" />
+                <item android:offset="1" android:color="#0B0F17" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <group android:scaleX="0.82" android:scaleY="0.82" android:translateX="10" android:translateY="10">
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M46,35 Q46,27.5 53.5,31 L80,47.5 Q87,54 80,60.5 L53.5,77 Q46,80.5 46,73 Z" />
+        <path android:pathData="M33,35 Q33,27.5 40.5,31 L67,47.5 Q74,54 67,60.5 L40.5,77 Q33,80.5 33,73 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="33" android:startY="54" android:endX="74" android:endY="54" android:type="linear">
+                    <item android:offset="0" android:color="#8CA3B8C4" />
+                    <item android:offset="0.55" android:color="#D9FFFFFF" />
+                    <item android:offset="1" android:color="#F2FFFFFF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

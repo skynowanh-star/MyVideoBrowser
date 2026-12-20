@@ -197,7 +197,9 @@ class MainActivity : AppCompatActivity() {
     }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
-            text = "▶ Trình phát"; setTextColor(Color.WHITE); textSize = 14f
+            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 14f
+            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
+            compoundDrawablePadding = dp(6)
             background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
                 setColor(Color.argb(160, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
             visibility = View.GONE; setOnClickListener { openPlayer() }
@@ -212,6 +214,7 @@ class MainActivity : AppCompatActivity() {
             onSeekTo = { theaterCmd("seekto", it) }
             onSeekBy = { theaterCmd("seekby", it) }
             onRate = { theaterCmd("rate", it.toDouble()) }
+            onAspect = { fill -> theaterCmd("aspect", if (fill) 1.0 else 0.0) }
             onBrightness = { delta ->
                 val attrs = window.attributes
                 val cur = if (attrs.screenBrightness < 0f) 0.5f else attrs.screenBrightness
@@ -322,6 +325,10 @@ class MainActivity : AppCompatActivity() {
     private fun buildHome() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(32), dp(20), dp(24)); gravity = Gravity.CENTER_HORIZONTAL }
+        col.addView(android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_kinox_logo)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { bottomMargin = dp(8) }
+        })
         col.addView(label("KinoX", 28f, Theme.text(this), true))
         col.addView(label("Trình duyệt xem phim không quảng cáo", 12f, Theme.sub(this)).apply {
             setPadding(0, dp(4), 0, dp(28)) })
@@ -576,11 +583,15 @@ class MainActivity : AppCompatActivity() {
     }
     private fun theaterWebJs(startAt: Double): String = """
         (function(){
-          var CSS='.jw-controls,.vjs-control-bar,.plyr__controls,.art-bottom,.art-controls,.dplayer-controller,'+
-            'video::-webkit-media-controls{display:none!important}'+
-            'body,html{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
+          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,ytm-pivot-bar-renderer,'+
+            '.player-controls-content,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,'+
+            '.ytp-gradient-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.plyr__controls,'+
+            '.art-bottom,.art-controls,.dplayer-controller,video::-webkit-media-controls'+
+            '{display:none!important;opacity:0!important;pointer-events:none!important}'+
+            'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
             'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
-            'object-fit:contain!important;background:#000!important}';
+            'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;'+
+            'background:#000!important;object-fit:var(--kinox-fit,contain)!important}';
           function hideControls(){
             try{
               if(!document.getElementById('kinox-theater-style')){
@@ -614,6 +625,7 @@ class MainActivity : AppCompatActivity() {
               else if(type==='seekto'){v.currentTime=Math.min((v.duration||val)-1,Math.max(0,val));}
               else if(type==='seekby'){v.currentTime=Math.min((v.duration||1e9)-1,Math.max(0,(v.currentTime||0)+val));}
               else if(type==='rate'){v.playbackRate=val;}
+              else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}
               report(v);
             }catch(e){}
           };
@@ -636,8 +648,15 @@ class MainActivity : AppCompatActivity() {
     }
     private fun theaterJs(startAt: Double): String = """
         (function(){
-          var CSS='.jw-controls,.vjs-control-bar,.plyr__controls,.art-bottom,.art-controls,'+
-            'video::-webkit-media-controls{display:none!important}';
+          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,ytm-pivot-bar-renderer,'+
+            '.player-controls-content,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,'+
+            '.ytp-gradient-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.plyr__controls,'+
+            '.art-bottom,.art-controls,.dplayer-controller,video::-webkit-media-controls'+
+            '{display:none!important;opacity:0!important;pointer-events:none!important}'+
+            'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
+            'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
+            'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;'+
+            'background:#000!important;object-fit:var(--kinox-fit,contain)!important}';
           function hideControls(doc){
             try{
               if(!doc.getElementById('kinox-theater-style')){
@@ -677,7 +696,7 @@ class MainActivity : AppCompatActivity() {
             if(el.dataset.kinoxOldCss===undefined)el.dataset.kinoxOldCss=el.style.cssText||'';
             window.__kinoxTheaterEl=el;
             el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;'+
-              'height:100vh!important;z-index:2147483647!important;background:#000!important;object-fit:contain!important;';
+              'height:100vh!important;z-index:2147483647!important;background:#000!important;';
           }
           hideControls(document);
           if(v){armVideo(v,document);}
@@ -699,6 +718,8 @@ class MainActivity : AppCompatActivity() {
                 else if(type==='seekto'){vid.currentTime=Math.min((vid.duration||val)-1,Math.max(0,val));}
                 else if(type==='seekby'){vid.currentTime=Math.min((vid.duration||1e9)-1,Math.max(0,(vid.currentTime||0)+val));}
                 else if(type==='rate'){vid.playbackRate=val;}
+                else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');
+                  try{vid.ownerDocument.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}catch(e){}}
                 report(vid);
               }catch(e){}
               return;
@@ -726,6 +747,7 @@ class MainActivity : AppCompatActivity() {
             "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);" +
             "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}" +
             "var st=document.getElementById('kinox-theater-style');if(st)st.remove();" +
+            "document.documentElement.style.removeProperty('--kinox-fit');" +
             "var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';" +
             "delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
         if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))

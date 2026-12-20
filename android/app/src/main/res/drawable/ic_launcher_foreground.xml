@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Logo KinoX mới: play trắng đặc sau + play kính mờ trước, vector hóa từ ảnh Phúc gửi -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Lớp Play sau màu trắng đặc -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M48,37 L74,54 L48,71 Z" />
-    <!-- Lớp Play trước kính mờ xếp chồng -->
-    <path
-        android:fillColor="#99CBD5E1"
-        android:pathData="M37,37 L63,54 L37,71 Z" />
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M46,35 Q46,27.5 53.5,31 L80,47.5 Q87,54 80,60.5 L53.5,77 Q46,80.5 46,73 Z" />
+    <path android:pathData="M33,35 Q33,27.5 40.5,31 L67,47.5 Q74,54 67,60.5 L40.5,77 Q33,80.5 33,73 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="33" android:startY="54" android:endX="74" android:endY="54" android:type="linear">
+                <item android:offset="0" android:color="#8CA3B8C4" />
+                <item android:offset="0.55" android:color="#D9FFFFFF" />
+                <item android:offset="1" android:color="#F2FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

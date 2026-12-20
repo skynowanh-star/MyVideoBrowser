@@ -25,8 +25,15 @@ object Prefs {
     var addressBottom: Boolean get() = sp.getString("pref_address_bar_pos", "top") == "bottom"; set(v) = sp.edit().putString("pref_address_bar_pos", if (v) "bottom" else "top").apply()
     var theme: String get() = sp.getString("pref_app_theme", "dark") ?: "dark"; set(v) = sp.edit().putString("pref_app_theme", v).apply()
     var introSkip: Int get() = sp.getInt("pref_intro_skip_seconds", 90); set(v) = sp.edit().putInt("pref_intro_skip_seconds", v).apply()
-    var seekInterval: Int get() = sp.getInt("pref_seek_interval", 10).takeIf { it > 0 } ?: 10; set(v) = sp.edit().putInt("pref_seek_interval", v).apply()
-    var longPressSpeed: Float get() = sp.getFloat("pref_long_press_speed", 2f).takeIf { it > 0 } ?: 2f; set(v) = sp.edit().putFloat("pref_long_press_speed", v).apply()
+    var seekInterval: Int get() = seekSeconds; set(v) { seekSeconds = v }
+    var seekSeconds: Int
+        get() = sp.getInt("pref_seek_seconds", sp.getInt("pref_seek_interval", 10)).takeIf { it > 0 } ?: 10
+        set(v) = sp.edit().putInt("pref_seek_seconds", v).apply()
+    var longPressSpeed: Float get() = holdSpeed; set(v) { holdSpeed = v }
+    var holdSpeed: Float
+        get() = sp.getFloat("pref_hold_speed", sp.getFloat("pref_long_press_speed", 2f)).takeIf { it > 0 } ?: 2f
+        set(v) = sp.edit().putFloat("pref_hold_speed", v).apply()
+    var swipeGestures: Boolean get() = sp.getBoolean("pref_swipe_gestures", true); set(v) = sp.edit().putBoolean("pref_swipe_gestures", v).apply()
     var lastUrl: String get() = sp.getString("last_visited_url", "") ?: ""; set(v) = sp.edit().putString("last_visited_url", v).apply()
     var lastTitle: String get() = sp.getString("last_visited_title", "") ?: ""; set(v) = sp.edit().putString("last_visited_title", v).apply()
 }

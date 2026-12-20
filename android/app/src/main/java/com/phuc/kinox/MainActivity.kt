@@ -215,6 +215,15 @@ class MainActivity : AppCompatActivity() {
             onSeekBy = { theaterCmd("seekby", it) }
             onRate = { theaterCmd("rate", it.toDouble()) }
             onAspect = { fill -> theaterCmd("aspect", if (fill) 1.0 else 0.0) }
+            onPauseRequest = { theaterCmd("pause", 0.0) }
+            onRepeat = { loop -> theaterCmd("loop", if (loop) 1.0 else 0.0) }
+            onPip = { enterTheaterPip() }
+            onRotate = {
+                requestedOrientation =
+                    if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
             onBrightness = { delta ->
                 val attrs = window.attributes
                 val cur = if (attrs.screenBrightness < 0f) 0.5f else attrs.screenBrightness
@@ -245,6 +254,19 @@ class MainActivity : AppCompatActivity() {
         val target = theaterWebView ?: webView
         target.evaluateJavascript(
             "if(window.__kinoxCmd)window.__kinoxCmd('$type',$value);", null)
+    }
+    private fun enterTheaterPip() {
+        try {
+            enterPictureInPictureMode(android.app.PictureInPictureParams.Builder()
+                .setAspectRatio(android.util.Rational(16, 9)).build())
+        } catch (e: Exception) { toast("Thiết bị không hỗ trợ PiP") }
+    }
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean,
+                                               newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (::theaterOverlay.isInitialized)
+            theaterOverlay.visibility = if (isInPictureInPictureMode) View.GONE
+                else if (theater) View.VISIBLE else View.GONE
     }
     private fun enterFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -625,6 +647,8 @@ class MainActivity : AppCompatActivity() {
               else if(type==='seekto'){v.currentTime=Math.min((v.duration||val)-1,Math.max(0,val));}
               else if(type==='seekby'){v.currentTime=Math.min((v.duration||1e9)-1,Math.max(0,(v.currentTime||0)+val));}
               else if(type==='rate'){v.playbackRate=val;}
+              else if(type==='pause'){v.pause();}
+              else if(type==='loop'){v.loop=!!val;}
               else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}
               report(v);
             }catch(e){}
@@ -718,6 +742,8 @@ class MainActivity : AppCompatActivity() {
                 else if(type==='seekto'){vid.currentTime=Math.min((vid.duration||val)-1,Math.max(0,val));}
                 else if(type==='seekby'){vid.currentTime=Math.min((vid.duration||1e9)-1,Math.max(0,(vid.currentTime||0)+val));}
                 else if(type==='rate'){vid.playbackRate=val;}
+                else if(type==='pause'){vid.pause();}
+                else if(type==='loop'){vid.loop=!!val;}
                 else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');
                   try{vid.ownerDocument.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}catch(e){}}
                 report(vid);
@@ -744,7 +770,7 @@ class MainActivity : AppCompatActivity() {
         exitFullscreen()
         layoutBars()
         if (!hadTheaterWebView) webView.evaluateJavascript(
-            "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);" +
+            "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);window.__kinoxCmd('loop',0);" +
             "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}" +
             "var st=document.getElementById('kinox-theater-style');if(st)st.remove();" +
             "document.documentElement.style.removeProperty('--kinox-fit');" +

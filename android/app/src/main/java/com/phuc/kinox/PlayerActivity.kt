@@ -155,7 +155,19 @@ class PlayerActivity : AppCompatActivity() {
                 audio.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
                 if (max > 0) next.toFloat() / max else 0f
             }
-            onAuxButton = { showMenu() }
+            onPauseRequest = { player.pause(); saveHistory() }
+            onRepeat = { loop ->
+                looping = loop
+                player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            }
+            onPip = { enterPipSafely() }
+            onRotate = {
+                requestedOrientation =
+                    if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            onWebButton = { showHud("ExoPlayer không có nút web") }
         }
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         overlay.show(pageTitle, Prefs.introSkip)

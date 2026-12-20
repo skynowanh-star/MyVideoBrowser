@@ -389,20 +389,20 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
             background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat(); setColor(Color.parseColor("#EB131822"))
+                cornerRadius = dp(24).toFloat(); setColor(Color.parseColor("#EB131822"))
                 setStroke((0.75f * resources.displayMetrics.density).toInt().coerceAtLeast(1),
                     Color.parseColor("#33FFFFFF")) } }
         lateinit var popup: PopupWindow
         fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(14))
                 isClickable = true
                 background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.TRANSPARENT) }
                 setOnClickListener { popup.dismiss(); click() } }
             r.addView(ImageView(this).apply { setImageResource(icon); setColorFilter(Color.WHITE) },
                 LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(12) })
             val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(label(title, 15f, Color.WHITE))
+            texts.addView(label(title, 16f, Color.WHITE))
             if (subtitle != null) texts.addView(label(subtitle, 11f, Color.parseColor("#99FFFFFF")))
             r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
             if (tick) r.addView(ImageView(this).apply {
@@ -420,13 +420,14 @@ class MainActivity : AppCompatActivity() {
         row(R.drawable.ic_menu_download, "Phim đã tải") {
             startActivity(Intent(this, DownloadsActivity::class.java)) }
         row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
-        popup = PopupWindow(col, dp(230), LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
+        val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
+        popup = PopupWindow(col, menuWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
             isFocusable = true; isOutsideTouchable = true; elevation = 24f
             setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
         }
-        col.measure(View.MeasureSpec.makeMeasureSpec(dp(230), View.MeasureSpec.EXACTLY),
+        col.measure(View.MeasureSpec.makeMeasureSpec(menuWidth, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
-        val xOff = btnMoreMenu.width - dp(230)
+        val xOff = btnMoreMenu.width - menuWidth + dp(24)
         val yOff = -(col.measuredHeight + btnMoreMenu.height + dp(8))
         popup.showAsDropDown(btnMoreMenu, xOff, yOff)
     }

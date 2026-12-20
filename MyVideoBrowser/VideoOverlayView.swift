@@ -13,12 +13,19 @@ protocol VideoOverlayViewDelegate: AnyObject {
     func overlayDidTapPiP(_ overlay: VideoOverlayView)
     func overlay(_ overlay: VideoOverlayView, didToggleFill isFill: Bool)
     func overlaySleepTimerDidFire(_ overlay: VideoOverlayView)
+    /// Optional (default empty): forwarded from the "Tập sau" pill.
+    func overlayDidTapNextEpisode(_ overlay: VideoOverlayView)
+    /// Optional (default empty): forwarded from the ⋯ menu
+    /// "Tải phim về máy" row.
+    func overlayDidTapDownload(_ overlay: VideoOverlayView)
 }
 
 extension VideoOverlayViewDelegate {
     func overlay(_ overlay: VideoOverlayView, didSetTemporaryRate rate: Double) {}
     func overlay(_ overlay: VideoOverlayView, didToggleLoop isLooping: Bool) {}
     func overlay(_ overlay: VideoOverlayView, didToggleGestures enabled: Bool) {}
+    func overlayDidTapNextEpisode(_ overlay: VideoOverlayView) {}
+    func overlayDidTapDownload(_ overlay: VideoOverlayView) {}
 }
 
 /// Native control layer shown above the web video in Theater mode.
@@ -58,6 +65,14 @@ final class VideoOverlayView: UIView {
 
     func setTitle(_ title: String?) {
         controlsView.setTitle(title)
+    }
+
+    func setNextEpisodeVisible(_ visible: Bool) {
+        controlsView.setNextEpisodeVisible(visible)
+    }
+
+    func setDownloadVisible(_ visible: Bool) {
+        controlsView.setDownloadVisible(visible)
     }
 
     func show() {
@@ -134,5 +149,13 @@ extension VideoOverlayView: PlayerControlsViewDelegate {
 
     func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView) {
         delegate?.overlaySleepTimerDidFire(self)
+    }
+
+    func playerControlsDidTapNextEpisode(_ controls: PlayerControlsView) {
+        delegate?.overlayDidTapNextEpisode(self)
+    }
+
+    func playerControlsDidTapDownload(_ controls: PlayerControlsView) {
+        delegate?.overlayDidTapDownload(self)
     }
 }

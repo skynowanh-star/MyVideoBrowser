@@ -25,13 +25,18 @@ final class BrowserSettingsViewController: UIViewController {
     var onClearData: ((String, Date?) -> Void)?
     var onHuntFreeProxy: (() -> Void)?
     var onAdBlockChange: ((Bool) -> Void)?
+    var onForceDarkChange: ((Bool) -> Void)?
+    var onDesktopChange: ((Bool) -> Void)?
 
     private let scrollView = UIScrollView()
     private let stack = UIStackView()
 
     private let themeSegment = UISegmentedControl(items: ["Tối", "Sáng", "Hệ thống"])
     private let positionSegment = UISegmentedControl(items: ["Mép trên", "Mép dưới"])
+    private let forceDarkSwitch = UISwitch()
     private let adBlockSwitch = UISwitch()
+    private let desktopSwitch = UISwitch()
+    private let faceIDLockSwitch = UISwitch()
     private let introSegment = UISegmentedControl(items: ["60s", "85s", "90s", "120s"])
     private let bypassSegment = UISegmentedControl(items: ["Tắt", "DPI", "Proxy Free", "Nhập tay"])
     private let autoFallbackSwitch = UISwitch()
@@ -105,6 +110,8 @@ final class BrowserSettingsViewController: UIViewController {
         themeSegment.addTarget(self, action: #selector(themeChanged), for: .valueChanged)
         styleSegment(positionSegment)
         positionSegment.addTarget(self, action: #selector(positionChanged), for: .valueChanged)
+        forceDarkSwitch.onTintColor = ThemeManager.accent
+        forceDarkSwitch.addTarget(self, action: #selector(forceDarkChanged), for: .valueChanged)
         addCard(title: "GIAO DIỆN", rows: [
             makeRow(
                 icon: "paintbrush.fill",
@@ -117,6 +124,12 @@ final class BrowserSettingsViewController: UIViewController {
                 color: UIColor(red: 59 / 255, green: 130 / 255, blue: 246 / 255, alpha: 1),
                 label: "Thanh địa chỉ",
                 control: positionSegment
+            ),
+            makeRow(
+                icon: "moon.fill",
+                color: UIColor(red: 99 / 255, green: 102 / 255, blue: 241 / 255, alpha: 1),
+                label: "Ép nền tối cho web",
+                control: forceDarkSwitch
             )
         ])
     }
@@ -126,6 +139,8 @@ final class BrowserSettingsViewController: UIViewController {
         adBlockSwitch.addTarget(self, action: #selector(adBlockChanged), for: .valueChanged)
         styleSegment(introSegment)
         introSegment.addTarget(self, action: #selector(introChanged), for: .valueChanged)
+        desktopSwitch.onTintColor = ThemeManager.accent
+        desktopSwitch.addTarget(self, action: #selector(desktopChanged), for: .valueChanged)
         addCard(title: "TRẢI NGHIỆM XEM", rows: [
             makeRow(
                 icon: "hand.raised.fill",
@@ -138,6 +153,12 @@ final class BrowserSettingsViewController: UIViewController {
                 color: UIColor(red: 34 / 255, green: 197 / 255, blue: 94 / 255, alpha: 1),
                 label: "Nhảy Intro",
                 control: introSegment
+            ),
+            makeRow(
+                icon: "desktopcomputer",
+                color: UIColor(red: 20 / 255, green: 184 / 255, blue: 166 / 255, alpha: 1),
+                label: "Chế độ Máy tính",
+                control: desktopSwitch
             )
         ])
     }
@@ -269,7 +290,17 @@ final class BrowserSettingsViewController: UIViewController {
             content.trailingAnchor.constraint(equalTo: clearRow.trailingAnchor),
             content.bottomAnchor.constraint(equalTo: clearRow.bottomAnchor)
         ])
-        addCard(title: "QUYỀN RIÊNG TƯ & DỮ LIỆU", rows: [clearRow])
+        faceIDLockSwitch.onTintColor = ThemeManager.accent
+        faceIDLockSwitch.addTarget(self, action: #selector(faceIDLockChanged), for: .valueChanged)
+        addCard(title: "QUYỀN RIÊNG TƯ & DỮ LIỆU", rows: [
+            makeRow(
+                icon: "faceid",
+                color: UIColor(red: 16 / 255, green: 185 / 255, blue: 129 / 255, alpha: 1),
+                label: "Khóa Face ID",
+                control: faceIDLockSwitch
+            ),
+            clearRow
+        ])
     }
 
     // MARK: - Row / card builders
@@ -441,7 +472,10 @@ final class BrowserSettingsViewController: UIViewController {
         themeSegment.selectedSegmentIndex =
             AppTheme.allCases.firstIndex(of: ThemeManager.shared.theme) ?? 0
         positionSegment.selectedSegmentIndex = AddressBarPosition.current == .top ? 0 : 1
+        forceDarkSwitch.isOn = UserDefaults.standard.bool(forKey: "pref_force_dark_web")
         adBlockSwitch.isOn = AdBlockManager.shared.isEnabled
+        desktopSwitch.isOn = UserDefaults.standard.bool(forKey: "pref_desktop_site")
+        faceIDLockSwitch.isOn = AppLockManager.shared.isEnabled
         let introOptions = [60, 85, 90, 120]
         introSegment.selectedSegmentIndex =
             introOptions.firstIndex(of: PlayerPreferences.shared.introSkipSeconds) ?? 2
@@ -489,6 +523,38 @@ final class BrowserSettingsViewController: UIViewController {
     @objc private func adBlockChanged() {
         onAdBlockChange?(adBlockSwitch.isOn)
         haptic()
+    }
+
+    @objc private func forceDarkChanged() {
+        UserDefaults.standard.set(forceDarkSwitch.isOn, forKey: "pref_force_dark_web")
+        onForceDarkChange?(forceDarkSwitch.isOn)
+        haptic()
+    }
+
+    @objc private func desktopChanged() {
+        UserDefaults.standard.set(desktopSwitch.isOn, forKey: "pref_desktop_site")
+        onDesktopChange?(desktopSwitch.isOn)
+        haptic()
+    }
+
+    @objc private func faceIDLockChanged() {
+        // Toggling the lock either way requires proving ownership first;
+        // the preference is only written after a successful authenticate,
+        // otherwise the switch reverts to the stored state.
+        let target = faceIDLockSwitch.isOn
+        faceIDLockSwitch.isEnabled = false
+        AppLockManager.shared.authenticate { [weak self] success in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.faceIDLockSwitch.isEnabled = true
+                if success {
+                    UserDefaults.standard.set(target, forKey: "pref_face_id_lock")
+                    self.haptic()
+                } else {
+                    self.faceIDLockSwitch.setOn(!target, animated: true)
+                }
+            }
+        }
     }
 
     @objc private func introChanged() {

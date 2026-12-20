@@ -26,6 +26,11 @@ final class NativePlayerViewController: UIViewController {
     /// Theater.
     var onReadyToPlay: (() -> Void)?
 
+    /// Called after this player has paused and dismissed itself when
+    /// the viewer taps "Tập sau"; the browser opens `nextEpisodeURL`.
+    /// May be set via init or assigned later like `onClose`.
+    var onNextEpisode: (() -> Void)?
+
     private let streamURL: URL
     /// Attempt 1: Referer = frameURL, Origin = frameOrigin.
     private let referer: String?
@@ -51,6 +56,9 @@ final class NativePlayerViewController: UIViewController {
     private let controlsView = PlayerControlsView()
     private let statusLabel = UILabel()
     private let playerTitle: String?
+    /// Next episode page/stream URL; nil hides the "Tập sau" pill.
+    private let nextEpisodeURL: URL?
+    private var downloadToastWorkItem: DispatchWorkItem?
     /// Film page URL for watch history (never the stream URL).
     private let pageURL: String?
     /// Saved position resumed from, 0 = no resume banner.
@@ -74,7 +82,9 @@ final class NativePlayerViewController: UIViewController {
         rate: Double,
         title: String? = nil,
         pageURL: String? = nil,
-        resumeBannerSeconds: Double = 0
+        resumeBannerSeconds: Double = 0,
+        nextEpisodeURL: URL? = nil,
+        onNextEpisode: (() -> Void)? = nil
     ) {
         self.streamURL = streamURL
         self.referer = referer
@@ -88,6 +98,8 @@ final class NativePlayerViewController: UIViewController {
         self.playerTitle = title
         self.pageURL = pageURL
         self.resumeBannerSeconds = resumeBannerSeconds
+        self.nextEpisodeURL = nextEpisodeURL
+        self.onNextEpisode = onNextEpisode
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         if let index = rates.firstIndex(where: { abs($0 - desiredRate) < 0.01 }) {
@@ -115,7 +127,14 @@ final class NativePlayerViewController: UIViewController {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark
         view.backgroundColor = .black
+        // .playback so audio keeps playing with the screen locked /
+        // in PiP and the lock-screen controls have a session to bind.
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .moviePlayback
+        )
+        try? AVAudioSession.sharedInstance().setActive(true)
         setupPlayer()
+        setupNowPlaying()
         setupControls()
         layoutControls()
         observeAppLifecycle()
@@ -216,7 +235,11 @@ final class NativePlayerViewController: UIViewController {
         if item.status == .failed {
             handleItemFailure(item)
         } else if item.status == .readyToPlay {
-            statusLabel.isHidden = true
+            // Do not stomp the temporary "Đang tải…" toast; the
+            // periodic observer lands here every 0.5s.
+            if downloadToastWorkItem == nil {
+                statusLabel.isHidden = true
+            }
             seekToStartTimeIfNeeded()
             if !didNotifyReadyToPlay {
                 didNotifyReadyToPlay = true
@@ -248,6 +271,7 @@ final class NativePlayerViewController: UIViewController {
         }
         didFallBackToTheater = true
         controlsView.cancelSleepTimer()
+        NowPlayingManager.shared.clear()
         let errorCode = (item.error as NSError?)?.code
         let position = player.currentTime().seconds
         player.pause()
@@ -339,6 +363,9 @@ final class NativePlayerViewController: UIViewController {
         controlsView.delegate = self
         controlsView.setTitle(playerTitle)
         controlsView.setPiPButtonVisible(pictureInPictureController != nil)
+        // Offline (local file) playback has nothing to download.
+        controlsView.setDownloadVisible(!streamURL.isFileURL)
+        controlsView.setNextEpisodeVisible(nextEpisodeURL != nil)
         controlsView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(controlsView)
 
@@ -346,6 +373,9 @@ final class NativePlayerViewController: UIViewController {
         statusLabel.font = .systemFont(ofSize: 15, weight: .medium)
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
+        statusLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        statusLabel.layer.cornerRadius = 10
+        statusLabel.layer.masksToBounds = true
         statusLabel.isHidden = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
@@ -414,18 +444,49 @@ final class NativePlayerViewController: UIViewController {
         if player.rate != 0 {
             saveHistoryThrottled(current: currentSeconds, duration: duration)
         }
+        NowPlayingManager.shared.update(
+            title: playerTitle,
+            currentTime: currentSeconds.isFinite ? max(0, currentSeconds) : 0,
+            duration: duration,
+            isPlaying: player.rate != 0,
+            rate: Double(player.rate)
+        )
     }
 
-    private func updatePlayPauseButton() {
-        updateTimeUI(currentSeconds: player.currentTime().seconds)
+    // MARK: - Now Playing / remote commands
+
+    private func setupNowPlaying() {
+        let manager = NowPlayingManager.shared
+        manager.onPlay = { [weak self] in
+            guard let self, !self.isClosing else { return }
+            self.player.play()
+            self.player.rate = self.desiredRate
+            self.updatePlayPauseButton()
+        }
+        manager.onPause = { [weak self] in
+            guard let self, !self.isClosing else { return }
+            self.player.pause()
+            self.saveHistoryNow()
+            self.updatePlayPauseButton()
+        }
+        manager.onTogglePlayPause = { [weak self] in
+            guard let self, !self.isClosing else { return }
+            self.togglePlayback()
+        }
+        manager.onSkipForward = { [weak self] in
+            self?.seekBy(Double(PlayerPreferences.shared.seekInterval))
+        }
+        manager.onSkipBackward = { [weak self] in
+            self?.seekBy(-Double(PlayerPreferences.shared.seekInterval))
+        }
+        manager.onSeek = { [weak self] seconds in
+            guard let self, !self.isClosing else { return }
+            let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+            self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
     }
 
-}
-
-// MARK: - PlayerControlsViewDelegate
-
-extension NativePlayerViewController: PlayerControlsViewDelegate {
-    func playerControlsDidTapPlayPause(_ controls: PlayerControlsView) {
+    private func togglePlayback() {
         if player.rate == 0 {
             player.play()
             player.rate = desiredRate
@@ -436,12 +497,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         updatePlayPauseButton()
     }
 
-    func playerControls(_ controls: PlayerControlsView, didSeekTo seconds: Double) {
-        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-    }
-
-    func playerControls(_ controls: PlayerControlsView, didSeekBy seconds: Double) {
+    private func seekBy(_ seconds: Double) {
         let current = player.currentTime().seconds
         guard current.isFinite else { return }
         let duration = player.currentItem?.duration.seconds ?? 0
@@ -454,6 +510,66 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
             toleranceBefore: .zero,
             toleranceAfter: .zero
         )
+    }
+
+    // MARK: - Download
+
+    /// Headers for DownloadManager: same Referer/Origin/UA/Cookie set
+    /// the asset uses (fallback Referer once the retry has happened),
+    /// so the CDN does not 403 the download.
+    private func downloadHeaders() -> [String: String] {
+        var headers: [String: String] = [:]
+        let effectiveReferer = didRetryWithFallbackReferer
+            ? (fallbackReferer ?? referer) : referer
+        let effectiveOrigin = didRetryWithFallbackReferer
+            ? (fallbackOrigin ?? origin) : origin
+        if let userAgent, !userAgent.isEmpty {
+            headers["User-Agent"] = userAgent
+        }
+        if let effectiveReferer, !effectiveReferer.isEmpty {
+            headers["Referer"] = effectiveReferer
+        }
+        if let effectiveOrigin, !effectiveOrigin.isEmpty, effectiveOrigin != "null" {
+            headers["Origin"] = effectiveOrigin
+        }
+        if !cookieHeader.isEmpty {
+            headers["Cookie"] = cookieHeader
+        }
+        return headers
+    }
+
+    private func showDownloadToast() {
+        downloadToastWorkItem?.cancel()
+        statusLabel.text = "  Đang tải về máy…  "
+        statusLabel.isHidden = false
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.downloadToastWorkItem = nil
+            self?.statusLabel.isHidden = true
+        }
+        downloadToastWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: workItem)
+    }
+
+    private func updatePlayPauseButton() {
+        updateTimeUI(currentSeconds: player.currentTime().seconds)
+    }
+
+}
+
+// MARK: - PlayerControlsViewDelegate
+
+extension NativePlayerViewController: PlayerControlsViewDelegate {
+    func playerControlsDidTapPlayPause(_ controls: PlayerControlsView) {
+        togglePlayback()
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didSeekTo seconds: Double) {
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func playerControls(_ controls: PlayerControlsView, didSeekBy seconds: Double) {
+        seekBy(seconds)
     }
 
     func playerControls(_ controls: PlayerControlsView, didChangeRate rate: Double) {
@@ -488,6 +604,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         guard !isClosing, !didFallBackToTheater else { return }
         isClosing = true
         controlsView.cancelSleepTimer()
+        NowPlayingManager.shared.clear()
         OrientationManager.force(.portrait, on: self)
         let position = player.currentTime().seconds
         saveHistoryNow()
@@ -513,6 +630,31 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         saveHistoryNow()
         player.pause()
         updatePlayPauseButton()
+    }
+
+    func playerControlsDidTapNextEpisode(_ controls: PlayerControlsView) {
+        guard !isClosing, !didFallBackToTheater,
+              nextEpisodeURL != nil, onNextEpisode != nil else { return }
+        isClosing = true
+        controlsView.cancelSleepTimer()
+        NowPlayingManager.shared.clear()
+        saveHistoryNow()
+        player.pause()
+        // Callback only after dismissal so the browser can present
+        // the next episode without a presentation conflict.
+        dismiss(animated: true) { [weak self] in
+            self?.onNextEpisode?()
+        }
+    }
+
+    func playerControlsDidTapDownload(_ controls: PlayerControlsView) {
+        guard !streamURL.isFileURL else { return }
+        DownloadManager.shared.start(
+            title: playerTitle,
+            url: streamURL,
+            headers: downloadHeaders()
+        )
+        showDownloadToast()
     }
 
     func playerControlsDidTapPiP(_ controls: PlayerControlsView) {

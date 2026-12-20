@@ -17,6 +17,12 @@ protocol PlayerControlsViewDelegate: AnyObject {
     func playerControlsDidTapPiP(_ controls: PlayerControlsView)
     func playerControls(_ controls: PlayerControlsView, didToggleFill isFill: Bool)
     func playerControlsSleepTimerDidFire(_ controls: PlayerControlsView)
+    /// Optional (default empty): "Tập sau" pill, shown only after
+    /// `setNextEpisodeVisible(true)`.
+    func playerControlsDidTapNextEpisode(_ controls: PlayerControlsView)
+    /// Optional (default empty): "Tải phim về máy" side-menu row,
+    /// shown only after `setDownloadVisible(true)`.
+    func playerControlsDidTapDownload(_ controls: PlayerControlsView)
 }
 
 // Defaults keep older conformers compiling; owners override what they use.
@@ -24,6 +30,8 @@ extension PlayerControlsViewDelegate {
     func playerControls(_ controls: PlayerControlsView, didSetTemporaryRate rate: Double) {}
     func playerControls(_ controls: PlayerControlsView, didToggleLoop isLooping: Bool) {}
     func playerControls(_ controls: PlayerControlsView, didToggleGestures enabled: Bool) {}
+    func playerControlsDidTapNextEpisode(_ controls: PlayerControlsView) {}
+    func playerControlsDidTapDownload(_ controls: PlayerControlsView) {}
 }
 
 /// Shared Cốc Cốc-style frosted-glass player chrome used by both the
@@ -64,6 +72,9 @@ final class PlayerControlsView: UIView {
     private let gesturesMenuButton = UIButton(type: .system)
     private let longPressMenuButton = UIButton(type: .system)
     private let seekIntervalMenuButton = UIButton(type: .system)
+    private let downloadMenuButton = UIButton(type: .system)
+    private let nextEpisodeButton = UIButton(type: .system)
+    private var nextEpisodeGlass: UIVisualEffectView?
     private let hudLabel = UILabel()
     private let resumeBanner = UIVisualEffectView(
         effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
@@ -98,6 +109,11 @@ final class PlayerControlsView: UIView {
     private var isLooping = false
     private var gesturesEnabled = true
     private var isSideMenuOpen = false
+    private var isNextEpisodeVisible = false
+    private var isDownloadVisible = false
+    /// Near-end (<30s left) auto-show already fired for this pass;
+    /// reset when playback moves back out of the last 30 seconds.
+    private var didPromptNextEpisode = false
     private var capsuleTitlesHidden: Bool?
     private var hideWorkItem: DispatchWorkItem?
     private var hudHideWorkItem: DispatchWorkItem?
@@ -149,6 +165,28 @@ final class PlayerControlsView: UIView {
         pipButton.isHidden = !visible
     }
 
+    /// Shows/hides the "Tập sau" pill (left of the +90s pill). The
+    /// pill still follows the controls chrome: it hides with the
+    /// bars on auto-hide and stays hidden while touch-locked.
+    func setNextEpisodeVisible(_ visible: Bool) {
+        isNextEpisodeVisible = visible
+        if !visible {
+            didPromptNextEpisode = false
+        }
+        refreshNextEpisodeVisibility()
+    }
+
+    /// Shows/hides the "Tải phim về máy" row in the ⋯ side menu.
+    func setDownloadVisible(_ visible: Bool) {
+        isDownloadVisible = visible
+        downloadMenuButton.isHidden = !visible
+    }
+
+    private func refreshNextEpisodeVisibility() {
+        nextEpisodeGlass?.isHidden =
+            !isNextEpisodeVisible || isLocked || bottomBar.isHidden
+    }
+
     /// Call when the player screen appears: unlock and show the bars.
     func resetForPresentation() {
         cancelSleepTimer()
@@ -161,6 +199,7 @@ final class PlayerControlsView: UIView {
             isLooping = false
             delegate?.playerControls(self, didToggleLoop: false)
         }
+        didPromptNextEpisode = false
         updateAspectRatioButton()
         updateLoopButton()
         updateIntroSkipButton()
@@ -248,6 +287,28 @@ final class PlayerControlsView: UIView {
         }
         rateButton.setTitle(Self.formatRate(selectedRate), for: .normal)
         updateMenuTitles()
+        updateNextEpisodePrompt()
+    }
+
+    /// In the last 30 seconds, pop the controls (with the "Tập sau"
+    /// pill) up once so the viewer can jump straight to the next
+    /// episode. Fires only on entering the window — repeated
+    /// `update()` ticks must not keep resetting the auto-hide timer.
+    private func updateNextEpisodePrompt() {
+        guard isNextEpisodeVisible, duration > 0 else { return }
+        let remaining = duration - currentTime
+        if remaining >= 30 {
+            // Seeked back out of the window: allow one more prompt.
+            didPromptNextEpisode = false
+            return
+        }
+        guard remaining > 0, !didPromptNextEpisode, !isLocked else { return }
+        didPromptNextEpisode = true
+        if bottomBar.isHidden {
+            showControls()
+        } else {
+            refreshNextEpisodeVisibility()
+        }
     }
 
     // MARK: - Glass helper
@@ -352,8 +413,10 @@ final class PlayerControlsView: UIView {
         configureMenuButton(gesturesMenuButton, symbol: "hand.draw.fill", action: #selector(gesturesTapped))
         configureMenuButton(longPressMenuButton, symbol: "forward.fill", action: #selector(longPressSpeedTapped(_:)))
         configureMenuButton(seekIntervalMenuButton, symbol: "goforward.10", action: #selector(seekIntervalTapped(_:)))
+        configureMenuButton(downloadMenuButton, symbol: "arrow.down.circle", action: #selector(downloadTapped))
+        downloadMenuButton.isHidden = !isDownloadVisible
         let menuStack = UIStackView(
-            arrangedSubviews: [lockMenuButton, sleepMenuButton, rateMenuButton, gesturesMenuButton, longPressMenuButton, seekIntervalMenuButton]
+            arrangedSubviews: [lockMenuButton, sleepMenuButton, rateMenuButton, gesturesMenuButton, longPressMenuButton, seekIntervalMenuButton, downloadMenuButton]
         )
         menuStack.axis = .vertical
         menuStack.spacing = 2
@@ -487,8 +550,29 @@ final class PlayerControlsView: UIView {
         introSkipGlass = introGlass
         updateIntroSkipButton()
 
+        // Next-episode pill, immediately left of the +90s pill.
+        var nextConfig = UIButton.Configuration.plain()
+        nextConfig.image = UIImage(systemName: "forward.end.fill")
+        nextConfig.title = "Tập sau"
+        nextConfig.baseForegroundColor = .white
+        nextConfig.imagePadding = 5
+        nextConfig.contentInsets = NSDirectionalEdgeInsets(
+            top: 8, leading: 14, bottom: 8, trailing: 14
+        )
+        nextEpisodeButton.configuration = nextConfig
+        nextEpisodeButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        nextEpisodeButton.translatesAutoresizingMaskIntoConstraints = false
+        nextEpisodeButton.addTarget(
+            self, action: #selector(nextEpisodeTapped), for: .touchUpInside
+        )
+        let nextGlass = makeGlassView(cornerRadius: 18)
+        nextGlass.contentView.addSubview(nextEpisodeButton)
+        nextGlass.isHidden = true
+        nextEpisodeGlass = nextGlass
+
         addSubview(centerControlsStack)
         addSubview(introGlass)
+        addSubview(nextGlass)
         addSubview(resumeBanner)
         addSubview(unlock)
         addSubview(sideMenuView)
@@ -528,6 +612,7 @@ final class PlayerControlsView: UIView {
             gesturesMenuButton.heightAnchor.constraint(equalToConstant: 44),
             longPressMenuButton.heightAnchor.constraint(equalToConstant: 44),
             seekIntervalMenuButton.heightAnchor.constraint(equalToConstant: 44),
+            downloadMenuButton.heightAnchor.constraint(equalToConstant: 44),
 
             unlock.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             unlock.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 8),
@@ -579,6 +664,14 @@ final class PlayerControlsView: UIView {
             introSkipButton.leadingAnchor.constraint(equalTo: introGlass.contentView.leadingAnchor),
             introSkipButton.trailingAnchor.constraint(equalTo: introGlass.contentView.trailingAnchor),
             introSkipButton.bottomAnchor.constraint(equalTo: introGlass.contentView.bottomAnchor),
+
+            nextGlass.trailingAnchor.constraint(equalTo: introGlass.leadingAnchor, constant: -10),
+            nextGlass.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
+            nextGlass.heightAnchor.constraint(equalToConstant: 36),
+            nextEpisodeButton.topAnchor.constraint(equalTo: nextGlass.contentView.topAnchor),
+            nextEpisodeButton.leadingAnchor.constraint(equalTo: nextGlass.contentView.leadingAnchor),
+            nextEpisodeButton.trailingAnchor.constraint(equalTo: nextGlass.contentView.trailingAnchor),
+            nextEpisodeButton.bottomAnchor.constraint(equalTo: nextGlass.contentView.bottomAnchor),
 
             resumeBanner.centerXAnchor.constraint(equalTo: centerXAnchor),
             resumeBanner.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -56),
@@ -676,6 +769,7 @@ final class PlayerControlsView: UIView {
         bottomBar.isHidden = false
         centerControlsStack.isHidden = false
         introSkipGlass?.isHidden = false
+        nextEpisodeGlass?.isHidden = !isNextEpisodeVisible
         updateIntroSkipButton()
         scheduleAutoHide()
     }
@@ -685,6 +779,7 @@ final class PlayerControlsView: UIView {
         bottomBar.isHidden = true
         centerControlsStack.isHidden = true
         introSkipGlass?.isHidden = true
+        nextEpisodeGlass?.isHidden = true
         setSideMenuOpen(false, animated: false)
     }
 
@@ -770,6 +865,7 @@ final class PlayerControlsView: UIView {
             "Thời gian tua (\(PlayerPreferences.shared.seekInterval)s)",
             for: .normal
         )
+        downloadMenuButton.setTitle("Tải phim về máy", for: .normal)
     }
 
     /// Center seek buttons follow the saved seek interval: SF Symbol
@@ -958,6 +1054,19 @@ final class PlayerControlsView: UIView {
         } else {
             delegate?.playerControls(self, didSeekBy: Double(skip))
         }
+        scheduleAutoHide()
+    }
+
+    @objc private func nextEpisodeTapped() {
+        guard !isLocked else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        delegate?.playerControlsDidTapNextEpisode(self)
+        scheduleAutoHide()
+    }
+
+    @objc private func downloadTapped() {
+        setSideMenuOpen(false, animated: true)
+        delegate?.playerControlsDidTapDownload(self)
         scheduleAutoHide()
     }
 
@@ -1239,7 +1348,7 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
         // belongs to those controls — never turn it into
         // tap/double-tap/pan/long-press gestures (dragging the slider
         // must not become a seek swipe, and buttons must receive taps).
-        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) || view.isDescendant(of: resumeBanner) || (introSkipGlass.map { view.isDescendant(of: $0) } ?? false) { return false }
+        if let view = touch.view, view is UIControl || view.isDescendant(of: topBar) || view.isDescendant(of: bottomBar) || view.isDescendant(of: centerControlsStack) || view.isDescendant(of: sideMenuView) || view.isDescendant(of: resumeBanner) || (introSkipGlass.map { view.isDescendant(of: $0) } ?? false) || (nextEpisodeGlass.map { view.isDescendant(of: $0) } ?? false) { return false }
         return true
     }
 }

@@ -45,6 +45,10 @@ final class BrowserViewController: UIViewController {
     private let historyButton = UIButton(type: .system)
     private let shieldButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
+    private let tabsButton = UIButton(type: .system)
+    private let downloadsButton = UIButton(type: .system)
+    private let webContainer = UIView()
+    private var nextEpisodeURL: URL?
     private let urlTextField = UITextField()
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private let floatingPlayerButton = UIButton(type: .system)
@@ -178,10 +182,12 @@ final class BrowserViewController: UIViewController {
     // MARK: - Watch history
 
     /// Saves the current web-video position under the film page URL.
+    private var isIncognito: Bool { TabManager.shared.activeTab?.isIncognito == true }
+
     private func saveHistoryNow() {
         // While the native player is up it owns history saving; the web
         // video is paused at a stale position and must not overwrite it.
-        guard !isNativePlayerPresented,
+        guard !isNativePlayerPresented, !isIncognito,
               let pageURL = webView?.url?.absoluteString else { return }
         lastHistorySaveTime = CACurrentMediaTime()
         WatchHistoryManager.shared.save(
@@ -226,13 +232,14 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    private func setupWebView() {
+    private func makeWebView(incognito: Bool) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.allowsPictureInPictureMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.allowsAirPlayForMediaPlayback = true
-
+        configuration.websiteDataStore = incognito
+            ? .nonPersistent() : .default()
         let userContentController = WKUserContentController()
         let userScript = WKUserScript(
             source: VideoBridgeScript.source,
@@ -243,22 +250,228 @@ final class BrowserViewController: UIViewController {
         userContentController.add(WeakScriptMessageHandler(delegate: self), name: "videoBridge")
         configuration.userContentController = userContentController
         AdBlockManager.shared.apply(to: userContentController)
-
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(webView)
+        if UserDefaults.standard.bool(forKey: "pref_desktop_site") {
+            webView.customUserAgent = Self.desktopUserAgent
+        }
+        return webView
+    }
 
-        progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] webView, _ in
+    static let desktopUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+    private func setupWebView() {
+        webContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webContainer)
+        let tab = BrowserTab(webView: makeWebView(incognito: false), isIncognito: false)
+        TabManager.shared.tabs = [tab]
+        TabManager.shared.activeTab = tab
+        attachWebView(tab.webView)
+    }
+
+    private func attachWebView(_ newWebView: WKWebView) {
+        progressObservation?.invalidate()
+        webView = newWebView
+        webContainer.addSubview(newWebView)
+        NSLayoutConstraint.activate([
+            newWebView.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            newWebView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
+            newWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
+            newWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor)
+        ])
+        progressObservation = newWebView.observe(\.estimatedProgress, options: [.new]) { [weak self] webView, _ in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, webView === self.webView else { return }
                 let progress = Float(webView.estimatedProgress)
                 self.progressView.setProgress(progress, animated: true)
                 self.progressView.isHidden = progress >= 1.0 || progress <= 0.0
             }
         }
+    }
+
+    private func switchToTab(_ tab: BrowserTab) {
+        if isTheaterActive { exitTheaterFallback() }
+        saveHistoryNow()
+        if let current = TabManager.shared.activeTab, current.id != tab.id {
+            current.webView.takeSnapshot(with: nil) { image, _ in
+                current.thumbnail = image
+            }
+            current.webView.removeFromSuperview()
+        }
+        TabManager.shared.activeTab = tab
+        resetVideoState()
+        nextEpisodeURL = nil
+        attachWebView(tab.webView)
+        updateTabsButton()
+        updateIncognitoAppearance()
+        updateNavigationButtons()
+        if tab.webView.url == nil {
+            showSpeedDial()
+        } else {
+            hideSpeedDial()
+            urlTextField.text = tab.webView.url?.absoluteString ?? ""
+        }
+        if BypassManager.shared.mode != .off {
+            Task { await BypassManager.shared.apply(to: tab.webView.configuration.websiteDataStore) }
+        }
+        applyForceDark()
+    }
+
+    private func newTab(incognito: Bool) {
+        let tab = BrowserTab(webView: makeWebView(incognito: incognito), isIncognito: incognito)
+        TabManager.shared.tabs.append(tab)
+        switchToTab(tab)
+        showSpeedDial()
+    }
+
+    private func closeTab(_ tab: BrowserTab) {
+        let wasActive = TabManager.shared.activeTab?.id == tab.id
+        TabManager.shared.tabs.removeAll { $0.id == tab.id }
+        tab.webView.stopLoading()
+        tab.webView.removeFromSuperview()
+        if TabManager.shared.tabs.isEmpty {
+            let fresh = BrowserTab(webView: makeWebView(incognito: false), isIncognito: false)
+            TabManager.shared.tabs = [fresh]
+            switchToTab(fresh)
+        } else if wasActive, let next = TabManager.shared.tabs.last {
+            switchToTab(next)
+        }
+        updateTabsButton()
+    }
+
+    private func updateTabsButton() {
+        let count = TabManager.shared.tabs.count
+        tabsButton.setTitle("\(count)", for: .normal)
+        tabsButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        tabsButton.layer.borderWidth = 1.2
+        tabsButton.layer.borderColor = ThemeManager.primaryText.cgColor
+        tabsButton.layer.cornerRadius = 6
+    }
+
+    private func updateIncognitoAppearance() {
+        if isIncognito {
+            urlPill.layer.borderColor = UIColor(
+                red: 168 / 255, green: 85 / 255, blue: 247 / 255, alpha: 1
+            ).cgColor
+            urlPill.layer.borderWidth = 1.2
+            searchIcon.image = UIImage(systemName: "eye.slash.fill")
+            searchIcon.tintColor = UIColor(
+                red: 168 / 255, green: 85 / 255, blue: 247 / 255, alpha: 1
+            )
+        } else {
+            urlPill.layer.borderColor = ThemeManager.cardBorder.cgColor
+            urlPill.layer.borderWidth = 0.5
+            searchIcon.image = UIImage(systemName: "magnifyingglass")
+            searchIcon.tintColor = ThemeManager.secondaryText
+        }
+    }
+
+    @objc private func tabsTapped() {
+        if let current = TabManager.shared.activeTab {
+            current.webView.takeSnapshot(with: nil) { image, _ in
+                current.thumbnail = image
+            }
+        }
+        let grid = TabGridViewController()
+        grid.onSelectTab = { [weak self] tab in self?.switchToTab(tab) }
+        grid.onCloseTab = { [weak self] tab in self?.closeTab(tab) }
+        grid.onNewTab = { [weak self] incognito in self?.newTab(incognito: incognito) }
+        let navigation = UINavigationController(rootViewController: grid)
+        navigation.modalPresentationStyle = .pageSheet
+        present(navigation, animated: true)
+    }
+
+    @objc private func downloadsTapped() {
+        let downloads = DownloadsViewController()
+        downloads.onPlay = { [weak self] item, localURL in
+            guard let self else { return }
+            let player = NativePlayerViewController(
+                streamURL: localURL, referer: nil, origin: nil,
+                userAgent: nil, cookieHeader: "",
+                startTime: 0, rate: 1, title: item.title, pageURL: nil
+            )
+            self.isNativePlayerPresented = true
+            player.onClose = { [weak self] _ in
+                self?.isNativePlayerPresented = false
+            }
+            self.present(player, animated: true)
+        }
+        let navigation = UINavigationController(rootViewController: downloads)
+        navigation.modalPresentationStyle = .pageSheet
+        present(navigation, animated: true)
+    }
+
+    private func applyForceDark() {
+        let enabled = UserDefaults.standard.bool(forKey: "pref_force_dark_web")
+            && !isTheaterActive
+        let script = enabled
+            ? """
+            (function(){var s=document.getElementById('kinox-force-dark');
+            if(!s){s=document.createElement('style');s.id='kinox-force-dark';
+            s.textContent='html{filter:invert(90%) hue-rotate(180deg)!important;background:#111!important}img,video,picture,iframe,canvas{filter:invert(100%) hue-rotate(180deg)!important}';
+            document.documentElement.appendChild(s);}})();
+            """
+            : "var s=document.getElementById('kinox-force-dark');if(s)s.remove();"
+        webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func applyDesktopSite(_ enabled: Bool) {
+        for tab in TabManager.shared.tabs {
+            tab.webView.customUserAgent = enabled ? Self.desktopUserAgent : nil
+        }
+        if speedDialView.isHidden { webView.reload() }
+    }
+
+    private func scanNextEpisode() {
+        let script = """
+        (function(){
+          var links=Array.from(document.querySelectorAll('a[href]'));
+          var keys=['tập tiếp','tập sau','next','tiếp theo'];
+          for(var i=0;i<links.length;i++){
+            var t=(links[i].textContent||'').trim().toLowerCase();
+            if(keys.some(function(k){return t.indexOf(k)>=0;})&&links[i].href.indexOf('http')===0)
+              return links[i].href;
+          }
+          var active=document.querySelector('.active a[href],a.active[href],.current a[href],a.current[href]');
+          if(active){
+            var all=links.filter(function(a){return a.href.indexOf('http')===0;});
+            var idx=all.indexOf(active);
+            if(idx>=0&&idx+1<all.length)return all[idx+1].href;
+          }
+          return '';
+        })()
+        """
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            guard let self else { return }
+            if let href = result as? String, !href.isEmpty,
+               let url = URL(string: href), url != self.webView.url {
+                self.nextEpisodeURL = url
+            } else {
+                self.nextEpisodeURL = nil
+            }
+            self.overlayView.setNextEpisodeVisible(self.nextEpisodeURL != nil)
+        }
+    }
+
+    private func openNextEpisode() {
+        guard let url = nextEpisodeURL else { return }
+        if isTheaterActive { exitTheaterFallback() }
+        hideSpeedDial()
+        resetVideoState()
+        didResumeCurrentSession = false
+        shouldAutoPlayFromHistory = true
+        autoPlayTimeoutTask?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.cancelAutoPlayFromHistory()
+        }
+        autoPlayTimeoutTask = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+        showHistoryToast()
+        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
     private func setupGlassBrowserUI() {
@@ -336,6 +549,11 @@ final class BrowserViewController: UIViewController {
         configureBarButton(historyButton, symbol: "clock", action: #selector(historyTapped))
         configureBarButton(shieldButton, symbol: "shield", action: #selector(shieldTapped))
         configureBarButton(settingsButton, symbol: "gearshape", action: #selector(settingsTapped))
+        tabsButton.tintColor = ThemeManager.primaryText
+        tabsButton.setTitleColor(ThemeManager.primaryText, for: .normal)
+        tabsButton.addTarget(self, action: #selector(tabsTapped), for: .touchUpInside)
+        configureBarButton(downloadsButton, symbol: "arrow.down.circle", action: #selector(downloadsTapped))
+        updateTabsButton()
 
         navigationStack.axis = .horizontal
         navigationStack.distribution = .fillEqually
@@ -346,6 +564,8 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(homeButton)
         navigationStack.addArrangedSubview(historyButton)
         navigationStack.addArrangedSubview(shieldButton)
+        navigationStack.addArrangedSubview(tabsButton)
+        navigationStack.addArrangedSubview(downloadsButton)
         navigationStack.addArrangedSubview(settingsButton)
         navToolbar.contentView.addSubview(navigationStack)
         setupBlockedBanner()
@@ -745,7 +965,7 @@ final class BrowserViewController: UIViewController {
             self.webView.load(URLRequest(url: Self.normalizedURL(from: url)))
         }
         // Above the web view, below floating button / overlay / bars.
-        view.insertSubview(speedDialView, aboveSubview: webView)
+        view.insertSubview(speedDialView, aboveSubview: webContainer)
     }
 
     private func showSpeedDial() {
@@ -763,8 +983,8 @@ final class BrowserViewController: UIViewController {
     private func layoutViews() {
         // Static internal layout of both glass bars.
         NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             addressContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             addressContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -842,10 +1062,10 @@ final class BrowserViewController: UIViewController {
             ),
             floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
 
-            speedDialView.topAnchor.constraint(equalTo: webView.topAnchor),
-            speedDialView.leadingAnchor.constraint(equalTo: webView.leadingAnchor),
-            speedDialView.trailingAnchor.constraint(equalTo: webView.trailingAnchor),
-            speedDialView.bottomAnchor.constraint(equalTo: webView.bottomAnchor),
+            speedDialView.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            speedDialView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
+            speedDialView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
+            speedDialView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
 
             overlayView.topAnchor.constraint(equalTo: view.topAnchor),
             overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -857,8 +1077,8 @@ final class BrowserViewController: UIViewController {
         // address bar and nav toolbar; floating UI sits above the toolbar.
         topModeConstraints = [
             addressContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webView.topAnchor.constraint(equalTo: addressContainer.bottomAnchor),
-            webView.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
+            webContainer.topAnchor.constraint(equalTo: addressContainer.bottomAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             floatingPlayerButton.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
@@ -879,8 +1099,8 @@ final class BrowserViewController: UIViewController {
         bottomModeConstraints = [
             keyboardConstraint,
             dockConstraint,
-            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: addressContainer.topAnchor),
+            webContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: addressContainer.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             floatingPlayerButton.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
@@ -889,8 +1109,8 @@ final class BrowserViewController: UIViewController {
             )
         ]
         theaterConstraints = [
-            webView.topAnchor.constraint(equalTo: view.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            webContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ]
         applyAddressBarPosition(AddressBarPosition.current, animated: false)
     }
@@ -1005,6 +1225,10 @@ final class BrowserViewController: UIViewController {
             if AdBlockManager.shared.setEnabled(enabled), self.speedDialView.isHidden {
                 self.webView.reload()
             }
+        }
+        settings.onForceDarkChange = { [weak self] _ in self?.applyForceDark() }
+        settings.onDesktopChange = { [weak self] enabled in
+            self?.applyDesktopSite(enabled)
         }
         settings.onClearData = { [weak self] label, since in
             self?.clearWebData(label: label, since: since)
@@ -1293,8 +1517,13 @@ final class BrowserViewController: UIViewController {
                 rate: rate,
                 title: self.webView.title,
                 pageURL: parentURL,
-                resumeBannerSeconds: resume ?? 0
+                resumeBannerSeconds: resume ?? 0,
+                nextEpisodeURL: self.nextEpisodeURL
             )
+            player.onNextEpisode = { [weak self] in
+                self?.isNativePlayerPresented = false
+                self?.openNextEpisode()
+            }
             player.onClose = { [weak self] position in
                 self?.isNativePlayerPresented = false
                 self?.didResumeCurrentSession = false
@@ -1399,7 +1628,26 @@ final class BrowserViewController: UIViewController {
         )
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
         overlayView.setTitle(webView.title)
+        overlayView.setNextEpisodeVisible(nextEpisodeURL != nil)
+        overlayView.setDownloadVisible(detectedStreamURL != nil)
         overlayView.show()
+        applyForceDark()
+        configureAudioSession()
+        NowPlayingManager.shared.onPlay = { [weak self] in
+            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.play();")
+        }
+        NowPlayingManager.shared.onPause = { [weak self] in
+            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
+        }
+        NowPlayingManager.shared.onToggle = { [weak self] in
+            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.togglePlay();")
+        }
+        NowPlayingManager.shared.onSkip = { [weak self] seconds in
+            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.seekBy(\(seconds));")
+        }
+        NowPlayingManager.shared.onSeek = { [weak self] seconds in
+            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.seekTo(\(seconds));")
+        }
         if resume, let position = resumePosition() {
             didResumeCurrentSession = true
             // Seek + play in the video frame (muted retry inside JS if
@@ -1436,12 +1684,14 @@ final class BrowserViewController: UIViewController {
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
         overlayView.hide()
+        NowPlayingManager.shared.clear()
         addressContainer.isHidden = false
         navToolbar.isHidden = false
         NSLayoutConstraint.deactivate(theaterConstraints)
         applyAddressBarPosition(AddressBarPosition.current, animated: false)
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
+        applyForceDark()
     }
 }
 
@@ -1473,19 +1723,23 @@ extension BrowserViewController: UITextFieldDelegate {
 
 extension BrowserViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         progressView.isHidden = false
         resetVideoState()
         updateNavigationButtons()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         progressView.isHidden = true
         updateNavigationButtons()
         updatePillButtons()
-        if let url = webView.url?.absoluteString, url.hasPrefix("http") {
+        if !isIncognito, let url = webView.url?.absoluteString, url.hasPrefix("http") {
             UserDefaults.standard.set(url, forKey: "last_visited_url")
             UserDefaults.standard.set(webView.title ?? "", forKey: "last_visited_title")
         }
+        applyForceDark()
+        scanNextEpisode()
         if hasDetectedVideo {
             scheduleAutoOpenFromHistory(event: "videoDetected", duration: lastDuration)
         }
@@ -1572,6 +1826,7 @@ extension BrowserViewController: WKScriptMessageHandler {
         didReceive message: WKScriptMessage
     ) {
         guard message.name == "videoBridge",
+              message.webView === webView,
               let body = message.body as? [String: Any] else { return }
 
         let event = body["event"] as? String ?? ""
@@ -1634,6 +1889,12 @@ extension BrowserViewController: WKScriptMessageHandler {
                 paused: paused,
                 rate: rate
             )
+            if isTheaterActive {
+                NowPlayingManager.shared.update(
+                    title: webView.title, currentTime: currentTime,
+                    duration: duration, rate: paused ? 0 : rate
+                )
+            }
             if event == "pause" {
                 saveHistoryNow()
             } else if !paused {
@@ -1722,6 +1983,33 @@ extension BrowserViewController: VideoOverlayViewDelegate {
         evaluateInVideoFrame(
             "window.__myBrowserSetFill && window.__myBrowserSetFill(\(isFill));"
         )
+    }
+
+    func overlayDidTapNextEpisode(_ overlay: VideoOverlayView) {
+        openNextEpisode()
+    }
+
+    func overlayDidTapDownload(_ overlay: VideoOverlayView) {
+        guard let streamURL = detectedStreamURL else {
+            showToast("Chưa bắt được link phim để tải", seconds: 2)
+            return
+        }
+        let title = webView.title ?? "Phim KinoX"
+        let referer = streamFrameURL ?? webView.url?.absoluteString
+        let userAgent = streamUserAgent
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self else { return }
+            let cookie = Self.cookieHeader(
+                from: cookies, streamURL: streamURL,
+                referrers: [referer, self.webView.url?.absoluteString]
+            )
+            var headers: [String: String] = [:]
+            if let referer { headers["Referer"] = referer }
+            if let userAgent { headers["User-Agent"] = userAgent }
+            if !cookie.isEmpty { headers["Cookie"] = cookie }
+            DownloadManager.shared.start(title: title, url: streamURL, headers: headers)
+            self.showToast("Đang tải phim về máy...", seconds: 2)
+        }
     }
 
     func overlaySleepTimerDidFire(_ overlay: VideoOverlayView) {

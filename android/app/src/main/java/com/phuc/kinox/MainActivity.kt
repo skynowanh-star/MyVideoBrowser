@@ -43,7 +43,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var detectedVideoHeaders: Map<String, String> = emptyMap()
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
-    private lateinit var theaterCloseBtn: Button
+    private lateinit var theaterOverlay: TheaterOverlayView
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
             toast("Đang chuyển sang chế độ Theater...")
@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(webView, 0, FrameLayout.LayoutParams(-1, -1))
         home = ScrollView(this).apply { visibility = View.VISIBLE }
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
-        buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterClose()
+        buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay()
         setContentView(root)
         applyTheme(); layoutBars()
         home.visibility = View.VISIBLE; webView.visibility = View.GONE
@@ -109,6 +109,7 @@ class MainActivity : AppCompatActivity() {
         settings.javaScriptCanOpenWindowsAutomatically = true
         webViewClient = client; webChromeClient = chrome
         addJavascriptInterface(Bridge(), "KinoXBridge")
+        addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
         visibility = View.GONE
     }
@@ -116,14 +117,14 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             try {
                 if (customView != null) { root.removeView(customView); customView = null; customCallback = null }
-                theater = false; theaterCloseBtn.visibility = View.GONE
+                theater = false; theaterOverlay.hide()
                 floatingBtn.visibility = View.GONE
                 addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 showSystemBars()
                 val old = webView
                 root.removeView(old)
-                runCatching { old.stopLoading(); old.webChromeClient = null; old.removeJavascriptInterface("KinoXBridge"); old.destroy() }
+                runCatching { old.stopLoading(); old.webChromeClient = null; old.removeJavascriptInterface("KinoXBridge"); old.removeJavascriptInterface("KinoXTheaterBridge"); old.destroy() }
                 detectedVideoUrl = null; detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
                 currentPageUrl = ""; videoTime = 0.0; videoDuration = 0.0
                 webView = createWebView()
@@ -198,15 +199,34 @@ class MainActivity : AppCompatActivity() {
         root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(14); bottomMargin = dp(130) })
     }
-    private fun buildTheaterClose() {
-        theaterCloseBtn = Button(this).apply {
-            text = "✕"; setTextColor(Color.WHITE); textSize = 18f
-            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(160, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
-            visibility = View.GONE; setOnClickListener { exitTheater() }
+    private fun buildTheaterOverlay() {
+        theaterOverlay = TheaterOverlayView(this).apply {
+            onExit = { exitTheater() }
+            onTogglePlay = { theaterCmd("playpause", 0.0) }
+            onSeekTo = { theaterCmd("seekto", it) }
+            onSeekBy = { theaterCmd("seekby", it) }
+            onRate = { theaterCmd("rate", it.toDouble()) }
+            onBrightness = { delta ->
+                val attrs = window.attributes
+                val cur = if (attrs.screenBrightness < 0f) 0.5f else attrs.screenBrightness
+                val next = (cur + delta).coerceIn(0.01f, 1f)
+                attrs.screenBrightness = next; window.attributes = attrs; next
+            }
+            onVolume = { delta ->
+                val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                val max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+                val cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+                val next = (cur + (delta * max).toInt().let { if (it == 0) (if (delta > 0) 1 else -1) else it })
+                    .coerceIn(0, max)
+                am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, next, 0)
+                if (max > 0) next.toFloat() / max else 0f
+            }
         }
-        root.addView(theaterCloseBtn, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END).apply {
-            rightMargin = dp(14); topMargin = dp(14) })
+        root.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
+    }
+    private fun theaterCmd(type: String, value: Double) {
+        webView.evaluateJavascript(
+            "if(window.__kinoxCmd)window.__kinoxCmd('$type',$value);", null)
     }
     private fun hideSystemBars() {
         WindowInsetsControllerCompat(window, root).apply {
@@ -439,42 +459,113 @@ class MainActivity : AppCompatActivity() {
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addressBar.visibility = View.GONE; toolbar.visibility = View.GONE
         floatingBtn.visibility = View.GONE; suggestBox.visibility = View.GONE
-        theaterCloseBtn.visibility = View.VISIBLE
         webView.setPadding(0, 0, 0, 0)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         hideSystemBars()
-        val js = """(function(){var v=window.__activeVideo||document.querySelector('video');
-            var el=v;
-            if(!el){var fs=document.querySelectorAll('iframe');var best=null,ba=0;
-              fs.forEach(function(f){var r=f.getBoundingClientRect();var a=r.width*r.height;if(a>ba){ba=a;best=f;}});el=best;}
-            if(!el)return;
+        theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+        theaterOverlay.update(videoTime, videoDuration, false)
+        theaterOverlay.bringToFront()
+        webView.evaluateJavascript(theaterJs(startAt), null)
+        toast("Theater KinoX" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
+    }
+    private fun theaterJs(startAt: Double): String = """
+        (function(){
+          var CSS='.jw-controls,.vjs-control-bar,.plyr__controls,.art-bottom,.art-controls,'+
+            'video::-webkit-media-controls{display:none!important}';
+          function hideControls(doc){
+            try{
+              if(!doc.getElementById('kinox-theater-style')){
+                var st=doc.createElement('style');st.id='kinox-theater-style';
+                st.textContent=CSS;(doc.head||doc.documentElement).appendChild(st);
+              }
+            }catch(e){}
+          }
+          function report(v){
+            try{KinoXTheaterBridge.state(v.currentTime||0,v.duration||0,!!v.paused);}catch(e){}
+          }
+          function armVideo(v,doc){
+            window.__kinoxVideo=v;
+            hideControls(doc);
+            v.controls=false;
+            if($startAt>0&&Math.abs((v.currentTime||0)-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
+            v.muted=false;v.volume=1.0;
+            var p=v.play();if(p&&p.catch)p.catch(function(){v.muted=true;v.play();});
+            setTimeout(function(){v.muted=false;v.volume=1.0;
+              var b=doc.querySelector('.ytp-unmute,.ytm-mute-button[aria-pressed="true"],[aria-label="Unmute"],[aria-label="Bật tiếng"]');
+              if(b)b.click();},400);
+            if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
+            window.__kinoxTheaterTimer=setInterval(function(){
+              v.controls=false;hideControls(doc);report(v);
+            },500);
+            report(v);
+          }
+          var v=window.__activeVideo||document.querySelector('video');
+          var el=v;
+          if(!el){
+            var fs=document.querySelectorAll('iframe');var best=null,ba=0;
+            fs.forEach(function(f){var r=f.getBoundingClientRect();var a=r.width*r.height;
+              if(a>ba){ba=a;best=f;}});
+            el=best;window.__kinoxIframe=best;
+          }
+          if(el){
             if(el.dataset.kinoxOldCss===undefined)el.dataset.kinoxOldCss=el.style.cssText||'';
             window.__kinoxTheaterEl=el;
-            el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;background:#000!important;object-fit:contain!important;';
-            if(v){v.controls=false;if($startAt>0&&Math.abs((v.currentTime||0)-$startAt)>3)v.currentTime=$startAt;
-            v.muted=false;v.volume=1.0;
-            var p=v.play(); if(p&&p.catch)p.catch(function(){v.muted=true;v.play();});
-            setTimeout(function(){v.muted=false;v.volume=1.0;var b=document.querySelector('.ytp-unmute,.ytm-mute-button[aria-pressed="true"],[aria-label="Unmute"],[aria-label="Bật tiếng"]');if(b)b.click();},400);}})();"""
-        webView.evaluateJavascript(js, null)
-        toast("Theater — nhấn Back để thoát" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
-    }
+            el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;'+
+              'height:100vh!important;z-index:2147483647!important;background:#000!important;object-fit:contain!important;';
+          }
+          hideControls(document);
+          if(v){armVideo(v,document);}
+          else if(window.__kinoxIframe){
+            try{
+              var idoc=window.__kinoxIframe.contentDocument;
+              var iv=idoc&&idoc.querySelector('video');
+              if(iv)armVideo(iv,idoc);
+            }catch(e){/* iframe cross-origin: overlay vẫn chạy, lệnh qua postMessage */}
+          }
+          window.__kinoxCmd=function(type,val){
+            var vid=window.__kinoxVideo;
+            if(!vid&&window.__kinoxIframe){
+              try{vid=window.__kinoxIframe.contentDocument.querySelector('video');}catch(e){}
+            }
+            if(vid){
+              try{
+                if(type==='playpause'){vid.paused?vid.play():vid.pause();}
+                else if(type==='seekto'){vid.currentTime=Math.min((vid.duration||val)-1,Math.max(0,val));}
+                else if(type==='seekby'){vid.currentTime=Math.min((vid.duration||1e9)-1,Math.max(0,(vid.currentTime||0)+val));}
+                else if(type==='rate'){vid.playbackRate=val;}
+                report(vid);
+              }catch(e){}
+              return;
+            }
+            var f=window.__kinoxIframe;
+            if(f&&f.contentWindow){
+              try{f.contentWindow.postMessage({kinox:type,value:val},'*');}catch(e){}
+            }
+          };
+        })();
+    """.trimIndent()
     private fun exitTheater() {
         theater = false
-        theaterCloseBtn.visibility = View.GONE
+        theaterOverlay.hide()
+        if (customView != null) chrome.onHideCustomView()
         addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         showSystemBars()
         layoutBars()
         webView.evaluateJavascript(
-            "(function(){var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
+            "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);" +
+            "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}" +
+            "var st=document.getElementById('kinox-theater-style');if(st)st.remove();" +
+            "var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';" +
+            "delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
         if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
             floatingBtn.visibility = View.VISIBLE
     }
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
-            customView != null -> chrome.onHideCustomView()
             theater -> exitTheater()
+            customView != null -> chrome.onHideCustomView()
             home.visibility == View.VISIBLE -> super.onBackPressed()
             webView.canGoBack() -> webView.goBack()
             else -> showHome()
@@ -502,6 +593,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    inner class TheaterBridge {
+        @JavascriptInterface fun state(time: Double, duration: Double, paused: Boolean) {
+            runOnUiThread {
+                videoTime = time; if (duration > 0) videoDuration = duration
+                if (theater) theaterOverlay.update(time, duration, paused)
+                val now = System.currentTimeMillis()
+                if (now - lastSave >= 5000 && duration > 30) { lastSave = now
+                    webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
+            }
+        }
+    }
     private val bridgeJs = """(function(){if(window.__kinox)return;window.__kinox=1;
         function report(u,p){try{if(u&&(u.indexOf('.m3u8')>=0||u.indexOf('.mp4')>=0)&&!/ads|doubleclick|analytics|favicon/.test(u))KinoXBridge.streamDetected(u,p);}catch(e){}}
         var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){report(u,2);return ox.apply(this,arguments);};
@@ -522,7 +624,8 @@ class MainActivity : AppCompatActivity() {
                 val lower = url.lowercase()
                 val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
                     !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url) &&
-                    !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower)
+                    !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower) &&
+                    !Regex("""(preview|trailer|thumb|poster|/ads?/|ad[-_]|doubleclick|analytics|favicon)""").containsMatchIn(lower)
                 if (isStream) {
                     val headers = HashMap<String, String>()
                     request?.requestHeaders?.let { headers.putAll(it) }
@@ -534,8 +637,11 @@ class MainActivity : AppCompatActivity() {
                     }.getOrNull()
                     if (!cookie.isNullOrEmpty() && headers.keys.none { it.equals("Cookie", true) }) headers["Cookie"] = cookie
                     if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotEmpty()) headers["Referer"] = pageUrl
-                    if (2 <= streamPriority) {
-                        detectedVideoUrl = url; detectedVideoHeaders = headers; streamPriority = 2
+                    // Ưu tiên .m3u8 hơn .mp4; Referer giữ nguyên của iframe trong requestHeaders,
+                    // chỉ bổ sung URL trang khi request không có Referer (ở trên).
+                    val prio = if (lower.contains(".m3u8")) 1 else 2
+                    if (prio <= streamPriority) {
+                        detectedVideoUrl = url; detectedVideoHeaders = headers; streamPriority = prio
                     }
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed &&
@@ -631,6 +737,12 @@ class MainActivity : AppCompatActivity() {
             root.addView(view, FrameLayout.LayoutParams(-1, -1))
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             hideSystemBars()
+            if (!theater) {
+                theater = true
+                theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+                webView.evaluateJavascript(theaterJs(0.0), null)
+            }
+            theaterOverlay.bringToFront()
         }
         override fun onHideCustomView() {
             val v = customView ?: return

@@ -19,6 +19,8 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.hls.offline.HlsDownloader
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
@@ -43,6 +45,7 @@ data class DownloadItem(
     val isHls get() = url.contains(".m3u8", true)
 }
 
+@OptIn(UnstableApi::class)
 object DownloadCache {
     @Volatile private var cache: Cache? = null
     fun get(context: Context): Cache = cache ?: synchronized(this) {
@@ -54,6 +57,7 @@ object DownloadCache {
     }
 }
 
+@OptIn(UnstableApi::class)
 object DownloadManager {
     private val gson = Gson()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -145,7 +149,10 @@ object DownloadManager {
             .setMimeType(MimeTypes.APPLICATION_M3U8)
             .setCustomCacheKey(item.url)
             .build()
-        val downloader = HlsDownloader(mediaItem, factory, DownloadCache.get(ctx))
+        val cacheFactory = CacheDataSource.Factory()
+            .setCache(DownloadCache.get(ctx))
+            .setUpstreamDataSourceFactory(factory)
+        val downloader = HlsDownloader.Factory(cacheFactory).create(mediaItem)
         var lastPct = -1
         downloader.download { _, bytesDownloaded, percent ->
             item.sizeBytes = bytesDownloaded
@@ -163,7 +170,8 @@ object DownloadManager {
                 if (item.isHls) {
                     val mediaItem = MediaItem.Builder().setUri(Uri.parse(item.url))
                         .setMimeType(MimeTypes.APPLICATION_M3U8).setCustomCacheKey(item.url).build()
-                    HlsDownloader(mediaItem, DownloadCache.get(context)).remove()
+                    val cacheFactory = CacheDataSource.Factory().setCache(DownloadCache.get(context))
+                    HlsDownloader.Factory(cacheFactory).create(mediaItem).remove()
                 } else if (item.localPath.isNotBlank()) File(item.localPath).delete()
             } catch (_: Exception) { }
         }

@@ -28,6 +28,7 @@ import kotlin.math.abs
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 
+@OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlayerActivity : AppCompatActivity() {
     companion object { const val RESULT_FALLBACK_THEATER = 999; const val RESULT_NEXT_EPISODE = 998 }
     private lateinit var player: ExoPlayer

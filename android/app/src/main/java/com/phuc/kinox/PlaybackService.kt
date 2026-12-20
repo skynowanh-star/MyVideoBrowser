@@ -79,9 +79,10 @@ class PlaybackService : Service() {
                     override fun onRewind() { PlaybackControl.handler?.onSeekBy(-10.0) }
                     override fun onSeekTo(pos: Long) { PlaybackControl.handler?.onSeekTo(pos / 1000.0) }
                     override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                        val event = if (Build.VERSION.SDK_INT >= 33)
+                        @Suppress("DEPRECATION")
+                        val event: android.view.KeyEvent? = if (Build.VERSION.SDK_INT >= 33)
                             mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, android.view.KeyEvent::class.java)
-                        else @Suppress("DEPRECATION") mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                        else mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                         if (event?.action == android.view.KeyEvent.ACTION_DOWN) {
                             when (event.keyCode) {
                                 android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> PlaybackControl.handler?.onPlay()

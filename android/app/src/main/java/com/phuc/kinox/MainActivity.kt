@@ -27,7 +27,16 @@ import com.google.gson.Gson
 import com.google.gson.JsonParser
 import java.io.ByteArrayInputStream
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
+
+data class DetectedVideo(
+    val url: String, var title: String = "", var duration: Double = 0.0,
+    val isHLS: Boolean = url.lowercase().contains(".m3u8"),
+    var headers: Map<String, String> = emptyMap(),
+    var timestamp: Long = System.currentTimeMillis(),
+    var score: Int = 0, var isPlaying: Boolean = false
+)
 
 class MainActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
@@ -52,6 +61,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var currentPageUrl: String = ""
     @Volatile private var detectedVideoUrl: String? = null
     @Volatile private var detectedVideoHeaders: Map<String, String> = emptyMap()
+    private val detectedVideos = CopyOnWriteArrayList<DetectedVideo>()
+    @Volatile private var bestVideoScore = Int.MIN_VALUE
+    private lateinit var btnMoreMenu: ImageButton
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var theaterOverlay: TheaterOverlayView
@@ -207,7 +219,7 @@ class MainActivity : AppCompatActivity() {
         TabManager.activeId = tab.id
         webView = tab.webView
         TabManager.tabs.forEach { it.webView.visibility = if (it.id == tab.id && !tab.homeVisible) View.VISIBLE else View.GONE }
-        detectedVideoUrl = null; detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
+        resetDetectedVideos()
         videoTime = 0.0; videoDuration = 0.0; nextEpisodeUrl = null
         currentPageUrl = tab.url
         floatingBtn.visibility = View.GONE
@@ -258,7 +270,7 @@ class MainActivity : AppCompatActivity() {
                 val old = webView
                 webContainer.removeView(old)
                 runCatching { old.stopLoading(); old.webChromeClient = null; old.removeJavascriptInterface("KinoXBridge"); old.removeJavascriptInterface("KinoXTheaterBridge"); old.destroy() }
-                detectedVideoUrl = null; detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
+                resetDetectedVideos()
                 currentPageUrl = ""; videoTime = 0.0; videoDuration = 0.0
                 val incog = isIncognitoActive()
                 webView = createWebView(incog)
@@ -365,45 +377,72 @@ class MainActivity : AppCompatActivity() {
         tabSquare.addView(tabCountLabel, FrameLayout.LayoutParams(-1, -1))
         tabBtn.addView(tabSquare, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
         toolbar.addView(tabBtn)
-        toolbar.addView(navIconBtn(R.drawable.ic_nav_more, "Menu tiện ích") { showUtilityMenu() })
+        btnMoreMenu = navIconBtn(R.drawable.ic_nav_more, "Menu tiện ích") { showUtilityMenu() }
+        if (Theme.dark(this)) btnMoreMenu.setColorFilter(Color.WHITE)
+        toolbar.addView(btnMoreMenu)
         wrap.addView(toolbar, LinearLayout.LayoutParams(-1, dp(52)))
         root.addView(wrap, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         updateShield()
     }
     private fun showUtilityMenu() {
-        val dialog = BottomSheetDialog(this)
+        // PopupWindow kính mờ chuẩn iOS: neo ngay trên góc phải nút •••, dùng cả ở Home lẫn WebView.
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(14), dp(10), dp(22))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
             background = GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat(); setColor(Theme.bg(this@MainActivity))
-                setStroke(1, Theme.border(this@MainActivity)) } }
+                cornerRadius = dp(20).toFloat(); setColor(Color.parseColor("#EB131822"))
+                setStroke((0.75f * resources.displayMetrics.density).toInt().coerceAtLeast(1),
+                    Color.parseColor("#33FFFFFF")) } }
+        lateinit var popup: PopupWindow
         fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
-                isClickable = true; setOnClickListener { dialog.dismiss(); click() } }
-            r.addView(ImageView(this).apply { setImageResource(icon); setColorFilter(Theme.text(this@MainActivity)) },
-                LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(14) })
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+                isClickable = true
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.TRANSPARENT) }
+                setOnClickListener { popup.dismiss(); click() } }
+            r.addView(ImageView(this).apply { setImageResource(icon); setColorFilter(Color.WHITE) },
+                LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(12) })
             val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(label(title, 16f, Theme.text(this)))
-            if (subtitle != null) texts.addView(label(subtitle, 12f, Theme.sub(this)))
+            texts.addView(label(title, 15f, Color.WHITE))
+            if (subtitle != null) texts.addView(label(subtitle, 11f, Color.parseColor("#99FFFFFF")))
             r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
             if (tick) r.addView(ImageView(this).apply {
-                setImageResource(R.drawable.ic_menu_check); setColorFilter(Theme.accent(this@MainActivity)) },
-                LinearLayout.LayoutParams(dp(20), dp(20)))
+                setImageResource(R.drawable.ic_menu_check); setColorFilter(Color.parseColor("#38BDF8")) },
+                LinearLayout.LayoutParams(dp(18), dp(18)))
             col.addView(r)
         }
-        row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
-        row(R.drawable.ic_menu_download, "Phim đã tải") {
-            startActivity(Intent(this, DownloadsActivity::class.java)) }
+        // Thứ tự đúng iOS: Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
+        row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
+        row(R.drawable.ic_menu_moon, "Ép nền tối web", null, Prefs.forceDarkWeb) { setForceDark(!Prefs.forceDarkWeb) }
+        row(R.drawable.ic_menu_desktop, "Chế độ Máy tính", null, Prefs.desktopSite) { setDesktopSite(!Prefs.desktopSite) }
         val bypassState = when (BypassManager.mode) {
             BypassMode.OFF -> "Tắt"; BypassMode.DPI -> "DPI"; else -> "Proxy" }
         row(R.drawable.ic_menu_shield, "Vượt chặn mạng", bypassState) { showSettings() }
-        row(R.drawable.ic_menu_desktop, "Chế độ Máy tính", null, Prefs.desktopSite) {
-            setDesktopSite(!Prefs.desktopSite) }
-        row(R.drawable.ic_menu_moon, "Ép nền tối web", null, Prefs.forceDarkWeb) {
-            setForceDark(!Prefs.forceDarkWeb) }
-        row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
-        dialog.setContentView(col); dialog.show()
+        row(R.drawable.ic_menu_download, "Phim đã tải") {
+            startActivity(Intent(this, DownloadsActivity::class.java)) }
+        row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
+        popup = PopupWindow(col, dp(230), LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
+            isFocusable = true; isOutsideTouchable = true; elevation = 24f
+            setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
+        }
+        col.measure(View.MeasureSpec.makeMeasureSpec(dp(230), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val xOff = btnMoreMenu.width - dp(230)
+        val yOff = -(col.measuredHeight + btnMoreMenu.height + dp(8))
+        popup.showAsDropDown(btnMoreMenu, xOff, yOff)
+    }
+    private fun showVideoPicker() {
+        val videos = detectedVideos.sortedWith(compareByDescending<DetectedVideo> { it.score }
+            .thenByDescending { it.timestamp })
+        if (videos.size < 2) { toast("Trang này chỉ có 1 video hợp lệ"); return }
+        val labels = videos.map { v ->
+            val dur = if (v.duration > 0) fmtTime(v.duration) else "--:--"
+            val host = Uri.parse(v.url).host ?: ""
+            "${v.title.ifBlank { host }} • $dur${if (v.isHLS) " • HLS" else ""}" +
+                if (v.isPlaying || v.url == detectedVideoUrl) " (Đang xem)" else ""
+        }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Chọn video để phát")
+            .setItems(labels) { _, i -> openPlayer(videos[i]) }
+            .setNegativeButton("Hủy", null).show()
     }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
@@ -413,6 +452,7 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
                 setColor(Color.argb(160, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
             visibility = View.GONE; setOnClickListener { openPlayer() }
+            setOnLongClickListener { showVideoPicker(); true }
         }
         root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(14); bottomMargin = dp(130) })
@@ -557,6 +597,41 @@ class MainActivity : AppCompatActivity() {
     }
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
+    // ---------- Smart sniffer state (thread-safe) ----------
+    private fun resetDetectedVideos() {
+        detectedVideos.clear(); detectedVideoUrl = null
+        detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
+        bestVideoScore = Int.MIN_VALUE
+    }
+    private fun isAdVideoUrl(url: String): Boolean {
+        val u = url.lowercase()
+        val words = listOf("banner","ads","advert","promo","sponsor","popup","doubleclick",
+            "exoclick","gif","preview","short_ad","vast","vpaid")
+        if (words.any { u.contains(it) }) return true
+        return Regex("(^|[^a-z0-9])(bet|88|club)([^a-z0-9]|$)").containsMatchIn(u)
+    }
+    /** Thêm/cập nhật ứng viên; mp4 ngắn không ghi đè m3u8 chính nhờ so điểm. Trả về true nếu là best mới. */
+    private fun upsertDetectedVideo(candidate: DetectedVideo): Boolean {
+        if (candidate.url.isBlank() || candidate.url.startsWith("blob:") || isAdVideoUrl(candidate.url)) return false
+        if (candidate.duration > 0 && candidate.duration < 30 && candidate.score < 150) return false
+        val existing = detectedVideos.firstOrNull { it.url == candidate.url }
+        if (existing == null) detectedVideos.add(candidate) else {
+            existing.title = candidate.title.ifBlank { existing.title }
+            if (candidate.duration > 0) existing.duration = candidate.duration
+            if (candidate.headers.isNotEmpty()) existing.headers = candidate.headers
+            existing.timestamp = candidate.timestamp
+            existing.score = maxOf(existing.score, candidate.score)
+            existing.isPlaying = candidate.isPlaying
+        }
+        val best = detectedVideos.maxWithOrNull(compareBy<DetectedVideo>({ it.score }, { it.timestamp })) ?: return false
+        val changed = detectedVideoUrl != best.url
+        detectedVideoUrl = best.url
+        if (best.headers.isNotEmpty()) detectedVideoHeaders = best.headers
+        streamPriority = if (best.isHLS) 1 else 2
+        bestVideoScore = best.score
+        return changed
+    }
+
     // ---------- Home ----------
     private fun showHome() {
         home.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
@@ -691,7 +766,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun openHistoryUrl(url: String) {
         hideHome(); autoPlayFromHistory = true
-        detectedVideoUrl = null; streamPriority = Int.MAX_VALUE
+        resetDetectedVideos()
         val target = normalizeUrl(url); urlField.setText(target)
         toast("Đang mở lại video...")
         webView.stopLoading(); webView.loadUrl(target)
@@ -704,16 +779,17 @@ class MainActivity : AppCompatActivity() {
         autoPlayFromHistory = false; autoPlayTimeout?.let { handler.removeCallbacks(it) }
         handler.postDelayed({ openPlayer() }, 1200)
     }
-    private fun openPlayer() {
+    private fun openPlayer(selected: DetectedVideo? = null) {
         val page = webView.url ?: return
         val saved = WatchHistoryManager.item(page)
         val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
-        val useTheater = BypassManager.mode != BypassMode.OFF || detectedVideoUrl == null ||
+        val streamUrl = selected?.url ?: detectedVideoUrl
+        val useTheater = BypassManager.mode != BypassMode.OFF || streamUrl == null ||
             page.contains("youtube.com") || page.contains("facebook.com")
         if (useTheater) enterTheater(startAt)
         else {
-            val headers = HashMap(detectedVideoHeaders)
+            val headers = HashMap(selected?.headers?.takeIf { it.isNotEmpty() } ?: detectedVideoHeaders)
             fun putIfMissing(key: String, value: String) {
                 if (value.isNotBlank() && headers.keys.none { it.equals(key, true) }) headers[key] = value
             }
@@ -723,13 +799,13 @@ class MainActivity : AppCompatActivity() {
             putIfMissing("User-Agent", webView.settings.userAgentString ?: "")
             if (headers.keys.none { it.equals("Cookie", true) }) {
                 val cookie = runCatching {
-                    listOfNotNull(CookieManager.getInstance().getCookie(detectedVideoUrl ?: ""),
+                    listOfNotNull(CookieManager.getInstance().getCookie(streamUrl ?: ""),
                         CookieManager.getInstance().getCookie(page)).distinct().joinToString("; ")
                 }.getOrDefault("")
                 putIfMissing("Cookie", cookie)
             }
             playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
-                putExtra("stream", detectedVideoUrl); putExtra("pageUrl", page)
+                putExtra("stream", streamUrl); putExtra("pageUrl", page)
                 putExtra("title", webView.title ?: "")
                 putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
                 putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
@@ -758,7 +834,7 @@ class MainActivity : AppCompatActivity() {
         // Tìm nguồn video: direct thì điều khiển webView chính, iframe thì nạp riêng
         // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
         val probe = """(function() {
-          var v = document.querySelector('video');
+          var v = window.__kinoxBestVideo || window.__kinoxLastPlayedVideo || document.querySelector('video');
           if (v && (v.currentSrc || v.src)) return JSON.stringify({type: 'direct', time: v.currentTime || 0});
           var iframes = Array.from(document.querySelectorAll('iframe'));
           var best = iframes.filter(f => f.src && f.src.startsWith('http') && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
@@ -809,7 +885,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun onPageFinished(view: WebView?, url: String?) {
                     view?.evaluateJavascript(theaterWebJs(startAt), null)
-                    if (Prefs.adBlock) view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+                    if (Prefs.adBlock) {
+                        view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+                        view?.evaluateJavascript(adBlockJs(url), null)
+                    }
                 }
                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                     android.util.Log.e("KinoX", "theaterWebView render gone, didCrash=" + (detail?.didCrash() ?: false))
@@ -1097,13 +1176,31 @@ class MainActivity : AppCompatActivity() {
                 if (duration > 30) maybeAutoPlay()
             }
         }
-        @JavascriptInterface fun streamDetected(url: String, priority: Int) {
+        @JavascriptInterface fun streamDetected(url: String, score: Int) {
+            // score: m3u8 ~100, mp4 ~40 -> mp4 ngắn/lạ không ghi đè m3u8 chính.
+            val changed = upsertDetectedVideo(DetectedVideo(url = url, score = score))
             runOnUiThread {
-                if (priority <= streamPriority && (url.contains(".m3u8") || url.contains(".mp4"))) {
-                    detectedVideoUrl = url; streamPriority = priority
-                    if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
-                    maybeAutoPlay()
+                if (home.visibility != View.VISIBLE && !theater && customView == null &&
+                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                if (changed) maybeAutoPlay()
+            }
+        }
+        @JavascriptInterface fun videoCandidates(json: String) {
+            try {
+                val arr = JsonParser.parseString(json).asJsonArray
+                for (el in arr) {
+                    val o = el.asJsonObject
+                    upsertDetectedVideo(DetectedVideo(
+                        url = o.get("url")?.asString ?: continue,
+                        title = o.get("title")?.asString ?: "",
+                        duration = o.get("duration")?.asDouble ?: 0.0,
+                        score = o.get("score")?.asInt ?: 0,
+                        isPlaying = o.get("playing")?.asBoolean ?: false))
                 }
+            } catch (e: Exception) { }
+            runOnUiThread {
+                if (home.visibility != View.VISIBLE && !theater && customView == null &&
+                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
             }
         }
     }
@@ -1124,14 +1221,153 @@ class MainActivity : AppCompatActivity() {
         try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
         Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
         document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(e){}
-        function report(u,p){try{if(u&&(u.indexOf('.m3u8')>=0||u.indexOf('.mp4')>=0)&&!/ads|doubleclick|analytics|favicon/.test(u))KinoXBridge.streamDetected(u,p);}catch(e){}}
-        var ox=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){report(u,2);return ox.apply(this,arguments);};
-        var of=window.fetch;window.fetch=function(u){try{report(typeof u==='string'?u:u.url,2);}catch(e){}return of.apply(this,arguments);};
-        setInterval(function(){var v=document.querySelector('video');if(v){window.__activeVideo=v;
-            if(v.currentSrc&&v.currentSrc.indexOf('blob:')!==0)report(v.currentSrc,1);
-            try{KinoXBridge.videoDetected(v.currentTime||0,v.duration||0);}catch(e){}}
-            try{performance.getEntriesByType('resource').forEach(function(r){report(r.name,3);});}catch(e){}
-        },500);})();"""
+        var AD=['banner','ads','advert','promo','sponsor','popup','doubleclick','exoclick','gif','preview','short_ad','vast','vpaid'];
+        function adUrl(u){if(!u)return true;var s=String(u).toLowerCase();
+          for(var i=0;i<AD.length;i++)if(s.indexOf(AD[i])>=0)return true;
+          return /(^|[^a-z0-9])(bet|88|club)([^a-z0-9]|$)/.test(s);}
+        function srcOf(v){return v.currentSrc||v.src||'';}
+        function isAdBanner(v,total){
+          var r=v.getBoundingClientRect();
+          if(v.loop&&v.muted)return true;
+          if(r.width<220||r.height<130)return true;
+          if(r.height>0&&r.width/r.height>3.2)return true;
+          if(adUrl(srcOf(v)))return true;
+          if(v.duration>0&&v.duration<30){
+            var userClip=(total===1&&r.width>=320&&!v.muted&&window.__kinoxLastPlayedVideo===v);
+            if(!userClip)return true;
+          }
+          return false;
+        }
+        function visibleRatio(v){
+          var r=v.getBoundingClientRect();if(r.height<=0)return 0;
+          var top=Math.max(r.top,0),bot=Math.min(r.bottom,window.innerHeight);
+          return Math.max(0,bot-top)/r.height;
+        }
+        function scoreVideo(v){
+          var vr=visibleRatio(v),score=0;
+          if(!v.paused&&v.currentTime>0&&vr>0.3)score+=200;
+          if(window.__kinoxLastPlayedVideo===v&&vr>0.2)score+=150;
+          if(vr>=0.5)score+=100;
+          if(srcOf(v).indexOf('.m3u8')>=0)score+=60;
+          if(v.duration>=120)score+=40;else if(v.duration>=30)score+=20;
+          if(vr<=0.05)score-=200;
+          return score;
+        }
+        document.addEventListener('play',function(e){
+          var v=e.target;
+          if(v&&v.tagName==='VIDEO'){
+            var all=document.querySelectorAll('video');
+            if(!isAdBanner(v,all.length))window.__kinoxLastPlayedVideo=v;
+            setTimeout(scan,300);
+          }
+        },true);
+        function report(u,score){try{
+          if(u&&(u.indexOf('.m3u8')>=0||u.indexOf('.mp4')>=0)&&u.indexOf('blob:')!==0&&!adUrl(u))
+            KinoXBridge.streamDetected(u,score);}catch(e){}}
+        var ox=XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open=function(m,u){report(u,String(u).indexOf('.m3u8')>=0?100:40);return ox.apply(this,arguments);};
+        var of=window.fetch;
+        window.fetch=function(u){try{var s=typeof u==='string'?u:u.url;report(s,String(s).indexOf('.m3u8')>=0?100:40);}catch(e){}return of.apply(this,arguments);};
+        function scan(){
+          try{
+            var all=Array.from(document.querySelectorAll('video'));
+            var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
+            var cands=[];
+            valid.forEach(function(v){
+              var src=srcOf(v);
+              if(src&&src.indexOf('blob:')!==0&&(src.indexOf('.m3u8')>=0||src.indexOf('.mp4')>=0)&&!adUrl(src)){
+                cands.push({url:src,title:document.title||'',duration:v.duration||0,
+                  score:scoreVideo(v),playing:!v.paused&&v.currentTime>0});
+              }
+            });
+            if(cands.length)KinoXBridge.videoCandidates(JSON.stringify(cands));
+            var best=null,bs=-1e9;
+            valid.forEach(function(v){var sc=scoreVideo(v);if(sc>bs){bs=sc;best=v;}});
+            if(best){window.__activeVideo=best;window.__kinoxBestVideo=best;
+              try{KinoXBridge.videoDetected(best.currentTime||0,best.duration||0);}catch(e){}}
+            performance.getEntriesByType('resource').forEach(function(r){
+              report(r.name,String(r.name).indexOf('.m3u8')>=0?90:30);});
+          }catch(e){}
+        }
+        scan();setInterval(scan,500);})();"""
+
+    /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
+    private fun adBlockJs(pageUrl: String?): String {
+        if (!Prefs.adBlock || AdBlockManager.isCleanDomain(pageUrl)) return ""
+        return """(function(){if(window.__kinoxAdGuard)return;window.__kinoxAdGuard=1;
+        try{window.open=function(){return null;};}catch(e){}
+        var lastTouch=0;
+        document.addEventListener('pointerdown',function(){lastTouch=Date.now();},true);
+        document.addEventListener('touchstart',function(){lastTouch=Date.now();},true);
+        try{
+          var origClick=HTMLAnchorElement.prototype.click;
+          HTMLAnchorElement.prototype.click=function(){
+            try{
+              if(this.hostname&&location.hostname&&this.hostname!==location.hostname&&
+                 Date.now()-lastTouch>1500)return;
+            }catch(e){}
+            return origClick.apply(this,arguments);
+          };
+        }catch(e){}
+        function isTrap(el){
+          if(!el||!el.getBoundingClientRect)return false;
+          var r=el.getBoundingClientRect(),cs=getComputedStyle(el);
+          var big=r.width>=window.innerWidth*0.5&&r.height>=window.innerHeight*0.3;
+          var transparent=parseFloat(cs.opacity||'1')===0||
+            cs.backgroundColor==='transparent'||cs.backgroundColor==='rgba(0, 0, 0, 0)';
+          return big&&transparent&&(cs.position==='fixed'||cs.position==='absolute');
+        }
+        document.addEventListener('click',function(e){
+          try{
+            var a=e.target&&e.target.closest?e.target.closest('a'):null;
+            var trap=isTrap(e.target)||(a&&isTrap(a));
+            var blankOut=a&&a.target==='_blank'&&a.hostname&&location.hostname&&
+              a.hostname!==location.hostname;
+            if(trap||blankOut){
+              e.preventDefault();e.stopImmediatePropagation();
+              var bad=trap?(a||e.target):a;
+              if(bad&&bad.remove)bad.remove();
+            }
+          }catch(err){}
+        },true);
+        var KEYS=['float','sticky-ad','catfish','balloon','popup','overlay-ad','banner-ad','ad-box','quangcao','qc-'];
+        function cleanup(){
+          try{
+            var mainVideo=window.__kinoxBestVideo||window.__kinoxLastPlayedVideo;
+            document.querySelectorAll('body *').forEach(function(el){
+              if(mainVideo&&(el===mainVideo||el.contains(mainVideo)))return;
+              var cs=getComputedStyle(el);
+              if(cs.position!=='fixed'&&cs.position!=='sticky')return;
+              var z=parseInt(cs.zIndex||'0',10)||0;
+              var r=el.getBoundingClientRect();
+              var idc=((el.id||'')+' '+(el.className&&el.className.baseVal!==undefined?'':(el.className||''))).toLowerCase();
+              var keyHit=KEYS.some(function(k){return idc.indexOf(k)>=0;});
+              var linkOut=false;
+              el.querySelectorAll&&el.querySelectorAll('a[href]').forEach(function(a){
+                if(a.hostname&&location.hostname&&a.hostname!==location.hostname)linkOut=true;});
+              var gif=!!(el.querySelector&&el.querySelector('img[src*=".gif"]'));
+              var bannerVid=!!(el.querySelector&&el.querySelector('video[autoplay][muted][loop]'));
+              var emptyCover=r.width>=window.innerWidth*0.7&&r.height>=window.innerHeight*0.5&&
+                cs.position==='fixed'&&!(el.querySelector&&el.querySelector('video'))&&
+                !(el.textContent||'').trim();
+              if(emptyCover||(z>=99&&(linkOut||gif||bannerVid||keyHit))){
+                el.style.setProperty('display','none','important');
+                el.style.setProperty('pointer-events','none','important');
+                if(el.remove)el.remove();
+              }
+            });
+          }catch(e){}
+        }
+        cleanup();
+        var timer=null;
+        try{
+          new MutationObserver(function(){
+            if(timer)clearTimeout(timer);
+            timer=setTimeout(cleanup,300);
+          }).observe(document.documentElement,{childList:true,subtree:true});
+        }catch(e){}
+        })();"""
+    }
 
     private val client = object : WebViewClient() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -1144,7 +1380,8 @@ class MainActivity : AppCompatActivity() {
                 val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
                     !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url) &&
                     !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower) &&
-                    !Regex("""(preview|trailer|thumb|poster|/ads?/|ad[-_]|doubleclick|analytics|favicon)""").containsMatchIn(lower)
+                    !isAdVideoUrl(url) &&
+                    !Regex("""(trailer|thumb|poster|/ads?/|ad[-_]|analytics|favicon)""").containsMatchIn(lower)
                 if (isStream) {
                     val headers = HashMap<String, String>()
                     request?.requestHeaders?.let { headers.putAll(it) }
@@ -1158,9 +1395,11 @@ class MainActivity : AppCompatActivity() {
                     if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotEmpty()) headers["Referer"] = pageUrl
                     // Ưu tiên .m3u8 hơn .mp4; Referer giữ nguyên của iframe trong requestHeaders,
                     // chỉ bổ sung URL trang khi request không có Referer (ở trên).
-                    val prio = if (lower.contains(".m3u8")) 1 else 2
-                    if (view === webView && prio <= streamPriority) {
-                        detectedVideoUrl = url; detectedVideoHeaders = headers; streamPriority = prio
+                    val isHls = lower.contains(".m3u8")
+                    if (view === webView) {
+                        upsertDetectedVideo(DetectedVideo(
+                            url = url, headers = headers,
+                            score = if (isHls) 100 else 40))
                     }
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed &&
@@ -1195,7 +1434,7 @@ class MainActivity : AppCompatActivity() {
             if (tab != null && url != null) { tab.url = url }
             if (view !== webView) return
             currentPageUrl = url ?: ""
-            detectedVideoUrl = null; streamPriority = Int.MAX_VALUE; nextEpisodeUrl = null
+            resetDetectedVideos(); nextEpisodeUrl = null
             progress.visibility = View.VISIBLE
             if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
         }
@@ -1205,7 +1444,10 @@ class MainActivity : AppCompatActivity() {
                 tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
             }
             view?.evaluateJavascript(bridgeJs, null)
-            if (Prefs.adBlock) view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+            if (Prefs.adBlock) {
+                view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+                view?.evaluateJavascript(adBlockJs(url), null)
+            }
             view?.evaluateJavascript(forceDarkJs(), null)
             if (view !== webView) return
             currentPageUrl = url ?: ""

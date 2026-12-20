@@ -79,15 +79,25 @@ fun fmtTime(sec: Double): String {
 
 object AdBlockManager {
     fun init() { domains.size }
-    private val domains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","popads.net","popcash.net","exoclick.com","juicyads.com","propellerads.com","mgid.com","taboola.com","outbrain.com","adsterra.com","clickadu.com","hilltopads.net","tsyndicate.com","acscdn.com")
+    private val domains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","popads.net","popcash.net","exoclick.com","juicyads.com","propellerads.com","mgid.com","taboola.com","outbrain.com","adsterra.com","clickadu.com","hilltopads.net","tsyndicate.com","acscdn.com","onclkds.com","monetag.com","trafficjunky.com")
+    private val patterns = listOf("popads","popcash","adsterra","propellerads","exoclick","clickadu","hilltopads","juicyads","mgid","tsyndicate","acscdn","onclkds","monetag","trafficjunky","doubleclick","googlesyndication","adserver","vast","banner")
+    private val cleanDomains = listOf("youtube.com","google.com","facebook.com","x.com","github.com")
+    fun isCleanDomain(url: String?): Boolean {
+        val host = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
+        return cleanDomains.any { host == it || host.endsWith(".$it") }
+    }
     fun isAdUrl(url: String?): Boolean = shouldBlock(url)
     fun shouldBlock(url: String?): Boolean {
         if (!Prefs.adBlock || url.isNullOrBlank()) return false
+        val lower = url.lowercase()
         val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        return domains.any { host == it || host.endsWith(".$it") || url.contains(it) }
+        if (domains.any { host == it || host.endsWith(".$it") }) return true
+        // Mẫu quảng cáo trong host/path; tránh chặn trang chính domain sạch chỉ vì chữ banner trong query.
+        if (isCleanDomain(url)) return false
+        return patterns.any { lower.contains(it) }
     }
     fun emptyResponse() = WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-    const val CSS_JS = """(function(){var s=document.createElement('style');s.textContent='.adsbygoogle,[id^=div-gpt-ad],.ad-banner,.popup-ad,#ad-overlay{display:none!important}';(document.head||document.documentElement).appendChild(s);})();"""
+    const val CSS_JS = """(function(){var s=document.getElementById('kinox-adblock-css');if(!s){s=document.createElement('style');s.id='kinox-adblock-css';s.textContent='.adsbygoogle,[id^=div-gpt-ad],.ad-banner,.popup-ad,#ad-overlay{display:none!important}';(document.head||document.documentElement).appendChild(s);}})();"""
 }
 
 data class WatchHistoryItem(val url: String, var title: String, var currentTime: Double, var duration: Double, var updatedAt: Long)

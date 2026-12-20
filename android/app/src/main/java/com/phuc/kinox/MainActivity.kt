@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +16,7 @@ import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +24,7 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlinx.coroutines.*
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import java.io.ByteArrayInputStream
 import java.net.URL
 import kotlin.math.abs
@@ -44,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var theaterOverlay: TheaterOverlayView
+    private lateinit var theaterContainer: FrameLayout
+    private var theaterWebView: WebView? = null
+    private var theaterStartAt = 0.0
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
             toast("Đang chuyển sang chế độ Theater...")
@@ -116,12 +122,12 @@ class MainActivity : AppCompatActivity() {
     private fun recreateWebViewAfterRendererGone() {
         runOnUiThread {
             try {
-                if (customView != null) { root.removeView(customView); customView = null; customCallback = null }
-                theater = false; theaterOverlay.hide()
+                if (customView != null) { (customView?.parent as? ViewGroup)?.removeView(customView); customView = null; customCallback = null }
+                theater = false; theaterOverlay.hide(); destroyTheaterWebView(); theaterContainer.visibility = View.GONE
                 floatingBtn.visibility = View.GONE
                 addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                showSystemBars()
+                exitFullscreen()
                 val old = webView
                 root.removeView(old)
                 runCatching { old.stopLoading(); old.webChromeClient = null; old.removeJavascriptInterface("KinoXBridge"); old.removeJavascriptInterface("KinoXTheaterBridge"); old.destroy() }
@@ -222,20 +228,42 @@ class MainActivity : AppCompatActivity() {
                 if (max > 0) next.toFloat() / max else 0f
             }
         }
-        root.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
+        theaterContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            elevation = 100f
+            visibility = View.GONE
+            setPadding(0, 0, 0, 0)
+            isClickable = false
+        }
+        theaterContainer.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(theaterContainer, FrameLayout.LayoutParams(-1, -1))
     }
     private fun theaterCmd(type: String, value: Double) {
-        webView.evaluateJavascript(
+        val target = theaterWebView ?: webView
+        target.evaluateJavascript(
             "if(window.__kinoxCmd)window.__kinoxCmd('$type',$value);", null)
     }
-    private fun hideSystemBars() {
-        WindowInsetsControllerCompat(window, root).apply {
+    private fun enterFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
+        if (::theaterContainer.isInitialized) theaterContainer.setPadding(0, 0, 0, 0)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsetsCompat.Type.systemBars()) }
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
     }
-    private fun showSystemBars() {
-        WindowInsetsControllerCompat(window, root).show(WindowInsetsCompat.Type.systemBars())
+    private fun exitFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        WindowInsetsControllerCompat(window, window.decorView)
+            .show(WindowInsetsCompat.Type.systemBars())
     }
+    private fun hideSystemBars() = enterFullscreen()
+    private fun showSystemBars() = exitFullscreen()
     private fun buildSuggest() {
         suggestBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE
             background = glass(dp(16).toFloat(), if (Theme.dark(this@MainActivity)) Color.argb(235, 19, 24, 36) else Color.WHITE)
@@ -454,19 +482,157 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun enterTheater(startAt: Double) {
-        theater = true; hideHome()
+        theater = true; theaterStartAt = startAt; hideHome()
         webView.visibility = View.VISIBLE
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addressBar.visibility = View.GONE; toolbar.visibility = View.GONE
         floatingBtn.visibility = View.GONE; suggestBox.visibility = View.GONE
         webView.setPadding(0, 0, 0, 0)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        hideSystemBars()
+        theaterContainer.setBackgroundColor(Color.BLACK)
+        theaterContainer.setPadding(0, 0, 0, 0)
+        theaterContainer.visibility = View.VISIBLE
+        enterFullscreen()
         theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
         theaterOverlay.update(videoTime, videoDuration, false)
         theaterOverlay.bringToFront()
-        webView.evaluateJavascript(theaterJs(startAt), null)
         toast("Theater KinoX" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
+        // Tìm nguồn video: direct thì điều khiển webView chính, iframe thì nạp riêng
+        // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
+        val probe = """(function() {
+          var v = document.querySelector('video');
+          if (v && (v.currentSrc || v.src)) return JSON.stringify({type: 'direct', time: v.currentTime || 0});
+          var iframes = Array.from(document.querySelectorAll('iframe'));
+          var best = iframes.filter(f => f.src && f.src.startsWith('http') && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
+                            .sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
+          if (best) return JSON.stringify({type: 'iframe', src: best.src});
+          return JSON.stringify({type: 'none'});
+        })();"""
+        webView.evaluateJavascript(probe) { raw ->
+            if (!theater) return@evaluateJavascript
+            var type = "none"; var src = ""
+            try {
+                val inner = JsonParser.parseString(raw).asString
+                val obj = JsonParser.parseString(inner).asJsonObject
+                type = obj.get("type")?.asString ?: "none"
+                src = obj.get("src")?.asString ?: ""
+            } catch (e: Exception) { }
+            if (type == "iframe" && src.startsWith("http")) startTheaterWebView(src, startAt)
+            else {
+                // Direct/none: container trong suốt để thấy webView chính bên dưới.
+                theaterContainer.setBackgroundColor(Color.TRANSPARENT)
+                webView.evaluateJavascript(theaterJs(startAt), null)
+            }
+            theaterOverlay.bringToFront()
+        }
+    }
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun startTheaterWebView(iframeSrc: String, startAt: Double) {
+        destroyTheaterWebView()
+        runCatching { webView.onPause() }
+        val tw = WebView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.allowContentAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    try {
+                        val url = request?.url?.toString()
+                        if (url != null && AdBlockManager.isAdUrl(url)) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        }
+                    } catch (_: Throwable) { }
+                    return super.shouldInterceptRequest(view, request)
+                }
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    view?.evaluateJavascript(theaterWebJs(startAt), null)
+                    if (Prefs.adBlock) view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+                }
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    android.util.Log.e("KinoX", "theaterWebView render gone, didCrash=" + (detail?.didCrash() ?: false))
+                    runOnUiThread { if (theater) exitTheater() }
+                    return true
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    // Đã ở Theater phủ kín; không cho player web bung custom view riêng.
+                    callback?.onCustomViewHidden()
+                }
+            }
+        }
+        theaterWebView = tw
+        theaterContainer.setBackgroundColor(Color.BLACK)
+        theaterContainer.addView(tw, 0, FrameLayout.LayoutParams(-1, -1))
+        theaterOverlay.bringToFront()
+        val referer = currentPageUrl.ifBlank { webView.url ?: "" }
+        if (referer.isNotBlank()) tw.loadUrl(iframeSrc, mapOf("Referer" to referer))
+        else tw.loadUrl(iframeSrc)
+    }
+    private fun theaterWebJs(startAt: Double): String = """
+        (function(){
+          var CSS='.jw-controls,.vjs-control-bar,.plyr__controls,.art-bottom,.art-controls,.dplayer-controller,'+
+            'video::-webkit-media-controls{display:none!important}'+
+            'body,html{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
+            'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
+            'object-fit:contain!important;background:#000!important}';
+          function hideControls(){
+            try{
+              if(!document.getElementById('kinox-theater-style')){
+                var st=document.createElement('style');st.id='kinox-theater-style';
+                st.textContent=CSS;(document.head||document.documentElement).appendChild(st);
+              }
+            }catch(e){}
+          }
+          function report(v){
+            try{KinoXTheaterBridge.state(v.currentTime||0,v.duration||0,!!v.paused);}catch(e){}
+          }
+          var sought=false;
+          function arm(){
+            hideControls();
+            var v=document.querySelector('video');
+            if(!v)return;
+            window.__kinoxVideo=v;
+            v.controls=false;
+            if(!sought&&$startAt>0&&v.duration&&Math.abs((v.currentTime||0)-$startAt)>3){
+              try{v.currentTime=$startAt;sought=true;}catch(e){}
+            }
+            v.muted=false;v.volume=1.0;
+            if(v.paused){var p=v.play();if(p&&p.catch)p.catch(function(){});}
+            report(v);
+          }
+          window.__kinoxCmd=function(type,val){
+            var v=window.__kinoxVideo||document.querySelector('video');
+            if(!v)return;
+            try{
+              if(type==='playpause'){v.paused?v.play():v.pause();}
+              else if(type==='seekto'){v.currentTime=Math.min((v.duration||val)-1,Math.max(0,val));}
+              else if(type==='seekby'){v.currentTime=Math.min((v.duration||1e9)-1,Math.max(0,(v.currentTime||0)+val));}
+              else if(type==='rate'){v.playbackRate=val;}
+              report(v);
+            }catch(e){}
+          };
+          arm();
+          if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
+          window.__kinoxTheaterTimer=setInterval(arm,500);
+        })();
+    """.trimIndent()
+    private fun destroyTheaterWebView() {
+        val tw = theaterWebView ?: return
+        theaterWebView = null
+        runCatching {
+            tw.evaluateJavascript(
+                "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}", null)
+            tw.stopLoading(); tw.webChromeClient = null
+            tw.removeJavascriptInterface("KinoXTheaterBridge")
+            (tw.parent as? ViewGroup)?.removeView(tw)
+            tw.destroy()
+        }
     }
     private fun theaterJs(startAt: Double): String = """
         (function(){
@@ -545,14 +711,18 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
     private fun exitTheater() {
+        val hadTheaterWebView = theaterWebView != null
         theater = false
         theaterOverlay.hide()
+        destroyTheaterWebView()
+        theaterContainer.visibility = View.GONE
         if (customView != null) chrome.onHideCustomView()
+        if (hadTheaterWebView) runCatching { webView.onResume() }
         addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        showSystemBars()
+        exitFullscreen()
         layoutBars()
-        webView.evaluateJavascript(
+        if (!hadTheaterWebView) webView.evaluateJavascript(
             "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);" +
             "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}" +
             "var st=document.getElementById('kinox-theater-style');if(st)st.remove();" +
@@ -734,9 +904,12 @@ class MainActivity : AppCompatActivity() {
             customView = view; customCallback = callback
             floatingBtn.visibility = View.GONE; addressBar.visibility = View.GONE
             toolbar.visibility = View.GONE; suggestBox.visibility = View.GONE
-            root.addView(view, FrameLayout.LayoutParams(-1, -1))
+            theaterContainer.setBackgroundColor(Color.BLACK)
+            theaterContainer.setPadding(0, 0, 0, 0)
+            theaterContainer.visibility = View.VISIBLE
+            theaterContainer.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            hideSystemBars()
+            enterFullscreen()
             if (!theater) {
                 theater = true
                 theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
@@ -746,12 +919,13 @@ class MainActivity : AppCompatActivity() {
         }
         override fun onHideCustomView() {
             val v = customView ?: return
-            root.removeView(v); customView = null
+            (v.parent as? ViewGroup)?.removeView(v); customView = null
             customCallback?.onCustomViewHidden(); customCallback = null
             if (!theater) {
+                theaterContainer.visibility = View.GONE
                 addressBar.visibility = View.VISIBLE; toolbar.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                showSystemBars(); layoutBars()
+                exitFullscreen(); layoutBars()
                 if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
                     floatingBtn.visibility = View.VISIBLE
             }
@@ -874,5 +1048,5 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         if (videoDuration > 0) webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
     }
-    override fun onDestroy() { scope.cancel(); runCatching { webView.destroy() }; super.onDestroy() }
+    override fun onDestroy() { scope.cancel(); destroyTheaterWebView(); runCatching { webView.destroy() }; super.onDestroy() }
 }

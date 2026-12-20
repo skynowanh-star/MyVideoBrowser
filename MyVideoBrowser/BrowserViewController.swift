@@ -42,11 +42,13 @@ final class BrowserViewController: UIViewController {
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
     private let homeButton = UIButton(type: .system)
-    private let historyButton = UIButton(type: .system)
-    private let shieldButton = UIButton(type: .system)
-    private let settingsButton = UIButton(type: .system)
     private let tabsButton = UIButton(type: .system)
-    private let downloadsButton = UIButton(type: .system)
+    private let tabCountView = UIView()
+    private let tabCountLabel = UILabel()
+    private let menuButton = UIButton(type: .system)
+    private let bypassDot = UIView()
+    private var pinWidthConstraint: NSLayoutConstraint?
+    private var reloadWidthConstraint: NSLayoutConstraint?
     private let webContainer = UIView()
     private var nextEpisodeURL: URL?
     private let urlTextField = UITextField()
@@ -161,6 +163,7 @@ final class BrowserViewController: UIViewController {
         suggestionPanel.layer.borderColor = ThemeManager.cardBorder.cgColor
         blockedBanner.layer.borderColor = ThemeManager.cardBorder.cgColor
         historyToast.layer.borderColor = ThemeManager.cardBorder.cgColor
+        updateTabsButton()
         setNeedsStatusBarAppearanceUpdate()
     }
 
@@ -344,12 +347,9 @@ final class BrowserViewController: UIViewController {
     }
 
     private func updateTabsButton() {
-        let count = TabManager.shared.tabs.count
-        tabsButton.setTitle("\(count)", for: .normal)
-        tabsButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        tabsButton.layer.borderWidth = 1.2
-        tabsButton.layer.borderColor = ThemeManager.primaryText.cgColor
-        tabsButton.layer.cornerRadius = 6
+        tabCountLabel.text = "\(TabManager.shared.tabs.count)"
+        tabCountView.layer.borderColor = ThemeManager.primaryText.cgColor
+        tabCountLabel.textColor = ThemeManager.primaryText
     }
 
     private func updateIncognitoAppearance() {
@@ -505,6 +505,10 @@ final class BrowserViewController: UIViewController {
         searchIcon.contentMode = .scaleAspectFit
         searchIcon.translatesAutoresizingMaskIntoConstraints = false
         urlPill.addSubview(searchIcon)
+        bypassDot.layer.cornerRadius = 3
+        bypassDot.isHidden = true
+        bypassDot.translatesAutoresizingMaskIntoConstraints = false
+        urlPill.addSubview(bypassDot)
 
         urlTextField.borderStyle = .none
         urlTextField.textColor = ThemeManager.primaryText
@@ -546,14 +550,38 @@ final class BrowserViewController: UIViewController {
         configureBarButton(backButton, symbol: "chevron.left", action: #selector(backTapped))
         configureBarButton(forwardButton, symbol: "chevron.right", action: #selector(forwardTapped))
         configureBarButton(homeButton, symbol: "house", action: #selector(homeTapped))
-        configureBarButton(historyButton, symbol: "clock", action: #selector(historyTapped))
-        configureBarButton(shieldButton, symbol: "shield", action: #selector(shieldTapped))
-        configureBarButton(settingsButton, symbol: "gearshape", action: #selector(settingsTapped))
-        tabsButton.tintColor = ThemeManager.primaryText
-        tabsButton.setTitleColor(ThemeManager.primaryText, for: .normal)
         tabsButton.addTarget(self, action: #selector(tabsTapped), for: .touchUpInside)
-        configureBarButton(downloadsButton, symbol: "arrow.down.circle", action: #selector(downloadsTapped))
+        tabCountView.layer.cornerRadius = 6
+        tabCountView.layer.borderWidth = 1.5
+        tabCountView.layer.borderColor = ThemeManager.primaryText.cgColor
+        tabCountView.isUserInteractionEnabled = false
+        tabCountView.translatesAutoresizingMaskIntoConstraints = false
+        tabsButton.addSubview(tabCountView)
+        tabCountLabel.font = .systemFont(ofSize: 12, weight: .bold)
+        tabCountLabel.textColor = ThemeManager.primaryText
+        tabCountLabel.textAlignment = .center
+        tabCountLabel.isUserInteractionEnabled = false
+        tabCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        tabCountView.addSubview(tabCountLabel)
+        NSLayoutConstraint.activate([
+            tabCountView.centerXAnchor.constraint(equalTo: tabsButton.centerXAnchor),
+            tabCountView.centerYAnchor.constraint(equalTo: tabsButton.centerYAnchor),
+            tabCountView.widthAnchor.constraint(equalToConstant: 22),
+            tabCountView.heightAnchor.constraint(equalToConstant: 22),
+            tabCountLabel.centerXAnchor.constraint(equalTo: tabCountView.centerXAnchor),
+            tabCountLabel.centerYAnchor.constraint(equalTo: tabCountView.centerYAnchor)
+        ])
+        menuButton.setImage(
+            UIImage(
+                systemName: "ellipsis",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+            ),
+            for: .normal
+        )
+        menuButton.tintColor = ThemeManager.primaryText
+        menuButton.showsMenuAsPrimaryAction = true
         updateTabsButton()
+        refreshUtilityMenu()
 
         navigationStack.axis = .horizontal
         navigationStack.distribution = .fillEqually
@@ -562,11 +590,8 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(backButton)
         navigationStack.addArrangedSubview(forwardButton)
         navigationStack.addArrangedSubview(homeButton)
-        navigationStack.addArrangedSubview(historyButton)
-        navigationStack.addArrangedSubview(shieldButton)
         navigationStack.addArrangedSubview(tabsButton)
-        navigationStack.addArrangedSubview(downloadsButton)
-        navigationStack.addArrangedSubview(settingsButton)
+        navigationStack.addArrangedSubview(menuButton)
         navToolbar.contentView.addSubview(navigationStack)
         setupBlockedBanner()
         setupSuggestionPanel()
@@ -610,7 +635,11 @@ final class BrowserViewController: UIViewController {
             ),
             for: .normal
         )
-        pinButton.isHidden = editing
+        let onHome = !speedDialView.isHidden
+        pinButton.isHidden = editing || onHome
+        reloadButton.isHidden = onHome && !editing
+        pinWidthConstraint?.constant = pinButton.isHidden ? 0 : 34
+        reloadWidthConstraint?.constant = reloadButton.isHidden ? 0 : 34
         let pinned = currentPageIsPinned()
         pinButton.setImage(
             UIImage(
@@ -972,11 +1001,13 @@ final class BrowserViewController: UIViewController {
         speedDialView.refresh()
         speedDialView.isHidden = false
         urlTextField.text = ""
+        updatePillButtons()
         updateFloatingButtonVisibility()
     }
 
     private func hideSpeedDial() {
         speedDialView.isHidden = true
+        updatePillButtons()
         updateFloatingButtonVisibility()
     }
 
@@ -1015,11 +1046,11 @@ final class BrowserViewController: UIViewController {
             urlTextField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
             urlTextField.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -4),
             pinButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
-            pinButton.widthAnchor.constraint(equalToConstant: 34),
+            // width set via pinWidthConstraint below
             pinButton.heightAnchor.constraint(equalToConstant: 34),
             pinButton.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor),
             reloadButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
-            reloadButton.widthAnchor.constraint(equalToConstant: 34),
+            // width set via reloadWidthConstraint below
             reloadButton.heightAnchor.constraint(equalToConstant: 34),
             reloadButton.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor, constant: -6),
 
@@ -1049,7 +1080,7 @@ final class BrowserViewController: UIViewController {
             navigationStack.trailingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
             ),
-            navigationStack.heightAnchor.constraint(equalToConstant: 44),
+            navigationStack.heightAnchor.constraint(equalToConstant: 50),
             navigationStack.bottomAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4
             ),
@@ -1073,6 +1104,16 @@ final class BrowserViewController: UIViewController {
             overlayView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
+        pinWidthConstraint = pinButton.widthAnchor.constraint(equalToConstant: 34)
+        reloadWidthConstraint = reloadButton.widthAnchor.constraint(equalToConstant: 34)
+        NSLayoutConstraint.activate([
+            pinWidthConstraint!, reloadWidthConstraint!,
+            bypassDot.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor, constant: 7),
+            bypassDot.topAnchor.constraint(equalTo: urlPill.topAnchor, constant: 7),
+            bypassDot.widthAnchor.constraint(equalToConstant: 6),
+            bypassDot.heightAnchor.constraint(equalToConstant: 6)
+        ])
+        updatePillButtons()
         // Top mode: address docked under the safe area, web view between
         // address bar and nav toolbar; floating UI sits above the toolbar.
         topModeConstraints = [
@@ -1191,8 +1232,74 @@ final class BrowserViewController: UIViewController {
         showSpeedDial()
     }
 
-    @objc private func shieldTapped() {
-        settingsTapped()
+    private func toggleBypassQuick() {
+        BypassManager.shared.mode = BypassManager.shared.mode == .off ? .dpi : .off
+        applyBypassAndReload()
+    }
+
+    private func applyBypassAndReload() {
+        Task {
+            let ok = await BypassManager.shared.apply(
+                to: webView.configuration.websiteDataStore
+            )
+            updateShieldButton()
+            if BypassManager.shared.mode == .autoProxy,
+               BypassManager.shared.activeAutoProxyHost.isEmpty {
+                huntFreeProxy(reloadAfter: true)
+            } else if ok {
+                if speedDialView.isHidden { webView.reload() }
+            } else {
+                showToast("Chưa áp dụng được vượt chặn (cần iOS 17+ / đủ host-port)", seconds: 3)
+            }
+        }
+    }
+
+    private func refreshUtilityMenu() {
+        let bypassSubtitle: String
+        switch BypassManager.shared.mode {
+        case .off: bypassSubtitle = "Tắt"
+        case .dpi: bypassSubtitle = "DPI"
+        case .autoProxy, .manualProxy: bypassSubtitle = "Proxy"
+        }
+        let desktopOn = UserDefaults.standard.bool(forKey: "pref_desktop_site")
+        let forceDarkOn = UserDefaults.standard.bool(forKey: "pref_force_dark_web")
+        menuButton.menu = UIMenu(children: [
+            UIAction(title: "Lịch sử xem", image: UIImage(systemName: "clock")) { [weak self] _ in
+                self?.historyTapped()
+            },
+            UIAction(title: "Phim đã tải", image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
+                self?.downloadsTapped()
+            },
+            UIAction(
+                title: "Vượt chặn mạng", subtitle: bypassSubtitle,
+                image: UIImage(systemName: "shield.lefthalf.filled")
+            ) { [weak self] _ in self?.toggleBypassQuick() },
+            UIAction(
+                title: "Chế độ Máy tính",
+                image: UIImage(systemName: "desktopcomputer"),
+                state: desktopOn ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                let enabled = !UserDefaults.standard.bool(forKey: "pref_desktop_site")
+                UserDefaults.standard.set(enabled, forKey: "pref_desktop_site")
+                applyDesktopSite(enabled)
+                refreshUtilityMenu()
+            },
+            UIAction(
+                title: "Ép nền tối web",
+                image: UIImage(systemName: "moon.stars"),
+                state: forceDarkOn ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                let enabled = !UserDefaults.standard.bool(forKey: "pref_force_dark_web")
+                UserDefaults.standard.set(enabled, forKey: "pref_force_dark_web")
+                applyForceDark()
+                refreshUtilityMenu()
+            },
+            UIAction(title: "Cài đặt", image: UIImage(systemName: "gearshape")) { [weak self] _ in
+                self?.settingsTapped()
+            }
+        ])
     }
 
     @objc private func settingsTapped() {
@@ -1201,21 +1308,7 @@ final class BrowserViewController: UIViewController {
             self?.applyAddressBarPosition(position, animated: true)
         }
         settings.onApplyBypass = { [weak self] in
-            guard let self else { return }
-            Task {
-                let ok = await BypassManager.shared.apply(
-                    to: self.webView.configuration.websiteDataStore
-                )
-                self.updateShieldButton()
-                if BypassManager.shared.mode == .autoProxy,
-                   BypassManager.shared.activeAutoProxyHost.isEmpty {
-                    self.huntFreeProxy(reloadAfter: true)
-                } else if ok {
-                    self.webView.reload()
-                } else {
-                    self.showToast("Chưa áp dụng được vượt chặn (cần iOS 17+ / đủ host-port)", seconds: 3)
-                }
-            }
+            self?.applyBypassAndReload()
         }
         settings.onHuntFreeProxy = { [weak self] in
             self?.huntFreeProxy(reloadAfter: true)
@@ -1226,9 +1319,13 @@ final class BrowserViewController: UIViewController {
                 self.webView.reload()
             }
         }
-        settings.onForceDarkChange = { [weak self] _ in self?.applyForceDark() }
+        settings.onForceDarkChange = { [weak self] _ in
+            self?.applyForceDark()
+            self?.refreshUtilityMenu()
+        }
         settings.onDesktopChange = { [weak self] enabled in
             self?.applyDesktopSite(enabled)
+            self?.refreshUtilityMenu()
         }
         settings.onClearData = { [weak self] label, since in
             self?.clearWebData(label: label, since: since)
@@ -1242,16 +1339,19 @@ final class BrowserViewController: UIViewController {
     private func updateShieldButton() {
         switch BypassManager.shared.mode {
         case .off:
-            shieldButton.tintColor = ThemeManager.primaryText
+            bypassDot.isHidden = true
         case .dpi:
-            shieldButton.tintColor = UIColor(
+            bypassDot.isHidden = false
+            bypassDot.backgroundColor = UIColor(
                 red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1
             )
         case .autoProxy, .manualProxy:
-            shieldButton.tintColor = UIColor(
+            bypassDot.isHidden = false
+            bypassDot.backgroundColor = UIColor(
                 red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1
             )
         }
+        refreshUtilityMenu()
     }
 
     /// Generic glass toast reusing the history toast pill.

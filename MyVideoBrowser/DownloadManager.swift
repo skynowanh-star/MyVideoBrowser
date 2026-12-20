@@ -174,7 +174,7 @@ final class DownloadManager: NSObject {
         if isHLS {
             var options: [String: Any] = [:]
             if !cleanHeaders.isEmpty {
-                options[AVURLAssetHTTPHeaderFieldsKey] = cleanHeaders
+                options["AVURLAssetHTTPHeaderFieldsKey"] = cleanHeaders
             }
             let asset = AVURLAsset(url: url, options: options)
             task = hlsSession.makeAssetDownloadTask(

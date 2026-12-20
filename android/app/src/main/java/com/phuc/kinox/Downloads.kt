@@ -152,7 +152,7 @@ object DownloadManager {
         val cacheFactory = CacheDataSource.Factory()
             .setCache(DownloadCache.get(ctx))
             .setUpstreamDataSourceFactory(factory)
-        val downloader = HlsDownloader.Factory(cacheFactory).create(mediaItem)
+        val downloader = HlsDownloader(mediaItem, cacheFactory)
         var lastPct = -1
         downloader.download { _, bytesDownloaded, percent ->
             item.sizeBytes = bytesDownloaded
@@ -171,7 +171,7 @@ object DownloadManager {
                     val mediaItem = MediaItem.Builder().setUri(Uri.parse(item.url))
                         .setMimeType(MimeTypes.APPLICATION_M3U8).setCustomCacheKey(item.url).build()
                     val cacheFactory = CacheDataSource.Factory().setCache(DownloadCache.get(context))
-                    HlsDownloader.Factory(cacheFactory).create(mediaItem).remove()
+                    HlsDownloader(mediaItem, cacheFactory).remove()
                 } else if (item.localPath.isNotBlank()) File(item.localPath).delete()
             } catch (_: Exception) { }
         }

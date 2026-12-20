@@ -525,7 +525,7 @@ class MainActivity : AppCompatActivity() {
                     !Regex("\.(png|jpe?g|gif|webp|svg|ico)(\?|$)").containsMatchIn(lower)
                 if (isStream) {
                     val headers = HashMap<String, String>()
-                    request.requestHeaders?.let { headers.putAll(it) }
+                    request?.requestHeaders?.let { headers.putAll(it) }
                     val pageUrl = currentPageUrl
                     val cookie = runCatching {
                         val fromVideo = CookieManager.getInstance().getCookie(url)

@@ -16,14 +16,11 @@ final class NativePlayerViewController: UIViewController {
     var onClose: ((Double) -> Void)?
 
     /// Called when the stream still fails after the Referer retry: the
-    /// browser should dismiss this player (already done here) and switch
-    /// to the web Theater Mode fallback instead of leaving a black screen.
+    /// browser dismisses this player and toasts instead of leaving a
+    /// black screen or automatically entering Theater.
     var onFailureFallback: ((Double, Int?) -> Void)?
 
-    /// Called once when the item first reaches `.readyToPlay`. The
-    /// browser pauses the web video only then — pausing earlier would
-    /// leave a black, paused web video if this player fails over to
-    /// Theater.
+    /// Called once when the first frame is ready for display.
     var onReadyToPlay: (() -> Void)?
 
     /// Called after this player has paused and dismissed itself when
@@ -41,7 +38,7 @@ final class NativePlayerViewController: UIViewController {
     private let fallbackReferer: String?
     private let fallbackOrigin: String?
     private var didRetryWithFallbackReferer = false
-    private var didFallBackToTheater = false
+    private var didFinishWithFailure = false
     private var isClosing = false
     private var itemStatusObservation: NSKeyValueObservation?
     private var readyForDisplayObservation: NSKeyValueObservation?
@@ -244,20 +241,8 @@ final class NativePlayerViewController: UIViewController {
             pictureInPictureController = AVPictureInPictureController(playerLayer: playerLayer)
             pictureInPictureController?.delegate = self
             pictureInPictureController?.canStartPictureInPictureAutomaticallyFromInline = true
-            if autoStartPiP, let pip = pictureInPictureController {
-                pipPossibleObserver = pip.observe(
-                    \.isPictureInPicturePossible, options: [.new, .initial]
-                ) { [weak self] controller, _ in
-                    guard let self, controller.isPictureInPicturePossible,
-                          self.autoStartPiP, !self.didAutoStartPiP else { return }
-                    self.autoStartPiP = false
-                    self.didAutoStartPiP = true
-                    self.pipPossibleObserver?.invalidate()
-                    self.pipPossibleObserver = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        controller.startPictureInPicture()
-                    }
-                }
+            if autoStartPiP {
+                armAutoStartPiP()
             }
         }
 
@@ -267,6 +252,28 @@ final class NativePlayerViewController: UIViewController {
             DispatchQueue.main.async {
                 self?.checkItemStatus()
                 self?.updateTimeUI(currentSeconds: time.seconds)
+            }
+        }
+    }
+
+
+    /// Wait until PiP is actually possible (first frame / ready item)
+    /// before starting; calling start too early is a silent no-op.
+    private func armAutoStartPiP() {
+        guard let pip = pictureInPictureController else { return }
+        autoStartPiP = true
+        pipPossibleObserver?.invalidate()
+        pipPossibleObserver = pip.observe(
+            \.isPictureInPicturePossible, options: [.new, .initial]
+        ) { [weak self] controller, _ in
+            guard let self, controller.isPictureInPicturePossible,
+                  self.autoStartPiP, !self.didAutoStartPiP else { return }
+            self.autoStartPiP = false
+            self.didAutoStartPiP = true
+            self.pipPossibleObserver?.invalidate()
+            self.pipPossibleObserver = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                controller.startPictureInPicture()
             }
         }
     }
@@ -322,13 +329,13 @@ final class NativePlayerViewController: UIViewController {
 
     /// Time/seek advancing with no decoded frame is still a failure:
     /// after 5s without isReadyForDisplay, retry Referer once, then
-    /// hand back to Theater instead of leaving a black player.
+    /// dismiss with a toast instead of leaving a black player.
     private func scheduleNoFrameFallback() {
         guard !playerLayer.isReadyForDisplay else { return }
         showLoading()
         noFrameWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isClosing, !self.didFallBackToTheater,
+            guard let self, !self.isClosing, !self.didFinishWithFailure,
                   !self.playerLayer.isReadyForDisplay,
                   let item = self.player.currentItem else { return }
             self.handleItemFailure(item)
@@ -338,10 +345,10 @@ final class NativePlayerViewController: UIViewController {
     }
 
     /// Stream failed (often a 403 from Referer checking). Retry exactly
-    /// once with the parent-page Referer; if that also fails, hand back to
-    /// the browser's Theater Mode fallback rather than a black screen.
+    /// once with the parent-page Referer; if that also fails, dismiss
+    /// and toast rather than leaving a black screen.
     private func handleItemFailure(_ item: AVPlayerItem) {
-        guard !isClosing, !didFallBackToTheater else { return }
+        guard !isClosing, !didFinishWithFailure else { return }
         if !didRetryWithFallbackReferer, let fallbackReferer {
             didRetryWithFallbackReferer = true
             let position = player.currentTime().seconds
@@ -355,7 +362,7 @@ final class NativePlayerViewController: UIViewController {
             showLoading()
             return
         }
-        didFallBackToTheater = true
+        didFinishWithFailure = true
         controlsView.cancelSleepTimer()
         NowPlayingManager.shared.clear()
         let errorCode = (item.error as NSError?)?.code
@@ -690,7 +697,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     }
 
     func playerControlsDidTapClose(_ controls: PlayerControlsView) {
-        guard !isClosing, !didFallBackToTheater else { return }
+        guard !isClosing, !didFinishWithFailure else { return }
         isClosing = true
         controlsView.cancelSleepTimer()
         NowPlayingManager.shared.clear()
@@ -722,7 +729,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     }
 
     func playerControlsDidTapNextEpisode(_ controls: PlayerControlsView) {
-        guard !isClosing, !didFallBackToTheater,
+        guard !isClosing, !didFinishWithFailure,
               nextEpisodeURL != nil, onNextEpisode != nil else { return }
         isClosing = true
         controlsView.cancelSleepTimer()
@@ -749,7 +756,8 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     func playerControlsDidTapPiP(_ controls: PlayerControlsView) {
         guard let pictureInPictureController,
               !pictureInPictureController.isPictureInPictureActive else { return }
-        pictureInPictureController.startPictureInPicture()
+        didAutoStartPiP = false
+        armAutoStartPiP()
     }
 }
 

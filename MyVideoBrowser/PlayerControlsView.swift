@@ -761,7 +761,7 @@ final class PlayerControlsView: UIView {
             target: self,
             action: #selector(handleLongPress(_:))
         )
-        longPress.minimumPressDuration = 0.35
+        longPress.minimumPressDuration = 0.36
         longPress.allowableMovement = 15
         longPress.delegate = self
         addGestureRecognizer(longPress)

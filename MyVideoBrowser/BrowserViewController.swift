@@ -49,14 +49,6 @@ final class BrowserViewController: UIViewController {
     private let bypassDot = UIView()
     private var pinWidthConstraint: NSLayoutConstraint?
     private var reloadWidthConstraint: NSLayoutConstraint?
-    private var pendingAutoStartPiP = false
-    private var isAutoKicking = false
-    private var autoKickShieldUntil: Date?
-    private var isAutoKickShieldActive: Bool {
-        isAutoKicking || (autoKickShieldUntil.map { Date() < $0 } ?? false)
-    }
-    private var autoKickTimer: Timer?
-    private var autoKickRequestedTime: Double = 0
     private let webContainer = UIView()
     private var nextEpisodeURL: URL?
     private let urlTextField = UITextField()
@@ -126,8 +118,8 @@ final class BrowserViewController: UIViewController {
     private var isNativePlayerPresented = false
     private var lastAutoOpenAt: Date?
     /// Stream hosts whose native playback already failed (e.g. -12642).
-    /// Reopening a stream from one of these goes straight to Theater
-    /// instead of flashing a black native player first.
+    /// Reopening one only toasts instead of flashing a black player or
+    /// automatically deforming the page into Theater.
     private var failedNativeHosts: Set<String> = []
     private var lastHistorySaveTime: CFTimeInterval = 0
     private var didResumeCurrentSession = false
@@ -952,7 +944,7 @@ final class BrowserViewController: UIViewController {
     /// A real video was detected while reopening from history: open the
     /// player exactly like tapping the floating button. A short delay
     /// lets the stream sniffer report a clean .m3u8/.mp4 first so the
-    /// native player wins over Theater when possible.
+    /// native player opens only with a clean source.
     private func scheduleAutoOpenFromHistory(event: String, duration: Double) {
         guard shouldAutoPlayFromHistory,
               !isTheaterActive, !isNativePlayerPresented else { return }
@@ -1678,8 +1670,8 @@ final class BrowserViewController: UIViewController {
         onValidStreamCaptured(url: incoming.url, headers: incoming.headers)
     }
 
-    /// Sniffer hook: cache every valid stream on the tab, light the
-    /// address Play icon, and if Auto-Kick is waiting, launch now.
+    /// Sniffer hook: cache every valid stream on the tab. It never
+    /// opens a player by itself; the pill tap decides launch vs PiP.
     private func onValidStreamCaptured(url: URL, headers: [String: String]) {
         guard Self.isCleanStreamURL(url) else { return }
         var merged = headers
@@ -1696,15 +1688,6 @@ final class BrowserViewController: UIViewController {
             capturedAt: Date()
         )
         TabManager.shared.activeTab?.lastValidStream = stream
-        if isAutoKicking, !isNativePlayerPresented, !isTheaterActive {
-            var launch = stream
-            if autoKickRequestedTime > 0 {
-                launch.lastKnownTime = autoKickRequestedTime
-            }
-            DispatchQueue.main.async { [weak self] in
-                self?.launchNativePlayer(with: launch, pip: self?.pendingAutoStartPiP ?? false)
-            }
-        }
     }
 
     private func buildDefaultHeaders(for pageURL: URL?) -> [String: String] {
@@ -1722,9 +1705,10 @@ final class BrowserViewController: UIViewController {
         return headers
     }
 
-    /// Sticky-button / address-icon launch request. Direct clean src
-    /// wins; blob:/empty (typical while paused) reuses the tab cache;
-    /// no source yet starts Auto-Kick instead of a black screen.
+    /// Sticky-pill launch request. Direct clean src wins; blob:/empty
+    /// (typical while paused) reuses the tab cache; with no captured
+    /// source yet we only toast — never synthetic-click Play and never
+    /// open an empty/black player.
     private var isSocialFeed: Bool {
         let host = (webView?.url?.host ?? "").lowercased()
         return ["facebook.com", "tiktok.com", "instagram.com",
@@ -1732,7 +1716,6 @@ final class BrowserViewController: UIViewController {
     }
 
     private func handleLaunchPlayerRequest(src: String, currentTime: Double, pip: Bool = false) {
-        pendingAutoStartPiP = pip
         guard !isNativePlayerPresented, !isTheaterActive else { return }
         if currentTime > 0 { lastCurrentTime = currentTime }
         let isDirectValid = !src.isEmpty
@@ -1751,14 +1734,10 @@ final class BrowserViewController: UIViewController {
         if var cached = TabManager.shared.activeTab?.lastValidStream {
             // Social feeds churn blob: sources per clip: a stale
             // cache would play the previous video. Only a cache
-            // captured within 5s is trusted; otherwise Theater on
-            // the exact last-played element, unmuted and playing.
+            // captured within 5s is trusted; otherwise toast.
             if isSocialFeed,
                Date().timeIntervalSince(cached.capturedAt) > 5 {
-                enterTheaterFallback(autoPlay: true)
-                let js = "(function(){var v=window.__kinoxLastPlayedVideo;if(v){v.muted=false;v.play().catch(function(){});}})();"
-                evaluateInVideoFrame(js)
-                evaluateInMainFrame(js)
+                showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
                 return
             }
             if currentTime > 0 { cached.lastKnownTime = currentTime }
@@ -1766,19 +1745,19 @@ final class BrowserViewController: UIViewController {
             return
         }
         if hasDetectedVideo {
-            openPlayer(autoPlay: false)
+            openPlayer(autoPlay: false, pip: pip)
             return
         }
-        startAutoKick(requestedTime: currentTime)
+        showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
     }
 
     private func launchNativePlayer(with stream: CachedStream, pip: Bool = false) {
-        stopAutoKick()
-        broadcastToFrames("KINOX_PAUSE_ALL")
         if BypassManager.shared.mode != .off {
-            enterTheaterFallback(autoPlay: true)
+            showToast("Tắt Vượt chặn để mở Trình phát", seconds: 2.5)
             return
         }
+        // Only pause the web video; do not touch its currentTime/CSS.
+        broadcastToFrames("KINOX_PAUSE_ALL")
         mergeDetectedVideo(DetectedVideo(
             url: stream.url, title: webView.title ?? "",
             duration: lastDuration,
@@ -1791,39 +1770,6 @@ final class BrowserViewController: UIViewController {
             lastCurrentTime = stream.lastKnownTime
         }
         openNativePlayer(streamURL: stream.url, autoStartPiP: pip)
-    }
-
-    private func startAutoKick(requestedTime: Double) {
-        stopAutoKick()
-        isAutoKicking = true
-        autoKickShieldUntil = Date().addingTimeInterval(4)
-        autoKickRequestedTime = requestedTime
-        showToast("Đang lấy nguồn phim...", seconds: 3.6)
-        evaluateInMainFrame("window.__kinoxAutoKick=true;")
-        broadcastToFrames("KINOX_AUTO_KICK")
-        autoKickTimer = Timer.scheduledTimer(
-            withTimeInterval: 3.5, repeats: false
-        ) { [weak self] _ in
-            guard let self, self.isAutoKicking else { return }
-            self.stopAutoKick()
-            if let cached = TabManager.shared.activeTab?.lastValidStream {
-                self.launchNativePlayer(with: cached, pip: self.pendingAutoStartPiP)
-            } else {
-                // Never fall into Theater on Auto-Kick failure.
-                self.showToast(
-                    "Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5
-                )
-            }
-        }
-    }
-
-    private func stopAutoKick() {
-        if isAutoKicking {
-            evaluateInMainFrame("window.__kinoxAutoKick=false;")
-        }
-        isAutoKicking = false
-        autoKickTimer?.invalidate()
-        autoKickTimer = nil
     }
 
     private func selectionScore(_ video: DetectedVideo) -> Double {
@@ -1943,11 +1889,12 @@ final class BrowserViewController: UIViewController {
         openPlayer(autoPlay: false)
     }
 
-    private func openPlayer(autoPlay: Bool) {
-        // Through a proxy/DPI tunnel AVPlayer would bypass the tunnel
-        // (it does not use the web view proxy), so stay in Theater.
+    private func openPlayer(autoPlay: Bool, pip: Bool = false) {
+        _ = autoPlay
+        // Through a proxy/DPI tunnel AVPlayer would bypass the tunnel.
+        // Do not deform the web page into Theater automatically.
         if BypassManager.shared.mode != .off {
-            enterTheaterFallback(autoPlay: autoPlay)
+            showToast("Tắt Vượt chặn để mở Trình phát", seconds: 2.5)
             return
         }
         syncDetectedSelection()
@@ -1961,17 +1908,17 @@ final class BrowserViewController: UIViewController {
         if let streamURL = detectedStreamURL,
            Self.isCleanStreamURL(streamURL),
            !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
-            openNativePlayer(streamURL: streamURL)
+            broadcastToFrames("KINOX_PAUSE_ALL")
+            openNativePlayer(streamURL: streamURL, autoStartPiP: pip)
         } else {
-            enterTheaterFallback(autoPlay: autoPlay)
+            showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
         }
     }
 
     /// Case A: clean `.m3u8` / `.mp4` stream -> native AVPlayer.
     private func openNativePlayer(streamURL: URL, autoStartPiP: Bool = false) {
-        // Do NOT pause the web video yet: if AVPlayer fails (e.g.
-        // -12642) and falls back to Theater, a pre-paused web video
-        // shows black. It is paused from onReadyToPlay instead.
+        // The caller has already sent only KINOX_PAUSE_ALL to the web
+        // video; its DOM/CSS/currentTime are left untouched.
 
         // Primary Referer: the player iframe URL itself (most film CDNs
         // check the embedded player's domain). Retry Referer: the parent
@@ -1988,7 +1935,7 @@ final class BrowserViewController: UIViewController {
             fallbackReferer = webView.url?.absoluteString
             if fallbackReferer == primaryReferer { fallbackReferer = nil }
         }
-        let userAgent = selected?.headers["User-Agent"] ?? streamUserAgent
+        let sniffedUserAgent = selected?.headers["User-Agent"] ?? streamUserAgent
         let primaryOrigin = selected?.headers["Origin"]
             ?? streamFrameOrigin ?? Self.originString(from: primaryReferer)
         let fallbackOrigin = Self.originString(from: fallbackReferer)
@@ -2010,7 +1957,10 @@ final class BrowserViewController: UIViewController {
                let selectedCookie = selected?.headers["Cookie"] {
                 cookieHeader = selectedCookie
             }
-
+            // Prefer WKWebView's current UA; evaluate navigator only
+            // when neither customUserAgent nor the sniffer supplied one.
+            let presentPlayer: (String?) -> Void = { [weak self] userAgent in
+            guard let self else { return }
             let player = NativePlayerViewController(
                 streamURL: streamURL,
                 referer: primaryReferer,
@@ -2040,9 +1990,6 @@ final class BrowserViewController: UIViewController {
                 if position > 0 {
                     TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
                     self.lastCurrentTime = position
-                    self.evaluateInVideoFrame(
-                        "window.__playerControl && window.__playerControl.seekTo(\(position));"
-                    )
                 }
             }
             player.onReadyToPlay = { [weak self] in
@@ -2063,6 +2010,17 @@ final class BrowserViewController: UIViewController {
             player.view.backgroundColor = .black
             self.isNativePlayerPresented = true
             self.present(player, animated: true)
+            }
+            if let customUserAgent = self.webView.customUserAgent,
+               !customUserAgent.isEmpty {
+                presentPlayer(customUserAgent)
+            } else if let sniffedUserAgent, !sniffedUserAgent.isEmpty {
+                presentPlayer(sniffedUserAgent)
+            } else {
+                self.webView.evaluateJavaScript("navigator.userAgent") { value, _ in
+                    presentPlayer(value as? String)
+                }
+            }
         }
     }
 
@@ -2099,88 +2057,7 @@ final class BrowserViewController: UIViewController {
         return "\(scheme)://\(host)"
     }
 
-    /// Case B: `blob:` stream that AVPlayer cannot open -> fullscreen web
-    /// theater: hide browser chrome, stretch the iframe (main frame) and
-    /// the video inside it (video frame), show the native overlay controls.
-    private func enterTheaterFallback(resume: Bool = true, autoPlay: Bool = false) {
-        isTheaterActive = true
-        // Black backdrop + web view cover the ENTIRE screen (topAnchor to
-        // bottomAnchor, no safe-area gap) so the website header cannot
-        // peek above the player; only the control bars sit in safe area.
-        view.backgroundColor = .black
-        webView.backgroundColor = .black
-        webView.scrollView.backgroundColor = .black
-        webView.scrollView.contentInset = .zero
-        additionalSafeAreaInsets = .zero
-        addressContainer.isHidden = true
-        navToolbar.isHidden = true
-        speedDialView.isHidden = true
-        progressView.isHidden = true
-        NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
-        NSLayoutConstraint.activate(theaterConstraints)
-        setNeedsStatusBarAppearanceUpdate()
-        updateFloatingButtonVisibility()
-
-        // Order matters: install the main-frame postMessage listener
-        // first, then tell the video frame to announce itself so the
-        // main frame can match iframe.contentWindow === event.source.
-        let expectedFrameURL = activeVideoFrame?.request.url?.absoluteString ?? streamFrameURL ?? ""
-        let expectedLiteral = Self.javaScriptStringLiteral(expectedFrameURL)
-        evaluateInMainFrame(
-            "window.__playerControl && window.__playerControl.enterIframeTheater(true, \(expectedLiteral));"
-        )
-        evaluateInVideoFrame(
-            "window.__playerControl && window.__playerControl.announceVideoIframe();"
-        )
-        evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(true);")
-        overlayView.setTitle(webView.title)
-        overlayView.setNextEpisodeVisible(nextEpisodeURL != nil)
-        overlayView.setDownloadVisible(detectedStreamURL != nil)
-        overlayView.show()
-        applyForceDark()
-        configureAudioSession()
-        NowPlayingManager.shared.onPlay = { [weak self] in
-            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.play();")
-        }
-        NowPlayingManager.shared.onPause = { [weak self] in
-            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.pause();")
-        }
-        NowPlayingManager.shared.onToggle = { [weak self] in
-            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.togglePlay();")
-        }
-        NowPlayingManager.shared.onSkip = { [weak self] seconds in
-            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.seekBy(\(seconds));")
-        }
-        NowPlayingManager.shared.onSeek = { [weak self] seconds in
-            self?.evaluateInVideoFrame("window.__playerControl && window.__playerControl.seekTo(\(seconds));")
-        }
-        if resume, let position = resumePosition() {
-            didResumeCurrentSession = true
-            // Seek + play in the video frame (muted retry inside JS if
-            // the browser blocks unmuted autoplay), then move the
-            // native slider/labels immediately instead of waiting for
-            // the next 500ms sync tick.
-            evaluateInVideoFrame(
-                "window.__playerControl && window.__playerControl.resumeAt(\(position));"
-            )
-            overlayView.update(
-                currentTime: position,
-                duration: lastDuration,
-                paused: false,
-                rate: lastRate
-            )
-            overlayView.showResumeBanner(seconds: position) { [weak self] in
-                self?.evaluateInVideoFrame(
-                    "window.__playerControl && window.__playerControl.seekTo(0);"
-                )
-            }
-        } else if autoPlay {
-            evaluateInVideoFrame(
-                "window.__playerControl && window.__playerControl.resumeAt(-1);"
-            )
-        }
-    }
-
+    /// Legacy cleanup only: Theater is never entered automatically.
     private func exitTheaterFallback() {
         saveHistoryNow()
         didResumeCurrentSession = false
@@ -2233,15 +2110,6 @@ extension BrowserViewController: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if isAutoKickShieldActive,
-           navigationAction.targetFrame?.isMainFrame == true,
-           let url = navigationAction.request.url,
-           let currentHost = webView.url?.host?.lowercased(),
-           let targetHost = url.host?.lowercased(),
-           Self.mainDomain(of: currentHost) != Self.mainDomain(of: targetHost) {
-            decisionHandler(.cancel)
-            return
-        }
         guard AdBlockManager.shared.isEnabled,
               navigationAction.targetFrame?.isMainFrame == true,
               let url = navigationAction.request.url,
@@ -2273,7 +2141,6 @@ extension BrowserViewController: WKNavigationDelegate {
             }
             tab.currentPageBaseURL = newURL.absoluteString
         }
-        stopAutoKick()
         resetVideoState()
         updateNavigationButtons()
         updatePillButtons()
@@ -2345,11 +2212,6 @@ extension BrowserViewController: WKUIDelegate {
         // a cross-domain pop-up is treated as a popunder and blocked.
         guard navigationAction.targetFrame == nil,
               let url = navigationAction.request.url else { return nil }
-        if isAutoKickShieldActive,
-           Self.mainDomain(of: url.host)
-               != Self.mainDomain(of: webView.url?.host) {
-            return nil
-        }
         let requestDomain = Self.mainDomain(of: url.host)
         let currentDomain = Self.mainDomain(of: webView.url?.host)
         let authHosts = ["google.com", "facebook.com", "apple.com",
@@ -2361,7 +2223,7 @@ extension BrowserViewController: WKUIDelegate {
         if AdBlockManager.shared.isEnabled,
            !AdBlockManager.shared.isWhitelisted(host: webView.url?.host),
            !sameSite, !isAuth {
-            // Auto-kick / ad / stranger cross-domain pop-ups blocked;
+            // Ad / stranger cross-domain pop-ups blocked;
             // same-site, subdomains and OAuth load in this tab.
             showToast("Đã chặn 1 trang quảng cáo", seconds: 1.5)
             return nil
@@ -2431,14 +2293,22 @@ extension BrowserViewController: WKScriptMessageHandler {
         }
 
         var headers: [String: String] = [:]
-        if let frameURL = body["frameURL"] as? String, !frameURL.isEmpty {
+        // Exact keys of the frame that sniffed the stream:
+        // referer = iframe location.href, origin = iframe origin.
+        if let referer = body["referer"] as? String, !referer.isEmpty {
+            headers["Referer"] = referer
+            streamFrameURL = referer
+        } else if let frameURL = body["frameURL"] as? String, !frameURL.isEmpty {
             headers["Referer"] = frameURL
             streamFrameURL = frameURL
         } else if let pageURL = body["pageURL"] as? String, !pageURL.isEmpty {
             headers["Referer"] = pageURL
             streamFrameURL = pageURL
         }
-        if let frameOrigin = body["frameOrigin"] as? String, !frameOrigin.isEmpty {
+        if let origin = body["origin"] as? String, !origin.isEmpty {
+            headers["Origin"] = origin
+            streamFrameOrigin = origin
+        } else if let frameOrigin = body["frameOrigin"] as? String, !frameOrigin.isEmpty {
             headers["Origin"] = frameOrigin
             streamFrameOrigin = frameOrigin
         }
@@ -2484,7 +2354,7 @@ extension BrowserViewController: WKScriptMessageHandler {
             }
         }
 
-        if let stream = body["streamURL"] as? String,
+        if let stream = (body["url"] as? String) ?? (body["streamURL"] as? String),
            !stream.isEmpty,
            let url = URL(string: stream),
            Self.isCleanStreamURL(url) {

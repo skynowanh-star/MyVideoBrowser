@@ -217,7 +217,10 @@ enum VideoBridgeScript {
                 paused: video ? !!video.paused : true,
                 rate: video ? (video.playbackRate || 1) : 1,
                 streamURL: lastStreamURL,
+                url: lastStreamURL,
                 streamPriority: lastStreamPriority,
+                referer: window.location.href,
+                origin: window.location.origin || '',
                 referrer: document.referrer || '',
                 userAgent: navigator.userAgent || '',
                 frameURL: window.location.href,
@@ -252,6 +255,9 @@ enum VideoBridgeScript {
                 lastStreamPriority = 1;
                 reportedStreamURLs[lastStreamURL] = true;
                 extra.streamURL = lastStreamURL;
+                extra.url = lastStreamURL;
+                extra.referer = window.location.href;
+                extra.origin = window.location.origin || '';
                 extra.streamPriority = 1;
             }
             post(basePayload(eventName, video, extra));
@@ -277,10 +283,36 @@ enum VideoBridgeScript {
             var owner = bestVideo() || activeVideo;
             post(basePayload('streamDetected', owner, {
                 streamURL: url,
+                url: url,
+                referer: window.location.href,
+                origin: window.location.origin || '',
                 streamPriority: level,
                 isValidVideo: !!owner && !isAdBannerVideo(owner)
             }));
         }
+
+
+        // Hook media src assignment in every frame. Some players set
+        // video.src before DOMContentLoaded / before attach() can see
+        // loadedmetadata, so capture the clean URL at assignment time
+        // with this exact frame's location as Referer/Origin.
+        try {
+            var mediaSrcDescriptor = Object.getOwnPropertyDescriptor(
+                HTMLMediaElement.prototype, 'src'
+            );
+            if (mediaSrcDescriptor && mediaSrcDescriptor.set &&
+                mediaSrcDescriptor.configurable) {
+                Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+                    configurable: true,
+                    enumerable: mediaSrcDescriptor.enumerable,
+                    get: mediaSrcDescriptor.get,
+                    set: function (value) {
+                        try { reportStream(String(value || ''), 1); } catch (e) {}
+                        return mediaSrcDescriptor.set.call(this, value);
+                    }
+                });
+            }
+        } catch (e) {}
 
         // --- Stream sniffing: hook XHR + fetch in every frame. Player
         // iframes usually request the .m3u8 playlist through one of these. ---
@@ -351,6 +383,9 @@ enum VideoBridgeScript {
             video.__videoBridgeAttached = true;
             ['play', 'pause', 'ratechange', 'ended', 'loadedmetadata', 'seeked'].forEach(function (name) {
                 video.addEventListener(name, function () {
+                    if (name === 'loadedmetadata' || name === 'play') {
+                        reportStream(videoSource(video), 1);
+                    }
                     if (name === 'play') { markPlayed(video); }
                     if (isAdBannerVideo(video)) { return; }
                     activeVideo = video;
@@ -1009,7 +1044,7 @@ enum VideoBridgeScript {
         host.style.cssText = 'position:absolute;z-index:2147483646;pointer-events:auto;display:none;';
         const shadow = host.attachShadow({ mode: 'open' });
         const pill = document.createElement('div');
-        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:4px 6px;border-radius:999px;background:rgba(22,22,26,0.72);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.38);box-shadow:0 4px 14px rgba(0,0,0,0.42);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:4px 6px;border-radius:999px;background:rgba(20,20,24,0.88);border:1px solid rgba(255,255,255,0.3);box-shadow:0 4px 14px rgba(0,0,0,0.42);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
         const mkBtn = (html, title, mode) => {
           const b = document.createElement('button');
           b.innerHTML = html; b.title = title;
@@ -1062,70 +1097,24 @@ enum VideoBridgeScript {
     })();
     """#
 
-    /// Auto-Kick / pause receiver in EVERY frame (document end), so a
-    /// cross-origin player iframe can be kicked via postMessage from
-    /// the top frame. Reports clean direct src via videoBridge (the
-    /// project's sniffer handler) before playing muted.
+    /// Pause receiver in EVERY frame (document end). Opening the
+    /// native player only pauses web videos; it never synthetic-clicks
+    /// Play, mutates currentTime, or deforms the web player DOM/CSS.
     static let frameKickerSource: String = #"""
     (function() {
-      if (window.__kinoxFrameKicker) return;
-      window.__kinoxFrameKicker = true;
-      function fireClick(el) {
-        if (!el) return;
-        try {
-          const r = el.getBoundingClientRect();
-          const x = r.left + r.width / 2, y = r.top + r.height / 2;
-          ['pointerdown','mousedown','mouseup','click'].forEach(type => {
-            el.dispatchEvent(new MouseEvent(type, {bubbles:true,cancelable:true,clientX:x,clientY:y}));
-          });
-        } catch(e) {}
-      }
+      if (window.__kinoxFramePauseReceiver) return;
+      window.__kinoxFramePauseReceiver = true;
       function broadcast(msg) {
         document.querySelectorAll('iframe').forEach(f => {
           try { f.contentWindow.postMessage(msg, '*'); } catch(e) {}
         });
       }
-      function kick() {
-        document.querySelectorAll('video').forEach(v => {
-          if (v.muted && v.loop) return;
-          const src = v.currentSrc || v.src || '';
-          if (src && !src.startsWith('blob:') &&
-              window.webkit?.messageHandlers?.videoBridge) {
-            window.webkit.messageHandlers.videoBridge.postMessage({
-              event:'videoDetected', currentTime:v.currentTime||0,
-              duration:(isFinite(v.duration)?v.duration:0),
-              paused:v.paused, rate:v.playbackRate||1,
-              streamURL:src, frameURL:location.href,
-              frameOrigin:location.origin, referrer:document.referrer||'',
-              userAgent:navigator.userAgent, pageURL:location.href,
-              priority:1, isValidVideo:true
-            });
-          }
-          try { v.muted = true; const pr=v.play(); if(pr&&pr.catch)pr.catch(()=>{}); } catch(e) {}
-        });
-        const selectors=['.jw-icon-display','.jw-display-icon-container',
-          '.vjs-big-play-button','.plyr__control--overlaid','.art-state',
-          '.dplayer-play-icon','.play-button','.btn-play',
-          '[class*="play-btn"]','[aria-label*="Play"]'];
-        let clicked=false;
-        selectors.forEach(sel=>{
-          document.querySelectorAll(sel).forEach(btn=>{fireClick(btn);clicked=true;});
-        });
-        if (!clicked && window!==window.top &&
-            window.innerWidth>=220 && window.innerHeight>=140) {
-          fireClick(document.elementFromPoint(window.innerWidth/2,window.innerHeight/2));
-        }
-        broadcast({type:'KINOX_AUTO_KICK'});
-      }
       window.addEventListener('message', e => {
-        if (!e.data) return;
-        if (e.data.type==='KINOX_AUTO_KICK') kick();
-        if (e.data.type==='KINOX_PAUSE_ALL') {
-          document.querySelectorAll('video').forEach(v=>{
-            try{v.pause();v.muted=false;}catch(err){}
-          });
-          broadcast({type:'KINOX_PAUSE_ALL'});
-        }
+        if (!e.data || e.data.type !== 'KINOX_PAUSE_ALL') return;
+        document.querySelectorAll('video').forEach(v => {
+          try { v.pause(); } catch(err) {}
+        });
+        broadcast({type:'KINOX_PAUSE_ALL'});
       });
     })();
     """#

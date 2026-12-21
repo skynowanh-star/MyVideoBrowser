@@ -76,7 +76,7 @@ final class AdBlockManager {
         guard !isCompiling else { return }
         isCompiling = true
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "CoreAdBlockRulesV403",
+            forIdentifier: "CoreAdBlockRulesV406",
             encodedContentRuleList: encodedRules()
         ) { [weak self] ruleList, error in
             Task { @MainActor in
@@ -201,7 +201,6 @@ final class AdBlockManager {
             window.open = function (url) {
                 try {
                     var u = new URL(url || '', location.href);
-                    if (window.__kinoxAutoKick) { return null; }
                     if (adOpen.test(u.href)) { return null; }
                     if (u.hostname === location.hostname || authOpen.test(u.hostname)) {
                         return originalOpen.apply(window, arguments);
@@ -234,9 +233,49 @@ final class AdBlockManager {
                 return originalAnchorClick.apply(this, arguments);
             };
         } catch (e) {}
+
+        var protectedNamePattern = /(player|jw-|vjs-|plyr|art-|dplayer|control|video)/i;
+        var protectedSelector = '[class*="player"],[id*="player"],[class*="jw-"],[id*="jw-"],[class*="vjs-"],[id*="vjs-"],[class*="plyr"],[id*="plyr"],[class*="art-"],[id*="art-"],[class*="dplayer"],[id*="dplayer"],[class*="control"],[id*="control"],[class*="video"],[id*="video"]';
+        function elementName(el) {
+            return ((el && el.id) || '') + ' ' +
+                (el && typeof el.className === 'string' ? el.className : '');
+        }
+        function overlapsMedia(el) {
+            if (!el || !el.getBoundingClientRect) { return false; }
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) { return false; }
+            var media = document.querySelectorAll('video,iframe');
+            for (var i = 0; i < media.length; i++) {
+                if (media[i] === el) { continue; }
+                var m = media[i].getBoundingClientRect();
+                if (m.width > 0 && m.height > 0 &&
+                    r.left < m.right && r.right > m.left &&
+                    r.top < m.bottom && r.bottom > m.top) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        function isProtectedMediaElement(el) {
+            if (!el || el === document.body ||
+                el === document.documentElement) { return true; }
+            if (el.tagName === 'VIDEO' || el.tagName === 'IFRAME') {
+                return true;
+            }
+            if (protectedNamePattern.test(elementName(el))) { return true; }
+            if (el.closest && el.closest('video,iframe,' + protectedSelector)) {
+                return true;
+            }
+            if (el.querySelector &&
+                el.querySelector('video,iframe,' + protectedSelector)) {
+                return true;
+            }
+            return overlapsMedia(el);
+        }
         function isTransparentOverlay(el) {
             if (!el || el === document.body ||
-                el === document.documentElement) { return false; }
+                el === document.documentElement ||
+                isProtectedMediaElement(el)) { return false; }
             var style = getComputedStyle(el);
             var rect = el.getBoundingClientRect();
             var large = rect.width >= window.innerWidth * 0.7 &&
@@ -255,8 +294,10 @@ final class AdBlockManager {
         }
         document.addEventListener('click', function (event) {
             var target = event.target;
-            if (!target || !target.closest) { return; }
+            if (!target || !target.closest ||
+                isProtectedMediaElement(target)) { return; }
             var anchor = target.closest('a');
+            if (anchor && isProtectedMediaElement(anchor)) { return; }
             var node = target;
             var trap = null;
             for (var i = 0; i < 5 && node; i++) {
@@ -292,6 +333,45 @@ final class AdBlockManager {
         "window.__kinoxAntiClickEnd=true;" + cleanDomainGuard + #"""
         var adClassPattern = /(sticky-ad|catfish|balloon|overlay-ad|banner-ad|ad-box|quangcao|qc-)/i;
         var adHostPattern = /(popads|popcash|adsterra|propellerads|exoclick|clickadu|hilltopads|juicyads|mgid|tsyndicate|acscdn|onclkds|monetag|doubleclick|googlesyndication|adserver|vast)/i;
+
+        var protectedNamePattern = /(player|jw-|vjs-|plyr|art-|dplayer|control|video)/i;
+        var protectedSelector = '[class*="player"],[id*="player"],[class*="jw-"],[id*="jw-"],[class*="vjs-"],[id*="vjs-"],[class*="plyr"],[id*="plyr"],[class*="art-"],[id*="art-"],[class*="dplayer"],[id*="dplayer"],[class*="control"],[id*="control"],[class*="video"],[id*="video"]';
+        function elementName(el) {
+            return ((el && el.id) || '') + ' ' +
+                (el && typeof el.className === 'string' ? el.className : '');
+        }
+        function overlapsMedia(el) {
+            if (!el || !el.getBoundingClientRect) { return false; }
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) { return false; }
+            var media = document.querySelectorAll('video,iframe');
+            for (var i = 0; i < media.length; i++) {
+                if (media[i] === el) { continue; }
+                var m = media[i].getBoundingClientRect();
+                if (m.width > 0 && m.height > 0 &&
+                    r.left < m.right && r.right > m.left &&
+                    r.top < m.bottom && r.bottom > m.top) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        function isProtectedMediaElement(el) {
+            if (!el || el === document.body ||
+                el === document.documentElement) { return true; }
+            if (el.tagName === 'VIDEO' || el.tagName === 'IFRAME') {
+                return true;
+            }
+            if (protectedNamePattern.test(elementName(el))) { return true; }
+            if (el.closest && el.closest('video,iframe,' + protectedSelector)) {
+                return true;
+            }
+            if (el.querySelector &&
+                el.querySelector('video,iframe,' + protectedSelector)) {
+                return true;
+            }
+            return overlapsMedia(el);
+        }
         function containsMainVideo(el) {
             var videos = el.querySelectorAll ? el.querySelectorAll('video') : [];
             for (var i = 0; i < videos.length; i++) {
@@ -342,7 +422,8 @@ final class AdBlockManager {
         function shouldRemove(el) {
             if (!el || el === document.body ||
                 el === document.documentElement) { return false; }
-            if (containsMainVideo(el) || isLegit(el)) { return false; }
+            if (isProtectedMediaElement(el) ||
+                containsMainVideo(el) || isLegit(el)) { return false; }
             var style = getComputedStyle(el);
             var rect = el.getBoundingClientRect();
             var name = ((el.id || '') + ' ' +
@@ -420,21 +501,6 @@ final class AdBlockManager {
         "trafficjunky.net"
     ]
 
-    private static let hiddenSelectors = [
-        ".adsbygoogle",
-        "[id^=\"div-gpt-ad\"]",
-        ".ad-banner",
-        ".popup-ad",
-        "#ad-overlay",
-        "[class*='sticky-ad']",
-        "[class*='catfish']",
-        "[class*='balloon']",
-        "[class*='overlay-ad']",
-        "[class*='banner-ad']",
-        "[class*='ad-box']",
-        "[class*='quangcao']",
-        "[id*='quangcao']"
-    ]
 
     private func encodedRules() -> String {
         var rules: [[String: Any]] = []
@@ -453,13 +519,9 @@ final class AdBlockManager {
             }
             rules.append(["trigger": trigger, "action": ["type": "block"]])
         }
-        rules.append([
-            "trigger": ["url-filter": ".*"],
-            "action": [
-                "type": "css-display-none",
-                "selector": Self.hiddenSelectors.joined(separator: ", ")
-            ]
-        ])
+        // No css-display-none rules: CSS cannot check whether a node
+        // is an ancestor/descendant/overlap of the film player. The
+        // protected JS cleanup above handles DOM banners instead.
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
               let json = String(data: data, encoding: .utf8) else {
             return "[]"

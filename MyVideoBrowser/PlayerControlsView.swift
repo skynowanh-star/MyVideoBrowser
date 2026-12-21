@@ -63,8 +63,12 @@ final class PlayerControlsView: UIView {
     private let centerBackButton = UIButton(type: .system)
     private let centerPlayPauseButton = UIButton(type: .system)
     private let centerForwardButton = UIButton(type: .system)
-    private let sideMenuView = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    // Menu keeps a denser blur + dark tint so its rows stay
+    // readable over subtitles; everything else is ultra-clear.
+    private let sideMenuView = LiquidGlassView(
+        cornerRadius: 16,
+        blurAlpha: 0.68,
+        tintColor: UIColor.black.withAlphaComponent(0.15)
     )
     private let lockMenuButton = UIButton(type: .system)
     private let sleepMenuButton = UIButton(type: .system)
@@ -74,21 +78,19 @@ final class PlayerControlsView: UIView {
     private let seekIntervalMenuButton = UIButton(type: .system)
     private let downloadMenuButton = UIButton(type: .system)
     private let nextEpisodeButton = UIButton(type: .system)
-    private var nextEpisodeGlass: UIVisualEffectView?
+    private var nextEpisodeGlass: LiquidGlassView?
     private let hudLabel = UILabel()
-    private let resumeBanner = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
-    )
+    private let resumeBanner = LiquidGlassView(cornerRadius: 20)
     private let resumeLabel = UILabel()
     private let resumeRestartButton = UIButton(type: .system)
     private let introSkipButton = UIButton(type: .system)
-    private var introSkipGlass: UIVisualEffectView?
+    private var introSkipGlass: LiquidGlassView?
     private var resumeRestartAction: (() -> Void)?
     private var resumeHideWorkItem: DispatchWorkItem?
     private let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
-    private var loopGlass: UIVisualEffectView?
-    private var unlockGlass: UIVisualEffectView?
+    private var loopGlass: LiquidGlassView?
+    private var unlockGlass: LiquidGlassView?
     private var panGesture: UIPanGestureRecognizer?
     private var longPressGesture: UILongPressGestureRecognizer?
 
@@ -313,21 +315,25 @@ final class PlayerControlsView: UIView {
 
     // MARK: - Glass helper
 
-    private func makeGlassView(cornerRadius: CGFloat) -> UIVisualEffectView {
-        let view = UIVisualEffectView(
-            effect: UIBlurEffect(style: .systemUltraThinMaterialDark)
+    private func makeGlassView(
+        cornerRadius: CGFloat,
+        blurAlpha: CGFloat = 0.30
+    ) -> LiquidGlassView {
+        let view = LiquidGlassView(
+            cornerRadius: cornerRadius,
+            blurAlpha: blurAlpha
         )
-        view.layer.cornerRadius = cornerRadius
-        view.clipsToBounds = true
-        view.layer.borderWidth = 0.8
-        view.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
         view.translatesAutoresizingMaskIntoConstraints = false
         return view
     }
 
     /// Round glass button of the given diameter hosting `button`.
-    private func makeGlassCircle(diameter: CGFloat, button: UIButton) -> UIVisualEffectView {
-        let glass = makeGlassView(cornerRadius: diameter / 2)
+    private func makeGlassCircle(
+        diameter: CGFloat,
+        button: UIButton,
+        blurAlpha: CGFloat = 0.30
+    ) -> LiquidGlassView {
+        let glass = makeGlassView(cornerRadius: diameter / 2, blurAlpha: blurAlpha)
         button.translatesAutoresizingMaskIntoConstraints = false
         glass.contentView.addSubview(button)
         NSLayoutConstraint.activate([
@@ -400,10 +406,6 @@ final class PlayerControlsView: UIView {
         topBar.addSubview(moreGlass)
 
         // Side menu card
-        sideMenuView.layer.cornerRadius = 16
-        sideMenuView.clipsToBounds = true
-        sideMenuView.layer.borderWidth = 0.8
-        sideMenuView.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
         sideMenuView.isHidden = true
         sideMenuView.alpha = 0
         sideMenuView.translatesAutoresizingMaskIntoConstraints = false
@@ -433,15 +435,16 @@ final class PlayerControlsView: UIView {
         centerControlsStack.alignment = .center
         centerControlsStack.spacing = 28
         centerControlsStack.translatesAutoresizingMaskIntoConstraints = false
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerBackButton))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 64, button: centerPlayPauseButton))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerForwardButton))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerBackButton, blurAlpha: 0.25))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 64, button: centerPlayPauseButton, blurAlpha: 0.25))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerForwardButton, blurAlpha: 0.25))
 
         // Bottom: AirPlay glass | seek capsule | loop glass
         routePickerView.tintColor = .white
         routePickerView.activeTintColor = .systemBlue
         routePickerView.backgroundColor = .clear
         routePickerView.translatesAutoresizingMaskIntoConstraints = false
+        routePickerView.applyGlassContentShadow()
         let routeGlass = makeGlassView(cornerRadius: 20)
         routeGlass.contentView.addSubview(routePickerView)
 
@@ -451,16 +454,18 @@ final class PlayerControlsView: UIView {
             label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
             label.translatesAutoresizingMaskIntoConstraints = false
             label.setContentHuggingPriority(.required, for: .horizontal)
+            label.applyGlassContentShadow()
         }
 
         timeSlider.minimumValue = 0
         timeSlider.maximumValue = 0.01
         timeSlider.value = 0
         timeSlider.minimumTrackTintColor = .white
-        timeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.25)
+        timeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
         timeSlider.setThumbImage(Self.transparentThumbImage(), for: .normal)
         timeSlider.setThumbImage(Self.transparentThumbImage(), for: .highlighted)
         timeSlider.translatesAutoresizingMaskIntoConstraints = false
+        timeSlider.applyGlassContentShadow()
         timeSlider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
         timeSlider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
         timeSlider.addTarget(
@@ -495,20 +500,18 @@ final class PlayerControlsView: UIView {
         hudLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         hudLabel.layer.cornerRadius = 10
         hudLabel.layer.masksToBounds = true
+        hudLabel.applyGlassContentShadow()
         hudLabel.alpha = 0
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
 
         // Resume banner: glass pill above the bottom bar.
-        resumeBanner.layer.cornerRadius = 20
-        resumeBanner.clipsToBounds = true
-        resumeBanner.layer.borderWidth = 0.8
-        resumeBanner.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
         resumeBanner.alpha = 0
         resumeBanner.isHidden = true
         resumeBanner.translatesAutoresizingMaskIntoConstraints = false
         resumeLabel.textColor = .white
         resumeLabel.font = .systemFont(ofSize: 14, weight: .medium)
         resumeLabel.translatesAutoresizingMaskIntoConstraints = false
+        resumeLabel.applyGlassContentShadow()
         resumeRestartButton.setTitle("Xem từ đầu", for: .normal)
         resumeRestartButton.setTitleColor(
             UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1),
@@ -516,6 +519,7 @@ final class PlayerControlsView: UIView {
         )
         resumeRestartButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
         resumeRestartButton.translatesAutoresizingMaskIntoConstraints = false
+        resumeRestartButton.applyGlassContentShadow()
         resumeRestartButton.addTarget(self, action: #selector(resumeRestartTapped), for: .touchUpInside)
         let resumeStack = UIStackView(arrangedSubviews: [resumeLabel, resumeRestartButton])
         resumeStack.axis = .horizontal
@@ -541,6 +545,7 @@ final class PlayerControlsView: UIView {
         )
         introSkipButton.configuration = introConfig
         introSkipButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        introSkipButton.applyGlassContentShadow()
         introSkipButton.translatesAutoresizingMaskIntoConstraints = false
         introSkipButton.addTarget(
             self, action: #selector(introSkipTapped), for: .touchUpInside
@@ -561,6 +566,7 @@ final class PlayerControlsView: UIView {
         )
         nextEpisodeButton.configuration = nextConfig
         nextEpisodeButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        nextEpisodeButton.applyGlassContentShadow()
         nextEpisodeButton.translatesAutoresizingMaskIntoConstraints = false
         nextEpisodeButton.addTarget(
             self, action: #selector(nextEpisodeTapped), for: .touchUpInside
@@ -685,6 +691,7 @@ final class PlayerControlsView: UIView {
         button.tintColor = .white
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
+        button.applyGlassContentShadow()
     }
 
     private func configureCapsuleButton(
@@ -702,6 +709,7 @@ final class PlayerControlsView: UIView {
         button.contentEdgeInsets = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
+        button.applyGlassContentShadow()
     }
 
     private func configureMenuButton(_ button: UIButton, symbol: String, action: Selector) {
@@ -714,6 +722,7 @@ final class PlayerControlsView: UIView {
         button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
+        button.applyGlassContentShadow()
     }
 
     private func configureCenterButton(
@@ -730,6 +739,7 @@ final class PlayerControlsView: UIView {
         button.configuration = config
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
+        button.applyGlassContentShadow()
     }
 
     private func setupGestures() {
@@ -1014,9 +1024,7 @@ final class PlayerControlsView: UIView {
 
     private func updateLoopButton() {
         loopButton.tintColor = isLooping ? .systemBlue : .white
-        loopGlass?.layer.borderColor = isLooping
-            ? UIColor.white.withAlphaComponent(0.9).cgColor
-            : UIColor.white.withAlphaComponent(0.22).cgColor
+        loopGlass?.isRimHighlighted = isLooping
     }
 
     @objc private func playPauseTapped() {

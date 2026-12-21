@@ -33,7 +33,6 @@ final class BrowserViewController: UIViewController {
     private let searchIcon = UIImageView()
     private let pinButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
-    private let addressPlayButton = UIButton(type: .system)
     private let suggestionPanel = UIVisualEffectView(
         effect: UIBlurEffect(style: .systemUltraThinMaterial)
     )
@@ -50,7 +49,7 @@ final class BrowserViewController: UIViewController {
     private let bypassDot = UIView()
     private var pinWidthConstraint: NSLayoutConstraint?
     private var reloadWidthConstraint: NSLayoutConstraint?
-    private var addressPlayWidthConstraint: NSLayoutConstraint?
+    private var pendingPiPMode = false
     private var isAutoKicking = false
     private var autoKickTimer: Timer?
     private var autoKickRequestedTime: Double = 0
@@ -277,7 +276,7 @@ final class BrowserViewController: UIViewController {
         userContentController.addUserScript(WKUserScript(
             source: VideoBridgeScript.stickyPlayerSource,
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: false
+            forMainFrameOnly: true
         ))
         userContentController.add(WeakScriptMessageHandler(delegate: self), name: "videoBridge")
         userContentController.add(
@@ -571,17 +570,6 @@ final class BrowserViewController: UIViewController {
         reloadButton.translatesAutoresizingMaskIntoConstraints = false
         reloadButton.addTarget(self, action: #selector(reloadTapped), for: .touchUpInside)
         urlPill.addSubview(reloadButton)
-        addressPlayButton.tintColor = ThemeManager.secondaryText
-        addressPlayButton.translatesAutoresizingMaskIntoConstraints = false
-        addressPlayButton.addTarget(
-            self, action: #selector(addressPlayTapped), for: .touchUpInside
-        )
-        let playLongPress = UILongPressGestureRecognizer(
-            target: self, action: #selector(floatingPlayerLongPressed(_:))
-        )
-        playLongPress.minimumPressDuration = 0.45
-        addressPlayButton.addGestureRecognizer(playLongPress)
-        urlPill.addSubview(addressPlayButton)
         updatePillButtons()
 
         progressView.progressTintColor = ThemeManager.accent
@@ -692,39 +680,6 @@ final class BrowserViewController: UIViewController {
             for: .normal
         )
         pinButton.tintColor = pinned ? ThemeManager.accent : ThemeManager.secondaryText
-        updateToolbarPlayButtonState(
-            hasStream: TabManager.shared.activeTab?.lastValidStream != nil
-        )
-    }
-
-    /// Small fallback Play icon in the address pill: lit (accent)
-    /// when a cached stream exists, so the player can be reopened
-    /// after scrolling past the video frame.
-    private func updateToolbarPlayButtonState(hasStream: Bool) {
-        let editing = urlTextField.isFirstResponder
-        let onHome = !speedDialView.isHidden
-        let visible = hasStream && !editing && !onHome
-        addressPlayButton.isHidden = !visible
-        addressPlayWidthConstraint?.constant = visible ? 34 : 0
-        addressPlayButton.setImage(
-            UIImage(
-                systemName: "play.circle.fill",
-                withConfiguration: UIImage.SymbolConfiguration(
-                    pointSize: 17, weight: .semibold
-                )
-            ),
-            for: .normal
-        )
-        addressPlayButton.tintColor = hasStream
-            ? ThemeManager.accent : ThemeManager.secondaryText
-    }
-
-    @objc private func addressPlayTapped() {
-        if let cached = TabManager.shared.activeTab?.lastValidStream {
-            launchNativePlayer(with: cached)
-        } else {
-            floatingPlayerTapped()
-        }
     }
 
     private func currentPageIsPinned() -> Bool {
@@ -1129,10 +1084,7 @@ final class BrowserViewController: UIViewController {
             pinButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
             // width set via pinWidthConstraint below
             pinButton.heightAnchor.constraint(equalToConstant: 34),
-            pinButton.trailingAnchor.constraint(equalTo: addressPlayButton.leadingAnchor),
-            addressPlayButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
-            addressPlayButton.heightAnchor.constraint(equalToConstant: 34),
-            addressPlayButton.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor),
+            pinButton.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor),
             reloadButton.centerYAnchor.constraint(equalTo: urlPill.centerYAnchor),
             // width set via reloadWidthConstraint below
             reloadButton.heightAnchor.constraint(equalToConstant: 34),
@@ -1190,11 +1142,8 @@ final class BrowserViewController: UIViewController {
 
         pinWidthConstraint = pinButton.widthAnchor.constraint(equalToConstant: 34)
         reloadWidthConstraint = reloadButton.widthAnchor.constraint(equalToConstant: 34)
-        addressPlayWidthConstraint = addressPlayButton.widthAnchor
-            .constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             pinWidthConstraint!, reloadWidthConstraint!,
-            addressPlayWidthConstraint!,
             bypassDot.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor, constant: 7),
             bypassDot.topAnchor.constraint(equalTo: urlPill.topAnchor, constant: 7),
             bypassDot.widthAnchor.constraint(equalToConstant: 6),
@@ -1589,13 +1538,9 @@ final class BrowserViewController: UIViewController {
         // While browsing normally the ONLY video UI is this small pill.
         // The seek bar / lock / exit live exclusively inside the theater
         // overlay or the native player, never floating over the web page.
-        // v4.0: the fixed pill is replaced by the Shadow-DOM button
-        // pinned to the video frame + the address-bar Play icon.
+        // v4.0.1: only the Cốc Cốc glass pill below the video frame;
+        // no Play icon on the address bar.
         floatingPlayerButton.isHidden = true
-        updateToolbarPlayButtonState(
-            hasStream: TabManager.shared.activeTab?.lastValidStream != nil
-                || hasDetectedVideo
-        )
     }
 
     // MARK: - JavaScript evaluation (frame-correct)
@@ -1717,14 +1662,13 @@ final class BrowserViewController: UIViewController {
             capturedAt: Date()
         )
         TabManager.shared.activeTab?.lastValidStream = stream
-        updateToolbarPlayButtonState(hasStream: true)
         if isAutoKicking, !isNativePlayerPresented, !isTheaterActive {
             var launch = stream
             if autoKickRequestedTime > 0 {
                 launch.lastKnownTime = autoKickRequestedTime
             }
             DispatchQueue.main.async { [weak self] in
-                self?.launchNativePlayer(with: launch)
+                self?.launchNativePlayer(with: launch, pip: self?.pendingPiPMode ?? false)
             }
         }
     }
@@ -1747,7 +1691,14 @@ final class BrowserViewController: UIViewController {
     /// Sticky-button / address-icon launch request. Direct clean src
     /// wins; blob:/empty (typical while paused) reuses the tab cache;
     /// no source yet starts Auto-Kick instead of a black screen.
-    private func handleLaunchPlayerRequest(src: String, currentTime: Double) {
+    private var isSocialFeed: Bool {
+        let host = (webView?.url?.host ?? "").lowercased()
+        return ["facebook.com", "tiktok.com", "instagram.com",
+                "x.com", "youtube.com"].contains { host.hasSuffix($0) }
+    }
+
+    private func handleLaunchPlayerRequest(src: String, currentTime: Double, pip: Bool = false) {
+        pendingPiPMode = pip
         guard !isNativePlayerPresented, !isTheaterActive else { return }
         if currentTime > 0 { lastCurrentTime = currentTime }
         let isDirectValid = !src.isEmpty
@@ -1760,12 +1711,24 @@ final class BrowserViewController: UIViewController {
                 lastKnownTime: currentTime, capturedAt: Date()
             )
             TabManager.shared.activeTab?.lastValidStream = stream
-            launchNativePlayer(with: stream)
+            launchNativePlayer(with: stream, pip: pip)
             return
         }
         if var cached = TabManager.shared.activeTab?.lastValidStream {
+            // Social feeds churn blob: sources per clip: a stale
+            // cache would play the previous video. Only a cache
+            // captured within 5s is trusted; otherwise Theater on
+            // the exact last-played element, unmuted and playing.
+            if isSocialFeed,
+               Date().timeIntervalSince(cached.capturedAt) > 5 {
+                enterTheaterFallback(autoPlay: true)
+                let js = "(function(){var v=window.__kinoxLastPlayedVideo;if(v){v.muted=false;v.play().catch(function(){});}})();"
+                evaluateInVideoFrame(js)
+                evaluateInMainFrame(js)
+                return
+            }
             if currentTime > 0 { cached.lastKnownTime = currentTime }
-            launchNativePlayer(with: cached)
+            launchNativePlayer(with: cached, pip: pip)
             return
         }
         if hasDetectedVideo {
@@ -1775,7 +1738,7 @@ final class BrowserViewController: UIViewController {
         startAutoKick(requestedTime: currentTime)
     }
 
-    private func launchNativePlayer(with stream: CachedStream) {
+    private func launchNativePlayer(with stream: CachedStream, pip: Bool = false) {
         stopAutoKick()
         // Pause + unmute the web video so audio does not double up;
         // Theater fallback re-plays it if native playback fails.
@@ -1798,7 +1761,7 @@ final class BrowserViewController: UIViewController {
         if stream.lastKnownTime > 0 {
             lastCurrentTime = stream.lastKnownTime
         }
-        openNativePlayer(streamURL: stream.url)
+        openNativePlayer(streamURL: stream.url, autoStartPiP: pip)
     }
 
     private func startAutoKick(requestedTime: Double) {
@@ -1832,7 +1795,7 @@ final class BrowserViewController: UIViewController {
             guard let self, self.isAutoKicking else { return }
             self.stopAutoKick()
             if let cached = TabManager.shared.activeTab?.lastValidStream {
-                self.launchNativePlayer(with: cached)
+                self.launchNativePlayer(with: cached, pip: self.pendingPiPMode)
             } else if self.hasDetectedVideo {
                 self.enterTheaterFallback(autoPlay: true)
             } else {
@@ -1948,8 +1911,8 @@ final class BrowserViewController: UIViewController {
         }
         sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel))
         if let popover = sheet.popoverPresentationController {
-            popover.sourceView = addressPlayButton
-            popover.sourceRect = addressPlayButton.bounds
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
         }
         present(sheet, animated: true)
     }
@@ -1991,7 +1954,7 @@ final class BrowserViewController: UIViewController {
     }
 
     /// Case A: clean `.m3u8` / `.mp4` stream -> native AVPlayer.
-    private func openNativePlayer(streamURL: URL) {
+    private func openNativePlayer(streamURL: URL, autoStartPiP: Bool = false) {
         // Do NOT pause the web video yet: if AVPlayer fails (e.g.
         // -12642) and falls back to Theater, a pre-paused web video
         // shows black. It is paused from onReadyToPlay instead.
@@ -2047,19 +2010,31 @@ final class BrowserViewController: UIViewController {
                 title: self.webView.title,
                 pageURL: parentURL,
                 resumeBannerSeconds: resume ?? 0,
-                nextEpisodeURL: self.nextEpisodeURL
+                nextEpisodeURL: self.nextEpisodeURL,
+                autoStartPiP: autoStartPiP
             )
             player.onNextEpisode = { [weak self] in
                 self?.isNativePlayerPresented = false
                 self?.openNextEpisode()
             }
             player.onClose = { [weak self] position in
-                self?.isNativePlayerPresented = false
-                self?.didResumeCurrentSession = false
-                guard position > 0 else { return }
-                self?.evaluateInVideoFrame(
-                    "window.__playerControl && window.__playerControl.seekTo(\(position));"
-                )
+                guard let self else { return }
+                self.isNativePlayerPresented = false
+                self.didResumeCurrentSession = false
+                // Keep the cache for instant re-entry; only a URL
+                // change clears it. Save the exit position into it.
+                if position > 0 {
+                    TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
+                    self.lastCurrentTime = position
+                    self.evaluateInVideoFrame(
+                        "window.__playerControl && window.__playerControl.seekTo(\(position));"
+                    )
+                }
+                // Force WebKit to rebuild the web video frame so
+                // re-entering never shows a black rectangle.
+                let rebuildJS = "document.querySelectorAll('video').forEach(v => { try { if (v.readyState >= 2) v.currentTime = v.currentTime; } catch(e) {} });"
+                self.evaluateInVideoFrame(rebuildJS)
+                self.evaluateInMainFrame(rebuildJS)
             }
             player.onReadyToPlay = { [weak self] in
                 // Native playback is real now: pause the web video in
@@ -2407,14 +2382,16 @@ extension BrowserViewController: WKScriptMessageHandler {
         guard message.webView === webView,
               let body = message.body as? [String: Any] else { return }
         if message.name == "kinoxPlayerAction" {
-            guard (body["action"] as? String) == "launch" else { return }
+            let action = body["action"] as? String
+            guard action == "launch" || action == "pip" else { return }
             if message.frameInfo.isMainFrame == false {
                 activeVideoFrame = message.frameInfo
             }
             handleLaunchPlayerRequest(
                 src: body["src"] as? String ?? "",
                 currentTime: (body["currentTime"] as? NSNumber)?
-                    .doubleValue ?? 0
+                    .doubleValue ?? 0,
+                pip: action == "pip"
             )
             return
         }

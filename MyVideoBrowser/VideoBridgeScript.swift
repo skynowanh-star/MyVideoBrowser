@@ -922,89 +922,116 @@ enum VideoBridgeScript {
     })();
     """#
 
-    /// Shadow-DOM "▶ Trình phát" button pinned to each valid video /
-    /// iframe frame (Cốc Cốc style), injected at document end.
+    /// ONE Cốc Cốc-style glass pill (PiP | Trình phát) on window.top
+    /// that jumps to the video nearest the viewport centre (playing
+    /// first), pinned outside its bottom-right edge — inside for tall
+    /// vertical clips. Social feeds keep muted/loop short clips.
     static let stickyPlayerSource: String = #"""
     (function() {
-      if (window.__kinoxStickyInit) return;
-      window.__kinoxStickyInit = true;
+      if (window !== window.top || window.__kinoxPillInit) return;
+      window.__kinoxPillInit = true;
       const AD_REGEX = /(ads?|banner|vast|doubleclick|googlesyndication|popunder|promo)/i;
-      const attachedMap = new WeakMap();
-      function isValidTarget(el) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 260 || rect.height < 150) return false;
-        const tag = el.tagName;
+      const SOCIAL = /(facebook\.com|tiktok\.com|instagram\.com|(^|\.)x\.com|youtube\.com)/i.test(location.hostname);
+      let host = null, currentTarget = null, rafId = null;
+      function visibleRatio(r) {
+        const w = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
+        const h = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
+        return (r.width * r.height) > 0 ? (w * h) / (r.width * r.height) : 0;
+      }
+      function isValid(el) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 220 || r.height < 140) return false;
+        if (visibleRatio(r) < 0.35) return false;
         const src = (el.currentSrc || el.src || '').toLowerCase();
         const meta = (el.id + ' ' + (el.className || '')).toLowerCase();
         if (AD_REGEX.test(src) || AD_REGEX.test(meta)) return false;
-        if (tag === 'VIDEO') {
+        if (el.tagName === 'VIDEO' && !SOCIAL) {
           if (el.muted && el.loop) return false;
           if (el.duration > 0 && el.duration < 30 && isFinite(el.duration)) return false;
         }
         return true;
       }
-      function createStickyButton(targetEl) {
-        if (attachedMap.has(targetEl)) return;
-        const host = document.createElement('div');
-        host.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:auto;transition:opacity 0.2s;';
-        const shadow = host.attachShadow({ mode: 'open' });
-        const btn = document.createElement('button');
-        btn.innerHTML = '▶ Trình phát';
-        btn.style.cssText = 'all:initial;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;font-weight:600;color:#fff;padding:6px 12px;border-radius:999px;cursor:pointer;background:rgba(20,20,24,0.45);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.35);box-shadow:0 4px 12px rgba(0,0,0,0.35);text-shadow:0 1px 2px rgba(0,0,0,0.6);display:flex;align-items:center;gap:4px;';
-        btn.addEventListener('click', (e) => {
-          e.preventDefault(); e.stopPropagation();
-          const isVideo = targetEl.tagName === 'VIDEO';
-          const src = isVideo ? (targetEl.currentSrc || targetEl.src || '') : '';
-          const currentTime = isVideo ? (targetEl.currentTime || 0) : 0;
-          if (isVideo) window.__kinoxLastPlayedVideo = targetEl;
-          btn.innerHTML = '⏳ Đang lấy...';
-          setTimeout(() => { if (btn.innerHTML.includes('Đang lấy')) btn.innerHTML = '▶ Trình phát'; }, 3600);
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kinoxPlayerAction) {
-            window.webkit.messageHandlers.kinoxPlayerAction.postMessage({
-              action: 'launch', src: src, currentTime: currentTime, isIframe: !isVideo
-            });
-          }
-        }, true);
-        shadow.appendChild(btn);
-        document.documentElement.appendChild(host);
-        const updatePos = () => {
-          if (!document.contains(targetEl) || !isValidTarget(targetEl)) {
-            host.style.display = 'none'; return;
-          }
-          const r = targetEl.getBoundingClientRect();
-          const inView = r.bottom > 40 && r.top < window.innerHeight - 40 &&
-            r.right > 40 && r.left < window.innerWidth - 40;
-          if (!inView) { host.style.display = 'none'; return; }
-          host.style.display = 'block';
-          host.style.top = Math.max(8, r.top + 10) + 'px';
-          host.style.left = Math.max(8, r.right - 108) + 'px';
-        };
-        let rafId = null;
-        const scheduleUpdate = () => {
-          if (rafId) return;
-          rafId = requestAnimationFrame(() => { rafId = null; updatePos(); });
-        };
-        const ro = new ResizeObserver(scheduleUpdate);
-        ro.observe(targetEl);
-        window.addEventListener('scroll', scheduleUpdate, { passive: true, capture: true });
-        window.addEventListener('resize', scheduleUpdate, { passive: true });
-        updatePos();
-        attachedMap.set(targetEl, { host, ro });
+      function score(el) {
+        const r = el.getBoundingClientRect();
+        const cy = r.top + r.height / 2, cx = r.left + r.width / 2;
+        const dist = Math.abs(cy - window.innerHeight / 2) + Math.abs(cx - window.innerWidth / 2) * 0.5;
+        let sc = -dist + Math.min(r.width * r.height, 400000) / 4000;
+        if (el.tagName === 'VIDEO') {
+          if (!el.paused && el.currentTime > 0) sc += 1000;
+          if (el === window.__kinoxLastPlayedVideo) sc += 500;
+        }
+        return sc;
       }
-      function scanTargets() {
-        document.querySelectorAll('video').forEach(v => {
-          if (isValidTarget(v)) createStickyButton(v);
-        });
-        if (window === window.top) {
-          document.querySelectorAll('iframe').forEach(f => {
-            if (isValidTarget(f)) createStickyButton(f);
+      function sendAction(mode) {
+        const el = currentTarget;
+        if (!el) return;
+        const isVideo = el.tagName === 'VIDEO';
+        if (isVideo) window.__kinoxLastPlayedVideo = el;
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kinoxPlayerAction) {
+          window.webkit.messageHandlers.kinoxPlayerAction.postMessage({
+            action: mode,
+            src: isVideo ? (el.currentSrc || el.src || '') : '',
+            currentTime: isVideo ? (el.currentTime || 0) : 0,
+            isIframe: !isVideo
           });
         }
       }
-      const mo = new MutationObserver(scanTargets);
-      mo.observe(document.documentElement, { childList: true, subtree: true });
-      setInterval(scanTargets, 1500);
-      scanTargets();
+      function ensureHost() {
+        if (host) return;
+        host = document.createElement('div');
+        host.style.cssText = 'position:absolute;z-index:2147483646;pointer-events:auto;display:none;';
+        const shadow = host.attachShadow({ mode: 'open' });
+        const pill = document.createElement('div');
+        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:4px 6px;border-radius:999px;background:rgba(22,22,26,0.72);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.38);box-shadow:0 4px 14px rgba(0,0,0,0.42);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+        const mkBtn = (html, title, mode) => {
+          const b = document.createElement('button');
+          b.innerHTML = html; b.title = title;
+          b.style.cssText = 'all:initial;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:30px;padding:0 10px;border-radius:999px;color:#fff;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;';
+          b.addEventListener('click', (e) => {
+            e.preventDefault(); e.stopPropagation(); sendAction(mode);
+          }, true);
+          return b;
+        };
+        const sep = document.createElement('span');
+        sep.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.22);';
+        pill.append(
+          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff"/></svg>', 'Ghim PiP', 'pip'),
+          sep,
+          mkBtn('<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span>Trình phát</span>', 'Mở Trình phát KinoX', 'launch')
+        );
+        shadow.appendChild(pill);
+        document.documentElement.appendChild(host);
+      }
+      function update() {
+        ensureHost();
+        let best = null, bestScore = -Infinity;
+        document.querySelectorAll('video, iframe').forEach(el => {
+          if (!isValid(el)) return;
+          const sc = score(el);
+          if (sc > bestScore) { bestScore = sc; best = el; }
+        });
+        currentTarget = best;
+        if (!best) { host.style.display = 'none'; return; }
+        const r = best.getBoundingClientRect();
+        const pillW = host.offsetWidth || 148;
+        const tallVertical = r.height > r.width * 1.2;
+        const top = tallVertical
+          ? r.bottom + window.scrollY - 46
+          : r.bottom + window.scrollY + 6;
+        const left = Math.max(8, Math.min(window.innerWidth + window.scrollX - pillW - 8, r.right + window.scrollX - pillW - (tallVertical ? 8 : 0)));
+        host.style.display = 'block';
+        host.style.top = top + 'px';
+        host.style.left = left + 'px';
+      }
+      function schedule() {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => { rafId = null; update(); });
+      }
+      window.addEventListener('scroll', schedule, { passive: true, capture: true });
+      window.addEventListener('resize', schedule, { passive: true });
+      new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+      setInterval(update, 700);
+      update();
     })();
     """#
 }

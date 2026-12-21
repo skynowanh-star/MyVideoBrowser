@@ -68,6 +68,8 @@ final class NativePlayerViewController: UIViewController {
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 1
     private var didNotifyReadyToPlay = false
+    private let autoStartPiP: Bool
+    private var didAutoStartPiP = false
     private var isLooping = false
 
     init(
@@ -84,7 +86,8 @@ final class NativePlayerViewController: UIViewController {
         pageURL: String? = nil,
         resumeBannerSeconds: Double = 0,
         nextEpisodeURL: URL? = nil,
-        onNextEpisode: (() -> Void)? = nil
+        onNextEpisode: (() -> Void)? = nil,
+        autoStartPiP: Bool = false
     ) {
         self.streamURL = streamURL
         self.referer = referer
@@ -100,6 +103,7 @@ final class NativePlayerViewController: UIViewController {
         self.resumeBannerSeconds = resumeBannerSeconds
         self.nextEpisodeURL = nextEpisodeURL
         self.onNextEpisode = onNextEpisode
+        self.autoStartPiP = autoStartPiP
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         if let index = rates.firstIndex(where: { abs($0 - desiredRate) < 0.01 }) {
@@ -241,11 +245,39 @@ final class NativePlayerViewController: UIViewController {
                 statusLabel.isHidden = true
             }
             seekToStartTimeIfNeeded()
+            if !player.currentItem!.isPlaybackBufferEmpty || true {
+                player.play()
+                player.rate = desiredRate
+                updatePlayPauseButton()
+            }
+            if autoStartPiP, !didAutoStartPiP,
+               let pictureInPictureController,
+               !pictureInPictureController.isPictureInPictureActive {
+                didAutoStartPiP = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    pictureInPictureController.startPictureInPicture()
+                }
+            }
             if !didNotifyReadyToPlay {
                 didNotifyReadyToPlay = true
                 onReadyToPlay?()
             }
         }
+    }
+
+    /// Release the decoder back to WebKit so exiting and re-entering
+    /// the player never leaves a black frame. A fresh VC/asset/item/
+    /// player is built on every open; nothing here is reused.
+    private func teardownPlayer() {
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        if let timeObserver {
+            player?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        playerLayer?.player = nil
     }
 
     /// Stream failed (often a 403 from Referer checking). Retry exactly
@@ -274,7 +306,7 @@ final class NativePlayerViewController: UIViewController {
         NowPlayingManager.shared.clear()
         let errorCode = (item.error as NSError?)?.code
         let position = player.currentTime().seconds
-        player.pause()
+        teardownPlayer()
         dismiss(animated: true) { [weak self] in
             self?.onFailureFallback?(position.isFinite && position > 0 ? position : self?.startTime ?? 0, errorCode)
         }
@@ -608,7 +640,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         OrientationManager.force(.portrait, on: self)
         let position = player.currentTime().seconds
         saveHistoryNow()
-        player.pause()
+        teardownPlayer()
         dismiss(animated: true) { [weak self] in
             self?.onClose?(position.isFinite ? position : 0)
         }
@@ -639,7 +671,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         controlsView.cancelSleepTimer()
         NowPlayingManager.shared.clear()
         saveHistoryNow()
-        player.pause()
+        teardownPlayer()
         // Callback only after dismissal so the browser can present
         // the next episode without a presentation conflict.
         dismiss(animated: true) { [weak self] in

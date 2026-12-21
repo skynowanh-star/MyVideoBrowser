@@ -1,10 +1,15 @@
 'use strict';
+// NOTE: this preload runs sandboxed (Electron default). Sandboxed preloads may
+// only require 'electron' (+ events/timers/url) — requiring 'path' throws and
+// the whole preload dies, leaving window.kinoxAPI undefined. Build the
+// webview preload URL with plain string ops instead.
 const { contextBridge, ipcRenderer } = require('electron');
-const path = require('path');
-const { pathToFileURL } = require('url');
+
+const dir = String(__dirname || '').replace(/\\/g, '/');
+const webviewPreload = 'file:///' + dir.replace(/^\/+/, '') + '/webview-preload.js';
 
 contextBridge.exposeInMainWorld('kinoxAPI', {
-  webviewPreload: pathToFileURL(path.join(__dirname, 'webview-preload.js')).href,
+  webviewPreload,
   getSettings: () => ipcRenderer.invoke('kinox:get-settings'),
   setSettings: (patch) => ipcRenderer.invoke('kinox:set-settings', patch),
   windowAction: (action) => ipcRenderer.send('kinox:window', action),

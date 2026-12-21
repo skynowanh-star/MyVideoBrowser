@@ -1,7 +1,16 @@
 'use strict';
 (function () {
   const $ = (sel) => document.querySelector(sel);
-  const api = window.kinoxAPI;
+  // Defensive stub: if the preload ever fails, the UI must still boot with a
+  // first tab + Home instead of a black empty window.
+  const api = window.kinoxAPI || {
+    webviewPreload: '', getSettings: async () => ({}), setSettings: async () => {},
+    windowAction: () => {}, clearPartition: async () => {}, download: async () => {},
+    listDownloads: async () => [], deleteDownload: async () => {},
+    openDownloadsFolder: async () => {}, openPip: async () => {}, closePip: () => {},
+    onVideoDetected: () => {}, onToast: () => {}, onNewTab: () => {},
+    onDownloadProgress: () => {}, onWindowState: () => {},
+  };
   const params = new URLSearchParams(location.search);
 
   // ---------- PiP window mode ----------
@@ -90,7 +99,7 @@
     const partition = incognito ? 'incognito-' + id + '-' + Date.now() : 'persist:kinox';
     const webview = document.createElement('webview');
     webview.setAttribute('partition', partition);
-    webview.setAttribute('preload', api.webviewPreload);
+    if (api.webviewPreload) webview.setAttribute('preload', api.webviewPreload);
     webview.setAttribute('allowpopups', '');
     webview.setAttribute('useragent', prefs.desktop ? DESKTOP_UA : MOBILE_UA);
     const tab = { id, webview, incognito: !!incognito, partition, title: incognito ? 'Ẩn danh' : 'Tab mới',
@@ -640,13 +649,20 @@
   });
 
   // ---------- Boot ----------
+  // First tab + Home render synchronously, before any IPC round-trip, so the
+  // window never opens black/empty even if settings load slowly or fails.
+  applyTheme();
+  createTab('', false);
+  renderAll();
   (async () => {
     try {
       const main = await api.getSettings();
-      prefs.adblock = main.adblock; prefs.bypass = main.bypass; prefs.proxyRules = main.proxyRules || prefs.proxyRules;
+      if (main && typeof main === 'object') {
+        if (typeof main.adblock === 'boolean') prefs.adblock = main.adblock;
+        if (main.bypass) prefs.bypass = main.bypass;
+        prefs.proxyRules = main.proxyRules || prefs.proxyRules;
+        renderNav();
+      }
     } catch (_) {}
-    applyTheme();
-    createTab('', false);
-    renderAll();
   })();
 })();

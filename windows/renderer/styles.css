@@ -62,9 +62,11 @@ button { font-family: inherit; color: inherit; background: none; border: none; c
   background: radial-gradient(900px 500px at 50% -10%, #1B2742 0%, var(--bg) 60%); }
 body.light #home { background: radial-gradient(900px 500px at 50% -10%, #DCE8FA 0%, var(--bg) 60%); }
 .home-logo { text-align: center; margin-bottom: 36px; }
-.home-logo .play-badge { width: 74px; height: 74px; margin: 0 auto 14px; border-radius: 20px;
-  background: linear-gradient(145deg, #232E47, #0D1220); border: 1px solid var(--border);
+.home-logo .play-badge { width: 84px; height: 84px; margin: 0 auto 14px; border-radius: 22px;
+  background: linear-gradient(160deg, #26324E, #090C12); border: 1px solid rgba(255,255,255,.22);
+  box-shadow: 0 12px 32px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.14);
   display: flex; align-items: center; justify-content: center; }
+.home-logo .play-badge svg { display: block; flex: none; }
 .home-logo h1 { font-size: 40px; letter-spacing: .5px; }
 .home-logo p { color: var(--muted); margin-top: 4px; font-size: 14px; }
 .speed-dial { display: flex; gap: 26px; justify-content: center; flex-wrap: wrap; margin-bottom: 40px; }

@@ -262,7 +262,7 @@
       </div><span>▶</span></div>`).join('');
     home.innerHTML = `
       <div class="home-logo">
-        <div class="play-badge"><svg viewBox="0 0 24 24" width="36" height="36"><path d="M6 4l12 8-12 8z" fill="rgba(255,255,255,.45)"/><path d="M9 4l12 8-12 8z" fill="#fff"/></svg></div>
+        <div class="play-badge"><svg viewBox="0 0 24 24" width="42" height="42" preserveAspectRatio="xMidYMid meet" aria-label="KinoX"><path d="M5.5 5.2v13.6c0 .8.9 1.3 1.6.9l10-6.8c.6-.4.6-1.4 0-1.8l-10-6.8c-.7-.4-1.6.1-1.6.9z" fill="rgba(190,205,230,.55)"/><path d="M9 5.2v13.6c0 .8.9 1.3 1.6.9l10-6.8c.6-.4.6-1.4 0-1.8l-10-6.8c-.7-.4-1.6.1-1.6.9z" fill="#fff"/></svg></div>
         <h1>KinoX</h1><p>Trình duyệt xem phim không quảng cáo</p>
       </div>
       <div class="speed-dial">${dials}

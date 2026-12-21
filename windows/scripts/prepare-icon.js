@@ -6,7 +6,9 @@ const path = require('path');
 const dir = path.join(__dirname, '..', 'assets');
 const png = path.join(dir, 'icon.png');
 const b64 = path.join(dir, 'icon.png.b64');
-if (!fs.existsSync(png) || fs.statSync(png).size < 100) {
+// icon.png.b64 is the source of truth (text-only pushes); always decode so a
+// stale committed icon.png can never shadow a newer logo.
+if (fs.existsSync(b64)) {
   fs.writeFileSync(png, Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64'));
 }
 const buf = fs.readFileSync(png);

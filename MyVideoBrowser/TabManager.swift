@@ -1,6 +1,15 @@
 import UIKit
 import WebKit
 
+/// Last valid stream captured on a tab. Survives pause; cleared only
+/// when the tab navigates to a different host/path.
+struct CachedStream {
+    let url: URL
+    let headers: [String: String]
+    var lastKnownTime: Double
+    let capturedAt: Date
+}
+
 /// One browser tab. Pure model: the `WKWebView` is created and owned by
 /// `BrowserViewController` (configuration, delegates, loading) and handed
 /// in here; this type never creates a web view.
@@ -13,6 +22,8 @@ final class BrowserTab: Identifiable, Equatable, Hashable {
 
     /// Snapshot taken by the browser when switching away from this tab.
     var thumbnail: UIImage?
+    var lastValidStream: CachedStream?
+    var currentPageBaseURL: String = ""
 
     init(webView: WKWebView, isIncognito: Bool, thumbnail: UIImage? = nil) {
         self.webView = webView

@@ -120,6 +120,11 @@ enum VideoBridgeScript {
                 score += 200;
             }
             if (video === lastPlayedVideo && ratio > 0.2) { score += 150; }
+            // Paused is NOT invalid: a paused film the user already
+            // started (or that is ready / last played) stays top pick.
+            if ((video.currentTime || 0) > 0 || video.readyState >= 2 ||
+                video === lastPlayedVideo ||
+                video === window.__kinoxLastPlayedVideo) { score += 180; }
             if (ratio >= 0.5) { score += 100; }
             if (/\.m3u8(\?|#|$)/i.test(videoSource(video))) { score += 60; }
             var duration = isFinite(video.duration) ? video.duration : 0;
@@ -914,6 +919,92 @@ enum VideoBridgeScript {
             setIframeTheater: setIframeTheater,
             announceVideoIframe: announceVideoIframe
         };
+    })();
+    """#
+
+    /// Shadow-DOM "▶ Trình phát" button pinned to each valid video /
+    /// iframe frame (Cốc Cốc style), injected at document end.
+    static let stickyPlayerSource: String = #"""
+    (function() {
+      if (window.__kinoxStickyInit) return;
+      window.__kinoxStickyInit = true;
+      const AD_REGEX = /(ads?|banner|vast|doubleclick|googlesyndication|popunder|promo)/i;
+      const attachedMap = new WeakMap();
+      function isValidTarget(el) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 260 || rect.height < 150) return false;
+        const tag = el.tagName;
+        const src = (el.currentSrc || el.src || '').toLowerCase();
+        const meta = (el.id + ' ' + (el.className || '')).toLowerCase();
+        if (AD_REGEX.test(src) || AD_REGEX.test(meta)) return false;
+        if (tag === 'VIDEO') {
+          if (el.muted && el.loop) return false;
+          if (el.duration > 0 && el.duration < 30 && isFinite(el.duration)) return false;
+        }
+        return true;
+      }
+      function createStickyButton(targetEl) {
+        if (attachedMap.has(targetEl)) return;
+        const host = document.createElement('div');
+        host.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:auto;transition:opacity 0.2s;';
+        const shadow = host.attachShadow({ mode: 'open' });
+        const btn = document.createElement('button');
+        btn.innerHTML = '▶ Trình phát';
+        btn.style.cssText = 'all:initial;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;font-weight:600;color:#fff;padding:6px 12px;border-radius:999px;cursor:pointer;background:rgba(20,20,24,0.45);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.35);box-shadow:0 4px 12px rgba(0,0,0,0.35);text-shadow:0 1px 2px rgba(0,0,0,0.6);display:flex;align-items:center;gap:4px;';
+        btn.addEventListener('click', (e) => {
+          e.preventDefault(); e.stopPropagation();
+          const isVideo = targetEl.tagName === 'VIDEO';
+          const src = isVideo ? (targetEl.currentSrc || targetEl.src || '') : '';
+          const currentTime = isVideo ? (targetEl.currentTime || 0) : 0;
+          if (isVideo) window.__kinoxLastPlayedVideo = targetEl;
+          btn.innerHTML = '⏳ Đang lấy...';
+          setTimeout(() => { if (btn.innerHTML.includes('Đang lấy')) btn.innerHTML = '▶ Trình phát'; }, 3600);
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kinoxPlayerAction) {
+            window.webkit.messageHandlers.kinoxPlayerAction.postMessage({
+              action: 'launch', src: src, currentTime: currentTime, isIframe: !isVideo
+            });
+          }
+        }, true);
+        shadow.appendChild(btn);
+        document.documentElement.appendChild(host);
+        const updatePos = () => {
+          if (!document.contains(targetEl) || !isValidTarget(targetEl)) {
+            host.style.display = 'none'; return;
+          }
+          const r = targetEl.getBoundingClientRect();
+          const inView = r.bottom > 40 && r.top < window.innerHeight - 40 &&
+            r.right > 40 && r.left < window.innerWidth - 40;
+          if (!inView) { host.style.display = 'none'; return; }
+          host.style.display = 'block';
+          host.style.top = Math.max(8, r.top + 10) + 'px';
+          host.style.left = Math.max(8, r.right - 108) + 'px';
+        };
+        let rafId = null;
+        const scheduleUpdate = () => {
+          if (rafId) return;
+          rafId = requestAnimationFrame(() => { rafId = null; updatePos(); });
+        };
+        const ro = new ResizeObserver(scheduleUpdate);
+        ro.observe(targetEl);
+        window.addEventListener('scroll', scheduleUpdate, { passive: true, capture: true });
+        window.addEventListener('resize', scheduleUpdate, { passive: true });
+        updatePos();
+        attachedMap.set(targetEl, { host, ro });
+      }
+      function scanTargets() {
+        document.querySelectorAll('video').forEach(v => {
+          if (isValidTarget(v)) createStickyButton(v);
+        });
+        if (window === window.top) {
+          document.querySelectorAll('iframe').forEach(f => {
+            if (isValidTarget(f)) createStickyButton(f);
+          });
+        }
+      }
+      const mo = new MutationObserver(scanTargets);
+      mo.observe(document.documentElement, { childList: true, subtree: true });
+      setInterval(scanTargets, 1500);
+      scanTargets();
     })();
     """#
 }

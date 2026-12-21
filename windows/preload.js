@@ -1,7 +1,10 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
+const path = require('path');
+const { pathToFileURL } = require('url');
 
 contextBridge.exposeInMainWorld('kinoxAPI', {
+  webviewPreload: pathToFileURL(path.join(__dirname, 'webview-preload.js')).href,
   getSettings: () => ipcRenderer.invoke('kinox:get-settings'),
   setSettings: (patch) => ipcRenderer.invoke('kinox:set-settings', patch),
   windowAction: (action) => ipcRenderer.send('kinox:window', action),

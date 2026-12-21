@@ -90,7 +90,7 @@
     const partition = incognito ? 'incognito-' + id + '-' + Date.now() : 'persist:kinox';
     const webview = document.createElement('webview');
     webview.setAttribute('partition', partition);
-    webview.setAttribute('preload', '../webview-preload.js');
+    webview.setAttribute('preload', api.webviewPreload);
     webview.setAttribute('allowpopups', '');
     webview.setAttribute('useragent', prefs.desktop ? DESKTOP_UA : MOBILE_UA);
     const tab = { id, webview, incognito: !!incognito, partition, title: incognito ? 'Ẩn danh' : 'Tab mới',
@@ -273,10 +273,21 @@
       });
     });
     $('#dial-add').addEventListener('click', () => {
-      const name = prompt('Tên lối tắt:'); if (!name) return;
-      const url = prompt('Địa chỉ web:'); if (!url) return;
-      speedDial.push({ name, url: normalizeUrl(url) });
-      store.set('kinox_dial', speedDial); renderHome();
+      const root = openPanel(`<div class="glass-dialog"><h2>Thêm lối tắt</h2>
+        <div class="setting-row"><span class="grow">Tên</span><input type="text" id="dial-name" placeholder="Ví dụ: Netflix"></div>
+        <div class="setting-row"><span class="grow">Địa chỉ web</span><input type="text" id="dial-url" placeholder="netflix.com" style="width:220px"></div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px">
+          <button class="btn" id="dial-cancel">Huỷ</button><button class="btn primary" id="dial-save">Thêm</button>
+        </div></div>`);
+      root.querySelector('#dial-cancel').addEventListener('click', closePanel);
+      root.querySelector('#dial-save').addEventListener('click', () => {
+        const name = root.querySelector('#dial-name').value.trim();
+        const url = root.querySelector('#dial-url').value.trim();
+        if (!name || !url) { toast('Nhập đủ tên và địa chỉ'); return; }
+        speedDial.push({ name, url: normalizeUrl(url) });
+        store.set('kinox_dial', speedDial);
+        closePanel(); renderHome();
+      });
     });
     if (lastVisited) {
       const card = $('#home-last');

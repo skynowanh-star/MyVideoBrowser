@@ -44,12 +44,20 @@ final class NativePlayerViewController: UIViewController {
     private var didFallBackToTheater = false
     private var isClosing = false
     private var itemStatusObservation: NSKeyValueObservation?
+    private var readyForDisplayObservation: NSKeyValueObservation?
+    private var noFrameWorkItem: DispatchWorkItem?
+    private var didStartPlayback = false
+    private var effectiveStartTime: Double = 0
+    private let loadingIndicator = UIActivityIndicatorView(style: .large)
     private let startTime: Double
     private var desiredRate: Float
 
     private var player: AVPlayer!
     private var playerLayer: AVPlayerLayer!
     private var pictureInPictureController: AVPictureInPictureController?
+    private var pipPossibleObserver: NSKeyValueObservation?
+    private var pipSelfRetain: NativePlayerViewController?
+    private var didRestoreFromPiP = false
     private var timeObserver: Any?
     private var didSeekToStartTime = false
 
@@ -68,7 +76,7 @@ final class NativePlayerViewController: UIViewController {
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private var rateIndex = 1
     private var didNotifyReadyToPlay = false
-    private let autoStartPiP: Bool
+    private var autoStartPiP: Bool
     private var didAutoStartPiP = false
     private var isLooping = false
 
@@ -97,6 +105,7 @@ final class NativePlayerViewController: UIViewController {
         self.fallbackReferer = fallbackReferer
         self.fallbackOrigin = fallbackOrigin
         self.startTime = max(0, startTime)
+        self.effectiveStartTime = max(0, startTime)
         self.desiredRate = Float(rate > 0 ? rate : 1)
         self.playerTitle = title
         self.pageURL = pageURL
@@ -148,7 +157,9 @@ final class NativePlayerViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         if let playerLayer {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
             playerLayer.frame = view.bounds
+            CATransaction.commit()
         }
     }
 
@@ -206,15 +217,48 @@ final class NativePlayerViewController: UIViewController {
     private func setupPlayer() {
         player = AVPlayer(playerItem: makePlayerItem(referer: referer, origin: origin))
         player.allowsExternalPlayback = true
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.currentItem?.preferredForwardBufferDuration = 8
 
         playerLayer = AVPlayerLayer(player: player)
         playerLayer.videoGravity = .resizeAspect
         playerLayer.backgroundColor = UIColor.black.cgColor
-        view.layer.addSublayer(playerLayer)
+        playerLayer.frame = view.bounds
+        playerLayer.contentsScale = UIScreen.main.scale
+        view.layer.insertSublayer(playerLayer, at: 0)
+        readyForDisplayObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+            DispatchQueue.main.async {
+                guard let self, layer.isReadyForDisplay else { return }
+                self.noFrameWorkItem?.cancel()
+                self.noFrameWorkItem = nil
+                self.loadingIndicator.stopAnimating()
+                if self.downloadToastWorkItem == nil { self.statusLabel.isHidden = true }
+                if !self.didNotifyReadyToPlay {
+                    self.didNotifyReadyToPlay = true
+                    self.onReadyToPlay?()
+                }
+            }
+        }
 
         if AVPictureInPictureController.isPictureInPictureSupported() {
             pictureInPictureController = AVPictureInPictureController(playerLayer: playerLayer)
+            pictureInPictureController?.delegate = self
             pictureInPictureController?.canStartPictureInPictureAutomaticallyFromInline = true
+            if autoStartPiP, let pip = pictureInPictureController {
+                pipPossibleObserver = pip.observe(
+                    \.isPictureInPicturePossible, options: [.new, .initial]
+                ) { [weak self] controller, _ in
+                    guard let self, controller.isPictureInPicturePossible,
+                          self.autoStartPiP, !self.didAutoStartPiP else { return }
+                    self.autoStartPiP = false
+                    self.didAutoStartPiP = true
+                    self.pipPossibleObserver?.invalidate()
+                    self.pipPossibleObserver = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        controller.startPictureInPicture()
+                    }
+                }
+            }
         }
 
         observeCurrentItemStatus()
@@ -239,28 +283,14 @@ final class NativePlayerViewController: UIViewController {
         if item.status == .failed {
             handleItemFailure(item)
         } else if item.status == .readyToPlay {
-            // Do not stomp the temporary "Đang tải…" toast; the
-            // periodic observer lands here every 0.5s.
-            if downloadToastWorkItem == nil {
-                statusLabel.isHidden = true
-            }
-            seekToStartTimeIfNeeded()
-            if !player.currentItem!.isPlaybackBufferEmpty || true {
-                player.play()
-                player.rate = desiredRate
-                updatePlayPauseButton()
-            }
-            if autoStartPiP, !didAutoStartPiP,
-               let pictureInPictureController,
-               !pictureInPictureController.isPictureInPictureActive {
-                didAutoStartPiP = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    pictureInPictureController.startPictureInPicture()
+            if !didStartPlayback {
+                didStartPlayback = true
+                seekToStartTimeIfNeeded { [weak self] in
+                    guard let self, !self.isClosing else { return }
+                    self.player.playImmediately(atRate: self.desiredRate)
+                    self.updatePlayPauseButton()
+                    self.scheduleNoFrameFallback()
                 }
-            }
-            if !didNotifyReadyToPlay {
-                didNotifyReadyToPlay = true
-                onReadyToPlay?()
             }
         }
     }
@@ -269,6 +299,10 @@ final class NativePlayerViewController: UIViewController {
     /// the player never leaves a black frame. A fresh VC/asset/item/
     /// player is built on every open; nothing here is reused.
     private func teardownPlayer() {
+        pipPossibleObserver?.invalidate(); pipPossibleObserver = nil
+        noFrameWorkItem?.cancel(); noFrameWorkItem = nil
+        readyForDisplayObservation?.invalidate(); readyForDisplayObservation = nil
+        loadingIndicator.stopAnimating()
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         if let timeObserver {
@@ -278,6 +312,29 @@ final class NativePlayerViewController: UIViewController {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         playerLayer?.player = nil
+    }
+
+    private func showLoading() {
+        statusLabel.text = "  Đang lấy hình…  "
+        statusLabel.isHidden = false
+        loadingIndicator.startAnimating()
+    }
+
+    /// Time/seek advancing with no decoded frame is still a failure:
+    /// after 5s without isReadyForDisplay, retry Referer once, then
+    /// hand back to Theater instead of leaving a black player.
+    private func scheduleNoFrameFallback() {
+        guard !playerLayer.isReadyForDisplay else { return }
+        showLoading()
+        noFrameWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosing, !self.didFallBackToTheater,
+                  !self.playerLayer.isReadyForDisplay,
+                  let item = self.player.currentItem else { return }
+            self.handleItemFailure(item)
+        }
+        noFrameWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
     }
 
     /// Stream failed (often a 403 from Referer checking). Retry exactly
@@ -290,15 +347,12 @@ final class NativePlayerViewController: UIViewController {
             let position = player.currentTime().seconds
             let resumeTime = position.isFinite && position > 1 ? position : startTime
             didSeekToStartTime = false
+            didStartPlayback = false
+            effectiveStartTime = resumeTime
             player.replaceCurrentItem(with: makePlayerItem(referer: fallbackReferer, origin: fallbackOrigin))
+            player.currentItem?.preferredForwardBufferDuration = 8
             observeCurrentItemStatus()
-            if resumeTime > 1 {
-                let target = CMTime(seconds: resumeTime, preferredTimescale: 600)
-                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-                didSeekToStartTime = true
-            }
-            player.play()
-            player.rate = desiredRate
+            showLoading()
             return
         }
         didFallBackToTheater = true
@@ -369,23 +423,20 @@ final class NativePlayerViewController: UIViewController {
     }
 
     private func startPlayback() {
-        seekToStartTimeIfNeeded()
-        player.play()
-        player.rate = desiredRate
+        // Wait for readyToPlay: playing/seeking an unready HLS item
+        // can advance time with a permanently black layer.
+        showLoading()
         updatePlayPauseButton()
+        checkItemStatus()
     }
 
-    private func seekToStartTimeIfNeeded() {
-        guard !didSeekToStartTime, startTime > 1 else { return }
+    private func seekToStartTimeIfNeeded(completion: @escaping () -> Void) {
+        guard !didSeekToStartTime, effectiveStartTime > 1 else { completion(); return }
         didSeekToStartTime = true
-        let target = CMTime(seconds: startTime, preferredTimescale: 600)
-        // Resume must actually play once the seek lands, not sit paused
-        // on the saved frame.
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-            guard let self, finished, !self.isClosing else { return }
-            self.player.play()
-            self.player.rate = self.desiredRate
-            self.updatePlayPauseButton()
+        let target = CMTime(seconds: effectiveStartTime, preferredTimescale: 600)
+        let tolerance = CMTime(seconds: 1, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
+            DispatchQueue.main.async { _ = finished; completion() }
         }
     }
 
@@ -411,6 +462,10 @@ final class NativePlayerViewController: UIViewController {
         statusLabel.isHidden = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
+        loadingIndicator.color = .white
+        loadingIndicator.hidesWhenStopped = true
+        loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(loadingIndicator)
     }
 
     private func layoutControls() {
@@ -423,7 +478,9 @@ final class NativePlayerViewController: UIViewController {
             statusLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             statusLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24)
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            loadingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            loadingIndicator.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -12)
         ])
         controlsView.resetForPresentation()
         if resumeBannerSeconds > 0 {
@@ -693,5 +750,63 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         guard let pictureInPictureController,
               !pictureInPictureController.isPictureInPictureActive else { return }
         pictureInPictureController.startPictureInPicture()
+    }
+}
+
+
+extension NativePlayerViewController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerDidStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        // Keep VC/player alive while PiP floats over the web page.
+        pipSelfRetain = self
+        didRestoreFromPiP = false
+        if presentingViewController != nil {
+            dismiss(animated: true)
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+            completionHandler: @escaping (Bool) -> Void
+    ) {
+        didRestoreFromPiP = true
+        modalPresentationStyle = .fullScreen
+        view.backgroundColor = .black
+        guard presentingViewController == nil else {
+            completionHandler(true)
+            return
+        }
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        var top = scenes.flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        guard let top else {
+            completionHandler(false)
+            return
+        }
+        top.present(self, animated: true) {
+            completionHandler(true)
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        let wasRestored = didRestoreFromPiP
+        didRestoreFromPiP = false
+        if !wasRestored, presentingViewController == nil, !isClosing {
+            // PiP closed with X: save position, release decoder, notify.
+            isClosing = true
+            let position = player?.currentTime().seconds ?? 0
+            saveHistoryNow()
+            teardownPlayer()
+            onClose?(position.isFinite && position > 0 ? position : 0)
+        }
+        pipSelfRetain = nil
     }
 }

@@ -138,6 +138,11 @@ final class AdBlockManager {
             forMainFrameOnly: false
         ))
         controller.addUserScript(WKUserScript(
+            source: VideoBridgeScript.frameKickerSource,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false
+        ))
+        controller.addUserScript(WKUserScript(
             source: VideoBridgeScript.stickyPlayerSource,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true

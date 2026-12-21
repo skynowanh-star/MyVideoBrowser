@@ -49,8 +49,12 @@ final class BrowserViewController: UIViewController {
     private let bypassDot = UIView()
     private var pinWidthConstraint: NSLayoutConstraint?
     private var reloadWidthConstraint: NSLayoutConstraint?
-    private var pendingPiPMode = false
+    private var pendingAutoStartPiP = false
     private var isAutoKicking = false
+    private var autoKickShieldUntil: Date?
+    private var isAutoKickShieldActive: Bool {
+        isAutoKicking || (autoKickShieldUntil.map { Date() < $0 } ?? false)
+    }
     private var autoKickTimer: Timer?
     private var autoKickRequestedTime: Double = 0
     private let webContainer = UIView()
@@ -273,6 +277,11 @@ final class BrowserViewController: UIViewController {
             forMainFrameOnly: false
         )
         userContentController.addUserScript(userScript)
+        userContentController.addUserScript(WKUserScript(
+            source: VideoBridgeScript.frameKickerSource,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false
+        ))
         userContentController.addUserScript(WKUserScript(
             source: VideoBridgeScript.stickyPlayerSource,
             injectionTime: .atDocumentEnd,
@@ -1333,7 +1342,7 @@ final class BrowserViewController: UIViewController {
                 refreshUtilityMenu()
             },
             UIAction(
-                title: "Tắt chặn QC cho trang này",
+                title: "Tắt chặn QC", subtitle: "Trang này",
                 image: UIImage(systemName: "shield.slash"),
                 state: AdBlockManager.shared.isWhitelisted(
                     host: webView?.url?.host) ? .on : .off
@@ -1590,6 +1599,18 @@ final class BrowserViewController: UIViewController {
         }
     }
 
+    /// Broadcast to top frame; frame-kicker relays into every iframe.
+    private func broadcastToFrames(_ type: String) {
+        evaluateInMainFrame(
+            "window.postMessage({type:'\(type)'},'*');"
+            + "document.querySelectorAll('iframe').forEach(function(f){"
+            + "try{f.contentWindow.postMessage({type:'\(type)'},'*');}catch(e){}});"
+        )
+        if activeVideoFrame != nil {
+            evaluateInVideoFrame("window.postMessage({type:'\(type)'},'*');")
+        }
+    }
+
     /// JSON-encodes a string into a safe JavaScript string literal.
     static func javaScriptStringLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
@@ -1681,7 +1702,7 @@ final class BrowserViewController: UIViewController {
                 launch.lastKnownTime = autoKickRequestedTime
             }
             DispatchQueue.main.async { [weak self] in
-                self?.launchNativePlayer(with: launch, pip: self?.pendingPiPMode ?? false)
+                self?.launchNativePlayer(with: launch, pip: self?.pendingAutoStartPiP ?? false)
             }
         }
     }
@@ -1711,7 +1732,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func handleLaunchPlayerRequest(src: String, currentTime: Double, pip: Bool = false) {
-        pendingPiPMode = pip
+        pendingAutoStartPiP = pip
         guard !isNativePlayerPresented, !isTheaterActive else { return }
         if currentTime > 0 { lastCurrentTime = currentTime }
         let isDirectValid = !src.isEmpty
@@ -1753,13 +1774,8 @@ final class BrowserViewController: UIViewController {
 
     private func launchNativePlayer(with stream: CachedStream, pip: Bool = false) {
         stopAutoKick()
-        // Pause + unmute the web video so audio does not double up;
-        // Theater fallback re-plays it if native playback fails.
-        let pauseJS = "document.querySelectorAll('video').forEach(v => { v.pause(); v.muted = false; });"
-        evaluateInVideoFrame(pauseJS)
-        evaluateInMainFrame(pauseJS)
-        if BypassManager.shared.mode != .off
-            || failedNativeHosts.contains(stream.url.host?.lowercased() ?? "") {
+        broadcastToFrames("KINOX_PAUSE_ALL")
+        if BypassManager.shared.mode != .off {
             enterTheaterFallback(autoPlay: true)
             return
         }
@@ -1780,38 +1796,20 @@ final class BrowserViewController: UIViewController {
     private func startAutoKick(requestedTime: Double) {
         stopAutoKick()
         isAutoKicking = true
+        autoKickShieldUntil = Date().addingTimeInterval(4)
         autoKickRequestedTime = requestedTime
         showToast("Đang lấy nguồn phim...", seconds: 3.6)
-        let kickJS = """
-        (function() {
-          const videos = Array.from(document.querySelectorAll('video'));
-          videos.forEach(v => {
-            if (v.muted && v.loop) return;
-            try { v.muted = true; v.play().catch(() => {}); } catch(e) {}
-          });
-          const selectors = [
-            '.jw-icon-display', '.vjs-big-play-button',
-            '.plyr__control--overlaid', '.art-state', '.play-button',
-            '.btn-play', '[class*="play-btn"]', '[aria-label*="Play"]'
-          ];
-          for (const sel of selectors) {
-            const btn = document.querySelector(sel);
-            if (btn) { try { btn.click(); } catch(e) {} }
-          }
-        })();
-        """
-        evaluateInMainFrame("window.__kinoxAutoKick=true;" + kickJS)
-        if activeVideoFrame != nil { evaluateInVideoFrame(kickJS) }
+        evaluateInMainFrame("window.__kinoxAutoKick=true;")
+        broadcastToFrames("KINOX_AUTO_KICK")
         autoKickTimer = Timer.scheduledTimer(
             withTimeInterval: 3.5, repeats: false
         ) { [weak self] _ in
             guard let self, self.isAutoKicking else { return }
             self.stopAutoKick()
             if let cached = TabManager.shared.activeTab?.lastValidStream {
-                self.launchNativePlayer(with: cached, pip: self.pendingPiPMode)
-            } else if self.hasDetectedVideo {
-                self.enterTheaterFallback(autoPlay: true)
+                self.launchNativePlayer(with: cached, pip: self.pendingAutoStartPiP)
             } else {
+                // Never fall into Theater on Auto-Kick failure.
                 self.showToast(
                     "Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5
                 )
@@ -2046,35 +2044,23 @@ final class BrowserViewController: UIViewController {
                         "window.__playerControl && window.__playerControl.seekTo(\(position));"
                     )
                 }
-                // Force WebKit to rebuild the web video frame so
-                // re-entering never shows a black rectangle.
-                let rebuildJS = "document.querySelectorAll('video').forEach(v => { try { if (v.readyState >= 2) v.currentTime = v.currentTime; } catch(e) {} });"
-                self.evaluateInVideoFrame(rebuildJS)
-                self.evaluateInMainFrame(rebuildJS)
             }
             player.onReadyToPlay = { [weak self] in
                 // Native playback is real now: pause the web video in
                 // its own frame so audio does not double up.
-                self?.evaluateInVideoFrame(
-                    "window.__playerControl && window.__playerControl.pause();"
-                )
+                self?.broadcastToFrames("KINOX_PAUSE_ALL")
             }
             player.onFailureFallback = { [weak self] position, _ in
                 guard let self else { return }
                 self.isNativePlayerPresented = false
-                if let host = streamURL.host?.lowercased() {
-                    self.failedNativeHosts.insert(host)
-                }
-                self.enterTheaterFallback(resume: false)
                 if position > 0 {
-                    self.evaluateInVideoFrame(
-                        "window.__playerControl && window.__playerControl.seekTo(\(position));"
-                    )
+                    TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
+                    self.lastCurrentTime = position
                 }
-                self.evaluateInVideoFrame(
-                    "window.__playerControl && window.__playerControl.play();"
-                )
+                self.showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
             }
+            player.modalPresentationStyle = .fullScreen
+            player.view.backgroundColor = .black
             self.isNativePlayerPresented = true
             self.present(player, animated: true)
         }
@@ -2247,7 +2233,7 @@ extension BrowserViewController: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if isAutoKicking,
+        if isAutoKickShieldActive,
            navigationAction.targetFrame?.isMainFrame == true,
            let url = navigationAction.request.url,
            let currentHost = webView.url?.host?.lowercased(),
@@ -2359,7 +2345,7 @@ extension BrowserViewController: WKUIDelegate {
         // a cross-domain pop-up is treated as a popunder and blocked.
         guard navigationAction.targetFrame == nil,
               let url = navigationAction.request.url else { return nil }
-        if isAutoKicking,
+        if isAutoKickShieldActive,
            Self.mainDomain(of: url.host)
                != Self.mainDomain(of: webView.url?.host) {
             return nil

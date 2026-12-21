@@ -507,11 +507,36 @@ enum VideoBridgeScript {
                     window.__activeVideo = current;
                     activeVideo = current;
                 }
+                if (theaterEnabled) { applyTheaterChrome(); }
                 if (typeof window.__sendVideoState === 'function') {
                     window.__sendVideoState(current);
                 }
             }, 500);
         };
+
+        function applyTheaterChrome() {
+            var style = document.getElementById('__kinox-theater-style');
+            if (!style) {
+                style = document.createElement('style');
+                style.id = '__kinox-theater-style';
+                (document.head || document.documentElement).appendChild(style);
+            }
+            style.textContent =
+                'html,body{background:#000!important;overflow:hidden!important}' +
+                '.jw-controls,.jw-controlbar,.jw-display,.jw-logo,.vjs-control-bar,.vjs-big-play-button,.vjs-loading-spinner,' +
+                '.plyr__controls,.plyr__control--overlaid,.art-controls,.art-state,.art-bottom,.dplayer-controller,.dplayer-bezel,' +
+                '[class*="player-controls"],[class*="control-bar"],[class*="big-play"],[class*="play-button"]' +
+                '{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}' +
+                'video::-webkit-media-controls{display:none!important}';
+            document.querySelectorAll('video').forEach(function (el) {
+                el.controls = false; el.removeAttribute('controls');
+                el.style.setProperty('background', '#000', 'important');
+            });
+        }
+        function removeTheaterChrome() {
+            var style = document.getElementById('__kinox-theater-style');
+            if (style) { style.remove(); }
+        }
 
         window.__myBrowserEnterVideoTheater = function () {
             var v = currentVideo();
@@ -553,6 +578,7 @@ enum VideoBridgeScript {
                 'object-fit:contain!important;';
             window.__myVideoTheater = saved;
             theaterEnabled = true;
+            applyTheaterChrome();
             window.__myBrowserStartSyncTimer();
             send('theaterOn', v);
         };
@@ -562,6 +588,7 @@ enum VideoBridgeScript {
             window.__myVideoSyncTimer = null;
             var saved = window.__myVideoTheater;
             theaterEnabled = false;
+            removeTheaterChrome();
             if (!saved) { return; }
             saved.v.setAttribute('style', saved.vStyle);
             saved.v.controls = saved.controls;
@@ -1032,6 +1059,74 @@ enum VideoBridgeScript {
       new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
       setInterval(update, 700);
       update();
+    })();
+    """#
+
+    /// Auto-Kick / pause receiver in EVERY frame (document end), so a
+    /// cross-origin player iframe can be kicked via postMessage from
+    /// the top frame. Reports clean direct src via videoBridge (the
+    /// project's sniffer handler) before playing muted.
+    static let frameKickerSource: String = #"""
+    (function() {
+      if (window.__kinoxFrameKicker) return;
+      window.__kinoxFrameKicker = true;
+      function fireClick(el) {
+        if (!el) return;
+        try {
+          const r = el.getBoundingClientRect();
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          ['pointerdown','mousedown','mouseup','click'].forEach(type => {
+            el.dispatchEvent(new MouseEvent(type, {bubbles:true,cancelable:true,clientX:x,clientY:y}));
+          });
+        } catch(e) {}
+      }
+      function broadcast(msg) {
+        document.querySelectorAll('iframe').forEach(f => {
+          try { f.contentWindow.postMessage(msg, '*'); } catch(e) {}
+        });
+      }
+      function kick() {
+        document.querySelectorAll('video').forEach(v => {
+          if (v.muted && v.loop) return;
+          const src = v.currentSrc || v.src || '';
+          if (src && !src.startsWith('blob:') &&
+              window.webkit?.messageHandlers?.videoBridge) {
+            window.webkit.messageHandlers.videoBridge.postMessage({
+              event:'videoDetected', currentTime:v.currentTime||0,
+              duration:(isFinite(v.duration)?v.duration:0),
+              paused:v.paused, rate:v.playbackRate||1,
+              streamURL:src, frameURL:location.href,
+              frameOrigin:location.origin, referrer:document.referrer||'',
+              userAgent:navigator.userAgent, pageURL:location.href,
+              priority:1, isValidVideo:true
+            });
+          }
+          try { v.muted = true; const pr=v.play(); if(pr&&pr.catch)pr.catch(()=>{}); } catch(e) {}
+        });
+        const selectors=['.jw-icon-display','.jw-display-icon-container',
+          '.vjs-big-play-button','.plyr__control--overlaid','.art-state',
+          '.dplayer-play-icon','.play-button','.btn-play',
+          '[class*="play-btn"]','[aria-label*="Play"]'];
+        let clicked=false;
+        selectors.forEach(sel=>{
+          document.querySelectorAll(sel).forEach(btn=>{fireClick(btn);clicked=true;});
+        });
+        if (!clicked && window!==window.top &&
+            window.innerWidth>=220 && window.innerHeight>=140) {
+          fireClick(document.elementFromPoint(window.innerWidth/2,window.innerHeight/2));
+        }
+        broadcast({type:'KINOX_AUTO_KICK'});
+      }
+      window.addEventListener('message', e => {
+        if (!e.data) return;
+        if (e.data.type==='KINOX_AUTO_KICK') kick();
+        if (e.data.type==='KINOX_PAUSE_ALL') {
+          document.querySelectorAll('video').forEach(v=>{
+            try{v.pause();v.muted=false;}catch(err){}
+          });
+          broadcast({type:'KINOX_PAUSE_ALL'});
+        }
+      });
     })();
     """#
 }

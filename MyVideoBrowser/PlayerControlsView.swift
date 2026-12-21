@@ -46,6 +46,8 @@ final class PlayerControlsView: UIView {
     weak var delegate: PlayerControlsViewDelegate?
 
     private let topBar = UIView()
+    private var topControlPill: LiquidGlassView?
+    private var capsuleStack: UIStackView?
     private let bottomBar = UIView()
     private let closeButton = UIButton(type: .system)
     private let moreButton = UIButton(type: .system)
@@ -152,6 +154,9 @@ final class PlayerControlsView: UIView {
             pipButton.setTitle(hideTitles ? nil : "Ghim", for: .normal)
             rotateButton.setTitle(hideTitles ? nil : "Xoay", for: .normal)
             aspectRatioButton.setTitle(hideTitles ? nil : "Tỷ lệ", for: .normal)
+            // Portrait: icons only + tighter spacing so the pill
+            // always fits between X and ⋯; landscape: full titles.
+            capsuleStack?.spacing = hideTitles ? 12 : 18
         }
     }
 
@@ -392,13 +397,17 @@ final class PlayerControlsView: UIView {
 
         // Top capsule: Ghim | Xoay | Tỷ lệ | Tốc độ
         let topCapsule = makeGlassView(cornerRadius: 20)
+        topCapsule.isHidden = false
+        topCapsule.alpha = 1
+        topControlPill = topCapsule
         let capsuleStack = UIStackView(
             arrangedSubviews: [pipButton, rotateButton, aspectRatioButton, rateButton]
         )
         capsuleStack.axis = .horizontal
         capsuleStack.alignment = .center
-        capsuleStack.spacing = 2
+        capsuleStack.spacing = 18
         capsuleStack.translatesAutoresizingMaskIntoConstraints = false
+        self.capsuleStack = capsuleStack
         topCapsule.contentView.addSubview(capsuleStack)
 
         topBar.addSubview(closeGlass)
@@ -602,8 +611,8 @@ final class PlayerControlsView: UIView {
             topCapsule.trailingAnchor.constraint(lessThanOrEqualTo: moreGlass.leadingAnchor, constant: -8),
             capsuleStack.topAnchor.constraint(equalTo: topCapsule.contentView.topAnchor),
             capsuleStack.bottomAnchor.constraint(equalTo: topCapsule.contentView.bottomAnchor),
-            capsuleStack.leadingAnchor.constraint(equalTo: topCapsule.contentView.leadingAnchor, constant: 8),
-            capsuleStack.trailingAnchor.constraint(equalTo: topCapsule.contentView.trailingAnchor, constant: -8),
+            capsuleStack.leadingAnchor.constraint(equalTo: topCapsule.contentView.leadingAnchor, constant: 12),
+            capsuleStack.trailingAnchor.constraint(equalTo: topCapsule.contentView.trailingAnchor, constant: -12),
 
             sideMenuView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
             sideMenuView.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
@@ -778,8 +787,12 @@ final class PlayerControlsView: UIView {
         topBar.isHidden = false
         bottomBar.isHidden = false
         centerControlsStack.isHidden = false
+        topControlPill?.isHidden = false
+        topControlPill?.alpha = 1
         introSkipGlass?.isHidden = false
+        introSkipGlass?.alpha = 1
         nextEpisodeGlass?.isHidden = !isNextEpisodeVisible
+        nextEpisodeGlass?.alpha = 1
         updateIntroSkipButton()
         scheduleAutoHide()
     }

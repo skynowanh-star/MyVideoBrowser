@@ -44,11 +44,13 @@ final class LiquidGlassView: UIView {
         // never turns it milky gray.
         blurView.alpha = blurAlpha
         blurView.isUserInteractionEnabled = false
-        addSubview(blurView)
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        insertSubview(blurView, at: 0)
 
         tintView.backgroundColor = tintColor
         tintView.isUserInteractionEnabled = false
-        addSubview(tintView)
+        tintView.translatesAutoresizingMaskIntoConstraints = false
+        insertSubview(tintView, at: 1)
 
         // Crystal sheen: diagonal, clear through the middle so the
         // center of every button is fully see-through.
@@ -63,7 +65,28 @@ final class LiquidGlassView: UIView {
         sheenLayer.endPoint = CGPoint(x: 1, y: 1)
         layer.addSublayer(sheenLayer)
 
-        addSubview(contentView)
+        // contentView MUST be constraint-pinned to the glass, not
+        // frame-set in layoutSubviews: children pin to contentView,
+        // and only real constraints let their intrinsic size flow
+        // back out to size the glass. Frame-only content collapsed
+        // intrinsic-width glass (top capsule, +90s/next pills) to
+        // width 0. Content sits above blur/tint/sheen, below rim.
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        insertSubview(contentView, at: 2)
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: topAnchor),
+            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            tintView.topAnchor.constraint(equalTo: topAnchor),
+            tintView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            tintView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            tintView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            contentView.topAnchor.constraint(equalTo: topAnchor),
+            contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
 
         // Specular rim: 1pt gradient stroke, bright top-left,
         // fading through the middle, catching light bottom-right.
@@ -110,9 +133,6 @@ final class LiquidGlassView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         // Frame-based layers follow bounds on every rotation/resize.
-        blurView.frame = bounds
-        tintView.frame = bounds
-        contentView.frame = bounds
         sheenLayer.frame = bounds
         rimGradientLayer.frame = bounds
 

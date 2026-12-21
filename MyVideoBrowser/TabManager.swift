@@ -3,11 +3,28 @@ import WebKit
 
 /// Last valid stream captured on a tab. Survives pause; cleared only
 /// when the tab navigates to a different host/path.
+enum StreamKind: String {
+    case directMP4, hlsPlaylist, blobMSE, unknown
+    static func classify(_ url: URL) -> StreamKind {
+        let s = url.absoluteString.lowercased()
+        if s.hasPrefix("blob:") { return .blobMSE }
+        if url.path.lowercased().hasSuffix(".m3u8") { return .hlsPlaylist }
+        if url.path.lowercased().hasSuffix(".mp4") { return .directMP4 }
+        return .unknown
+    }
+}
+
 struct CachedStream {
     let url: URL
     let headers: [String: String]
     var lastKnownTime: Double
     let capturedAt: Date
+    var kind: StreamKind = .unknown
+    var pageURL: String? = nil
+    var frameHost: String? = nil
+    /// False = candidate from sniffer; true only after reachability
+    /// validation with the exact auth headers succeeded.
+    var isValidated: Bool = false
 }
 
 /// One browser tab. Pure model: the `WKWebView` is created and owned by

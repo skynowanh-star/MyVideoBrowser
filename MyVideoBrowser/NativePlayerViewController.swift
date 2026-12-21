@@ -38,6 +38,10 @@ final class NativePlayerViewController: UIViewController {
     private let fallbackReferer: String?
     private let fallbackOrigin: String?
     private var didRetryWithFallbackReferer = false
+    private var retryStage = 0
+    let sessionId: UInt64
+    private var itemReady = false
+    private var layerReady = false
     private var didFinishWithFailure = false
     private var isClosing = false
     private var itemStatusObservation: NSKeyValueObservation?
@@ -92,7 +96,8 @@ final class NativePlayerViewController: UIViewController {
         resumeBannerSeconds: Double = 0,
         nextEpisodeURL: URL? = nil,
         onNextEpisode: (() -> Void)? = nil,
-        autoStartPiP: Bool = false
+        autoStartPiP: Bool = false,
+        sessionId: UInt64 = 0
     ) {
         self.streamURL = streamURL
         self.referer = referer
@@ -110,6 +115,7 @@ final class NativePlayerViewController: UIViewController {
         self.nextEpisodeURL = nextEpisodeURL
         self.onNextEpisode = onNextEpisode
         self.autoStartPiP = autoStartPiP
+        self.sessionId = sessionId
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
         if let index = rates.firstIndex(where: { abs($0 - desiredRate) < 0.01 }) {
@@ -225,15 +231,13 @@ final class NativePlayerViewController: UIViewController {
         view.layer.insertSublayer(playerLayer, at: 0)
         readyForDisplayObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             DispatchQueue.main.async {
-                guard let self, layer.isReadyForDisplay else { return }
+                guard let self, layer.isReadyForDisplay, !self.isClosing else { return }
+                self.layerReady = true
                 self.noFrameWorkItem?.cancel()
                 self.noFrameWorkItem = nil
                 self.loadingIndicator.stopAnimating()
                 if self.downloadToastWorkItem == nil { self.statusLabel.isHidden = true }
-                if !self.didNotifyReadyToPlay {
-                    self.didNotifyReadyToPlay = true
-                    self.onReadyToPlay?()
-                }
+                self.notifyFirstFrameIfReady()
             }
         }
 
@@ -285,11 +289,19 @@ final class NativePlayerViewController: UIViewController {
         }
     }
 
+    private func notifyFirstFrameIfReady() {
+        guard itemReady, layerReady, !didNotifyReadyToPlay, !isClosing else { return }
+        didNotifyReadyToPlay = true
+        onReadyToPlay?()
+    }
+
     private func checkItemStatus() {
         guard let item = player.currentItem else { return }
         if item.status == .failed {
             handleItemFailure(item)
         } else if item.status == .readyToPlay {
+            itemReady = true
+            notifyFirstFrameIfReady()
             if !didStartPlayback {
                 didStartPlayback = true
                 seekToStartTimeIfNeeded { [weak self] in
@@ -349,17 +361,24 @@ final class NativePlayerViewController: UIViewController {
     /// and toast rather than leaving a black screen.
     private func handleItemFailure(_ item: AVPlayerItem) {
         guard !isClosing, !didFinishWithFailure else { return }
-        if !didRetryWithFallbackReferer, let fallbackReferer {
-            didRetryWithFallbackReferer = true
+        // Stage 1: drop Origin, keep Referer. Stage 2: parent
+        // Referer, no Origin. Then fail to toast, no black player.
+        if retryStage < 2 {
+            retryStage += 1
+            didRetryWithFallbackReferer = retryStage > 1
             let position = player.currentTime().seconds
             let resumeTime = position.isFinite && position > 1 ? position : startTime
             didSeekToStartTime = false
             didStartPlayback = false
+            itemReady = false
+            layerReady = false
             effectiveStartTime = resumeTime
-            player.replaceCurrentItem(with: makePlayerItem(referer: fallbackReferer, origin: fallbackOrigin))
+            let retryReferer = retryStage == 1 ? referer : (fallbackReferer ?? referer)
+            player.replaceCurrentItem(with: makePlayerItem(referer: retryReferer, origin: nil))
             player.currentItem?.preferredForwardBufferDuration = 8
             observeCurrentItemStatus()
             showLoading()
+            scheduleNoFrameFallback()
             return
         }
         didFinishWithFailure = true

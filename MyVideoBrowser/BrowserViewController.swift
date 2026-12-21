@@ -121,6 +121,19 @@ final class BrowserViewController: UIViewController {
     /// Reopening one only toasts instead of flashing a black player or
     /// automatically deforming the page into Theater.
     private var failedNativeHosts: Set<String> = []
+    /// Monotonic playback session. Incremented on every open attempt,
+    /// navigation and player close; async callbacks (cookie/UA/
+    /// validation/KVO via NativePlayer) from an older session are
+    /// dropped instead of acting on the new one.
+    private var playbackSessionId: UInt64 = 0
+    private var streamValidationTask: URLSessionDataTask?
+    @discardableResult
+    private func nextPlaybackSession() -> UInt64 {
+        playbackSessionId &+= 1
+        streamValidationTask?.cancel()
+        streamValidationTask = nil
+        return playbackSessionId
+    }
     private var lastHistorySaveTime: CFTimeInterval = 0
     private var didResumeCurrentSession = false
     /// One-tap history reopen: after loading a history URL, the first
@@ -1670,24 +1683,32 @@ final class BrowserViewController: UIViewController {
         onValidStreamCaptured(url: incoming.url, headers: incoming.headers)
     }
 
-    /// Sniffer hook: cache every valid stream on the tab. It never
-    /// opens a player by itself; the pill tap decides launch vs PiP.
+    /// Sniffer hook: store a *candidate* only. It becomes
+    /// lastValidStream(validated) after reachability validation in
+    /// openNativePlayer; a validated source is never overwritten by a
+    /// different candidate on the same page (ad/trailer churn).
     private func onValidStreamCaptured(url: URL, headers: [String: String]) {
         guard Self.isCleanStreamURL(url) else { return }
+        let kind = StreamKind.classify(url)
+        guard kind == .directMP4 || kind == .hlsPlaylist else { return }
+        let page = webView?.url?.absoluteString
+        let frameHost = headers["Referer"].flatMap { URL(string: $0)?.host?.lowercased() }
+        if let existing = TabManager.shared.activeTab?.lastValidStream,
+           existing.isValidated, existing.url != url,
+           existing.pageURL == page {
+            return
+        }
         var merged = headers
         if let existing = TabManager.shared.activeTab?.lastValidStream,
            existing.url == url {
             merged = existing.headers.merging(headers) { _, new in new }
         }
-        let stream = CachedStream(
+        TabManager.shared.activeTab?.lastValidStream = CachedStream(
             url: url, headers: merged,
-            lastKnownTime: max(
-                lastCurrentTime,
-                TabManager.shared.activeTab?.lastValidStream?.lastKnownTime ?? 0
-            ),
-            capturedAt: Date()
-        )
-        TabManager.shared.activeTab?.lastValidStream = stream
+            lastKnownTime: max(lastCurrentTime,
+                TabManager.shared.activeTab?.lastValidStream?.lastKnownTime ?? 0),
+            capturedAt: Date(), kind: kind, pageURL: page,
+            frameHost: frameHost, isValidated: false)
     }
 
     private func buildDefaultHeaders(for pageURL: URL?) -> [String: String] {
@@ -1727,7 +1748,7 @@ final class BrowserViewController: UIViewController {
                 headers: buildDefaultHeaders(for: webView.url),
                 lastKnownTime: currentTime, capturedAt: Date()
             )
-            TabManager.shared.activeTab?.lastValidStream = stream
+            // Candidate only; validated inside openNativePlayer.
             launchNativePlayer(with: stream, pip: pip)
             return
         }
@@ -1756,16 +1777,9 @@ final class BrowserViewController: UIViewController {
             showToast("Tắt Vượt chặn để mở Trình phát", seconds: 2.5)
             return
         }
-        // Only pause the web video; do not touch its currentTime/CSS.
-        broadcastToFrames("KINOX_PAUSE_ALL")
-        mergeDetectedVideo(DetectedVideo(
-            url: stream.url, title: webView.title ?? "",
-            duration: lastDuration,
-            isHLS: stream.url.path.lowercased().hasSuffix(".m3u8"),
-            headers: stream.headers, timestamp: stream.capturedAt,
-            score: 1000, isLastPlayed: true, isPlaying: false,
-            priority: 1, frame: activeVideoFrame
-        ))
+        // Do not pause web or commit candidate before validation:
+        // a 403 must leave web playback untouched. onReadyToPlay
+        // (first frame) pauses web.
         if stream.lastKnownTime > 0 {
             lastCurrentTime = stream.lastKnownTime
         }
@@ -1908,21 +1922,24 @@ final class BrowserViewController: UIViewController {
         if let streamURL = detectedStreamURL,
            Self.isCleanStreamURL(streamURL),
            !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
-            broadcastToFrames("KINOX_PAUSE_ALL")
             openNativePlayer(streamURL: streamURL, autoStartPiP: pip)
         } else {
             showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
         }
     }
 
-    /// Case A: clean `.m3u8` / `.mp4` stream -> native AVPlayer.
+    /// Case A: clean `.m3u8` / `.mp4` -> validate auth/reachability
+    /// first, only then present native AVPlayer fullscreen. A failed
+    /// validation never presents a black player and never pauses web.
     private func openNativePlayer(streamURL: URL, autoStartPiP: Bool = false) {
-        // The caller has already sent only KINOX_PAUSE_ALL to the web
-        // video; its DOM/CSS/currentTime are left untouched.
-
-        // Primary Referer: the player iframe URL itself (most film CDNs
-        // check the embedded player's domain). Retry Referer: the parent
-        // page (document.referrer of the video frame, else the main URL).
+        let kind = StreamKind.classify(streamURL)
+        guard kind == .directMP4 || kind == .hlsPlaylist,
+              Self.isCleanStreamURL(streamURL) else {
+            // blob:/MSE/DASH/unknown: keep WebView playback.
+            showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
+            return
+        }
+        let session = nextPlaybackSession()
         let selected = bestDetectedVideo()
         let primaryReferer = selected?.headers["Referer"]
             ?? streamFrameURL
@@ -1944,84 +1961,182 @@ final class BrowserViewController: UIViewController {
         if resume != nil { didResumeCurrentSession = true }
         let rate = lastRate
         let parentURL = webView.url?.absoluteString
+        let pageHost = webView.url?.host?.lowercased()
+        let pagePath = webView.url?.path
 
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-            guard let self else { return }
-            // Cookies only for stream host + iframe host + parent host.
+            guard let self, self.playbackSessionId == session,
+                  self.webView.url?.host?.lowercased() == pageHost,
+                  self.webView.url?.path == pagePath else { return }
             var cookieHeader = Self.cookieHeader(
-                from: cookies,
-                streamURL: streamURL,
-                referrers: [primaryReferer, fallbackReferer, parentURL]
-            )
+                from: cookies, streamURL: streamURL,
+                referrers: [primaryReferer, fallbackReferer, parentURL])
             if cookieHeader.isEmpty,
                let selectedCookie = selected?.headers["Cookie"] {
                 cookieHeader = selectedCookie
             }
-            // Prefer WKWebView's current UA; evaluate navigator only
-            // when neither customUserAgent nor the sniffer supplied one.
-            let presentPlayer: (String?) -> Void = { [weak self] userAgent in
-            guard let self else { return }
-            let player = NativePlayerViewController(
-                streamURL: streamURL,
-                referer: primaryReferer,
-                origin: primaryOrigin,
-                userAgent: userAgent,
-                cookieHeader: cookieHeader,
-                fallbackReferer: fallbackReferer,
-                fallbackOrigin: fallbackOrigin,
-                startTime: startTime,
-                rate: rate,
-                title: self.webView.title,
-                pageURL: parentURL,
-                resumeBannerSeconds: resume ?? 0,
-                nextEpisodeURL: self.nextEpisodeURL,
-                autoStartPiP: autoStartPiP
-            )
-            player.onNextEpisode = { [weak self] in
-                self?.isNativePlayerPresented = false
-                self?.openNextEpisode()
-            }
-            player.onClose = { [weak self] position in
-                guard let self else { return }
-                self.isNativePlayerPresented = false
-                self.didResumeCurrentSession = false
-                // Keep the cache for instant re-entry; only a URL
-                // change clears it. Save the exit position into it.
-                if position > 0 {
-                    TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
-                    self.lastCurrentTime = position
+            let validateAndPresent: (String?) -> Void = { [weak self] userAgent in
+                guard let self, self.playbackSessionId == session else { return }
+                // Attempt 1 full auth; attempt 2 drop Origin, keep
+                // Referer (common CDN 403 cause).
+                self.validateStream(url: streamURL, kind: kind,
+                    referer: primaryReferer, origin: primaryOrigin,
+                    userAgent: userAgent, cookie: cookieHeader,
+                    session: session) { [weak self] ok in
+                    guard let self, self.playbackSessionId == session else { return }
+                    if ok {
+                        self.presentNativePlayer(session: session,
+                            streamURL: streamURL, kind: kind,
+                            referer: primaryReferer, origin: primaryOrigin,
+                            userAgent: userAgent, cookie: cookieHeader,
+                            fallbackReferer: fallbackReferer,
+                            fallbackOrigin: fallbackOrigin,
+                            startTime: startTime, rate: rate,
+                            parentURL: parentURL, resume: resume,
+                            autoStartPiP: autoStartPiP)
+                        return
+                    }
+                    self.validateStream(url: streamURL, kind: kind,
+                        referer: primaryReferer, origin: nil,
+                        userAgent: userAgent, cookie: cookieHeader,
+                        session: session) { [weak self] ok2 in
+                        guard let self, self.playbackSessionId == session else { return }
+                        if ok2 {
+                            self.presentNativePlayer(session: session,
+                                streamURL: streamURL, kind: kind,
+                                referer: primaryReferer, origin: nil,
+                                userAgent: userAgent, cookie: cookieHeader,
+                                fallbackReferer: fallbackReferer,
+                                fallbackOrigin: nil,
+                                startTime: startTime, rate: rate,
+                                parentURL: parentURL, resume: resume,
+                                autoStartPiP: autoStartPiP)
+                        } else {
+                            self.nextPlaybackSession()
+                            self.showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
+                        }
+                    }
                 }
-            }
-            player.onReadyToPlay = { [weak self] in
-                // Native playback is real now: pause the web video in
-                // its own frame so audio does not double up.
-                self?.broadcastToFrames("KINOX_PAUSE_ALL")
-            }
-            player.onFailureFallback = { [weak self] position, _ in
-                guard let self else { return }
-                self.isNativePlayerPresented = false
-                if position > 0 {
-                    TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
-                    self.lastCurrentTime = position
-                }
-                self.showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
-            }
-            player.modalPresentationStyle = .fullScreen
-            player.view.backgroundColor = .black
-            self.isNativePlayerPresented = true
-            self.present(player, animated: true)
             }
             if let customUserAgent = self.webView.customUserAgent,
                !customUserAgent.isEmpty {
-                presentPlayer(customUserAgent)
+                validateAndPresent(customUserAgent)
             } else if let sniffedUserAgent, !sniffedUserAgent.isEmpty {
-                presentPlayer(sniffedUserAgent)
+                validateAndPresent(sniffedUserAgent)
             } else {
-                self.webView.evaluateJavaScript("navigator.userAgent") { value, _ in
-                    presentPlayer(value as? String)
+                self.webView.evaluateJavaScript("navigator.userAgent") { [weak self] value, _ in
+                    guard let self, self.playbackSessionId == session else { return }
+                    validateAndPresent(value as? String)
                 }
             }
         }
+    }
+
+    /// Short reachability/auth probe. MP4: ranged GET; HLS: playlist
+    /// GET must contain #EXTM3U. Not a guarantee segments play —
+    /// NativePlayer first-frame fallback still applies.
+    private func validateStream(url: URL, kind: StreamKind,
+        referer: String?, origin: String?, userAgent: String?,
+        cookie: String, session: UInt64,
+        completion: @escaping (Bool) -> Void) {
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        request.httpMethod = "GET"
+        if kind == .directMP4 {
+            request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        }
+        if let referer, !referer.isEmpty {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        if let origin, !origin.isEmpty, origin != "null" {
+            request.setValue(origin, forHTTPHeaderField: "Origin")
+        }
+        if let userAgent, !userAgent.isEmpty {
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
+        if !cookie.isEmpty {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 5
+        let task = URLSession(configuration: config).dataTask(with: request) { [weak self] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self, self.playbackSessionId == session else { return }
+                self.streamValidationTask = nil
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode) else {
+                    completion(false); return
+                }
+                if kind == .hlsPlaylist {
+                    let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    completion(text.contains("#EXTM3U"))
+                } else {
+                    completion(true)
+                }
+            }
+        }
+        streamValidationTask = task
+        task.resume()
+    }
+
+    private func presentNativePlayer(session: UInt64, streamURL: URL,
+        kind: StreamKind, referer: String?, origin: String?,
+        userAgent: String?, cookie: String, fallbackReferer: String?,
+        fallbackOrigin: String?, startTime: Double, rate: Double,
+        parentURL: String?, resume: Double?, autoStartPiP: Bool) {
+        guard playbackSessionId == session, !isNativePlayerPresented else { return }
+        var headers: [String: String] = [:]
+        if let referer { headers["Referer"] = referer }
+        if let origin { headers["Origin"] = origin }
+        if let userAgent { headers["User-Agent"] = userAgent }
+        TabManager.shared.activeTab?.lastValidStream = CachedStream(
+            url: streamURL, headers: headers,
+            lastKnownTime: startTime, capturedAt: Date(), kind: kind,
+            pageURL: parentURL,
+            frameHost: referer.flatMap { URL(string: $0)?.host?.lowercased() },
+            isValidated: true)
+        let player = NativePlayerViewController(
+            streamURL: streamURL, referer: referer, origin: origin,
+            userAgent: userAgent, cookieHeader: cookie,
+            fallbackReferer: fallbackReferer, fallbackOrigin: fallbackOrigin,
+            startTime: startTime, rate: rate, title: webView.title,
+            pageURL: parentURL, resumeBannerSeconds: resume ?? 0,
+            nextEpisodeURL: nextEpisodeURL, autoStartPiP: autoStartPiP,
+            sessionId: session)
+        player.onNextEpisode = { [weak self] in
+            guard let self, self.playbackSessionId == session else { return }
+            self.isNativePlayerPresented = false
+            self.nextPlaybackSession()
+            self.openNextEpisode()
+        }
+        player.onClose = { [weak self] position in
+            guard let self, self.playbackSessionId == session else { return }
+            self.isNativePlayerPresented = false
+            self.didResumeCurrentSession = false
+            if position > 0 {
+                TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
+                self.lastCurrentTime = position
+            }
+            self.nextPlaybackSession()
+        }
+        player.onReadyToPlay = { [weak self] in
+            guard let self, self.playbackSessionId == session else { return }
+            self.broadcastToFrames("KINOX_PAUSE_ALL")
+        }
+        player.onFailureFallback = { [weak self] position, _ in
+            guard let self, self.playbackSessionId == session else { return }
+            self.isNativePlayerPresented = false
+            if position > 0 {
+                TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
+                self.lastCurrentTime = position
+            }
+            self.nextPlaybackSession()
+            self.showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
+        }
+        player.modalPresentationStyle = .fullScreen
+        player.view.backgroundColor = .black
+        isNativePlayerPresented = true
+        present(player, animated: true)
     }
 
     /// Builds a `Cookie` header from cookies matching only the stream
@@ -2131,6 +2246,7 @@ extension BrowserViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         progressView.isHidden = false
+        nextPlaybackSession()
         // Cache survives pause / same-page reloads; only a real page
         // change (different host or path) invalidates it.
         if let tab = TabManager.shared.activeTab,

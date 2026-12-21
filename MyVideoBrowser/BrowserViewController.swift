@@ -1332,6 +1332,19 @@ final class BrowserViewController: UIViewController {
                 applyForceDark()
                 refreshUtilityMenu()
             },
+            UIAction(
+                title: "Tắt chặn QC cho trang này",
+                image: UIImage(systemName: "shield.slash"),
+                state: AdBlockManager.shared.isWhitelisted(
+                    host: webView?.url?.host) ? .on : .off
+            ) { [weak self] _ in
+                guard let self, let host = webView?.url?.host else { return }
+                let off = AdBlockManager.shared.toggleWhitelist(host: host)
+                showToast(off ? "Đã tắt chặn QC cho \(host)"
+                              : "Đã bật lại chặn QC cho \(host)", seconds: 2)
+                refreshUtilityMenu()
+                webView.reload()
+            },
             UIAction(title: "Cài đặt", image: UIImage(systemName: "gearshape")) { [weak self] _ in
                 self?.settingsTapped()
             }
@@ -1787,7 +1800,7 @@ final class BrowserViewController: UIViewController {
           }
         })();
         """
-        evaluateInMainFrame(kickJS)
+        evaluateInMainFrame("window.__kinoxAutoKick=true;" + kickJS)
         if activeVideoFrame != nil { evaluateInVideoFrame(kickJS) }
         autoKickTimer = Timer.scheduledTimer(
             withTimeInterval: 3.5, repeats: false
@@ -1807,6 +1820,9 @@ final class BrowserViewController: UIViewController {
     }
 
     private func stopAutoKick() {
+        if isAutoKicking {
+            evaluateInMainFrame("window.__kinoxAutoKick=false;")
+        }
         isAutoKicking = false
         autoKickTimer?.invalidate()
         autoKickTimer = nil
@@ -2350,10 +2366,21 @@ extension BrowserViewController: WKUIDelegate {
         }
         let requestDomain = Self.mainDomain(of: url.host)
         let currentDomain = Self.mainDomain(of: webView.url?.host)
+        let authHosts = ["google.com", "facebook.com", "apple.com",
+            "github.com", "discord.com", "telegram.org", "t.me"]
+        let isAuth = authHosts.contains {
+            (url.host?.lowercased() ?? "").hasSuffix($0)
+        }
+        let sameSite = requestDomain != nil && requestDomain == currentDomain
         if AdBlockManager.shared.isEnabled,
-           AdBlockManager.isBlockedRedirect(url)
-            || (requestDomain != nil && currentDomain != nil
-                && requestDomain != currentDomain) {
+           !AdBlockManager.shared.isWhitelisted(host: webView.url?.host),
+           !sameSite, !isAuth {
+            // Auto-kick / ad / stranger cross-domain pop-ups blocked;
+            // same-site, subdomains and OAuth load in this tab.
+            showToast("Đã chặn 1 trang quảng cáo", seconds: 1.5)
+            return nil
+        }
+        if AdBlockManager.isBlockedRedirect(url), !isAuth {
             showToast("Đã chặn 1 trang quảng cáo", seconds: 1.5)
             return nil
         }

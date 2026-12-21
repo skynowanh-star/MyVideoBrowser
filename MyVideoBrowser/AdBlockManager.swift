@@ -12,6 +12,28 @@ final class AdBlockManager {
 
     private let defaults = UserDefaults.standard
     private let enabledKey = "pref_adblock_enabled"
+    private let whitelistKey = "pref_adblock_whitelist_hosts"
+
+    var whitelistedHosts: [String] {
+        get { defaults.stringArray(forKey: whitelistKey) ?? [] }
+        set { defaults.set(newValue, forKey: whitelistKey) }
+    }
+    func isWhitelisted(host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return whitelistedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+    @discardableResult
+    func toggleWhitelist(host: String) -> Bool {
+        let h = host.lowercased()
+        if isWhitelisted(host: h) {
+            whitelistedHosts.removeAll { h == $0 || h.hasSuffix("." + $0) }
+            rebuildScripts(); return false
+        }
+        whitelistedHosts.append(h); rebuildScripts(); return true
+    }
+    private func rebuildScripts() {
+        for controller in liveControllers { installUserScripts(on: controller) }
+    }
 
     var isEnabled: Bool {
         get {
@@ -54,8 +76,8 @@ final class AdBlockManager {
         guard !isCompiling else { return }
         isCompiling = true
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "CoreAdBlockRulesV342",
-            encodedContentRuleList: Self.encodedRules()
+            forIdentifier: "CoreAdBlockRulesV403",
+            encodedContentRuleList: encodedRules()
         ) { [weak self] ruleList, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -115,14 +137,19 @@ final class AdBlockManager {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         ))
+        controller.addUserScript(WKUserScript(
+            source: VideoBridgeScript.stickyPlayerSource,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
         guard isEnabled else { return }
         controller.addUserScript(WKUserScript(
-            source: Self.antiClickjackingStartScript,
+            source: antiClickjackingStartScript,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         ))
         controller.addUserScript(WKUserScript(
-            source: Self.antiClickjackingEndScript,
+            source: antiClickjackingEndScript,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: false
         ))
@@ -146,19 +173,38 @@ final class AdBlockManager {
 
     // MARK: - Anti-clickjacking user scripts
 
-    private static let cleanDomainGuard = #"""
+    private var cleanDomainGuard: String {
+        let list = (whitelistedHosts + ["youtube.com", "google.com",
+            "facebook.com", "x.com", "github.com"])
+            .map { "'\($0)'" }.joined(separator: ",")
+        return """
         var host = (location.hostname || '').toLowerCase();
-        var cleanHosts = ['youtube.com', 'google.com', 'facebook.com',
-            'x.com', 'github.com'];
+        var cleanHosts = [\(list)];
         if (cleanHosts.some(function (d) {
             return host === d || host.endsWith('.' + d);
         })) { return; }
-    """#
+        """
+    }
 
-    private static var antiClickjackingStartScript: String {
+    private var antiClickjackingStartScript: String {
         "(function(){'use strict';if(window.__kinoxAntiClickStart)return;" +
         "window.__kinoxAntiClickStart=true;" + cleanDomainGuard + #"""
-        try { window.open = function () { return null; }; } catch (e) {}
+        try {
+            var originalOpen = window.open;
+            var adOpen = /(popads|popcash|adsterra|propellerads|exoclick|clickadu|hilltopads|juicyads|mgid|tsyndicate|acscdn|onclkds|monetag|doubleclick|googlesyndication|adserver|vast|popunder)/i;
+            var authOpen = /(google|facebook|apple|github|discord|telegram)/i;
+            window.open = function (url) {
+                try {
+                    var u = new URL(url || '', location.href);
+                    if (window.__kinoxAutoKick) { return null; }
+                    if (adOpen.test(u.href)) { return null; }
+                    if (u.hostname === location.hostname || authOpen.test(u.hostname)) {
+                        return originalOpen.apply(window, arguments);
+                    }
+                    return originalOpen.apply(window, arguments);
+                } catch (e) { return originalOpen.apply(window, arguments); }
+            };
+        } catch (e) {}
         var lastTrustedTarget = null;
         var lastTrustedAt = 0;
         document.addEventListener('pointerdown', function (event) {
@@ -188,8 +234,11 @@ final class AdBlockManager {
                 el === document.documentElement) { return false; }
             var style = getComputedStyle(el);
             var rect = el.getBoundingClientRect();
-            var large = rect.width >= window.innerWidth * 0.5 &&
-                rect.height >= window.innerHeight * 0.35;
+            var large = rect.width >= window.innerWidth * 0.7 &&
+                rect.height >= window.innerHeight * 0.5 &&
+                !el.querySelector('video,input,textarea,select,form') &&
+                !(el.textContent || '').trim() &&
+                !el.querySelector('video,input,textarea,select,form');
             if (!large) { return false; }
             var opacity = parseFloat(style.opacity || '1');
             var bg = style.backgroundColor || '';
@@ -233,10 +282,11 @@ final class AdBlockManager {
         """#
     }
 
-    private static var antiClickjackingEndScript: String {
+    private var antiClickjackingEndScript: String {
         "(function(){'use strict';if(window.__kinoxAntiClickEnd)return;" +
         "window.__kinoxAntiClickEnd=true;" + cleanDomainGuard + #"""
-        var adClassPattern = /(float|sticky-ad|catfish|balloon|popup|overlay-ad|banner-ad|ad-box|quangcao|qc-)/i;
+        var adClassPattern = /(sticky-ad|catfish|balloon|overlay-ad|banner-ad|ad-box|quangcao|qc-)/i;
+        var adHostPattern = /(popads|popcash|adsterra|propellerads|exoclick|clickadu|hilltopads|juicyads|mgid|tsyndicate|acscdn|onclkds|monetag|doubleclick|googlesyndication|adserver|vast)/i;
         function containsMainVideo(el) {
             var videos = el.querySelectorAll ? el.querySelectorAll('video') : [];
             for (var i = 0; i < videos.length; i++) {
@@ -251,11 +301,26 @@ final class AdBlockManager {
             return false;
         }
         function hasExternalLink(el) {
-            var links = el.tagName === 'A' ? [el] :
-                Array.from(el.querySelectorAll('a[href]'));
-            return links.some(function (a) {
-                return a.hostname && a.hostname !== location.hostname;
+            var nodes = Array.from(el.querySelectorAll('a[href],iframe[src]'));
+            if (el.tagName === 'A' || el.tagName === 'IFRAME') { nodes.push(el); }
+            return nodes.some(function (a) {
+                var h = a.hostname || '';
+                return h && h !== location.hostname && adHostPattern.test(h + (a.href || a.src || ''));
             });
+        }
+        function isLegit(el) {
+            if (el.querySelector('form,input,textarea,select')) { return true; }
+            var node = el;
+            for (var i = 0; i < 6 && node; i++) {
+                if (node.getAttribute && (node.getAttribute('role') === 'dialog' ||
+                    node.getAttribute('aria-modal') === 'true')) { return true; }
+                node = node.parentElement;
+            }
+            var links = el.querySelectorAll('a[href]');
+            for (var j = 0; j < links.length; j++) {
+                if (!links[j].hostname || links[j].hostname === location.hostname) { return true; }
+            }
+            return false;
         }
         function hasBannerMedia(el) {
             if (el.querySelector('img[src*=".gif"],img[src*=".GIF"]')) {
@@ -272,7 +337,7 @@ final class AdBlockManager {
         function shouldRemove(el) {
             if (!el || el === document.body ||
                 el === document.documentElement) { return false; }
-            if (containsMainVideo(el)) { return false; }
+            if (containsMainVideo(el) || isLegit(el)) { return false; }
             var style = getComputedStyle(el);
             var rect = el.getBoundingClientRect();
             var name = ((el.id || '') + ' ' +
@@ -282,11 +347,7 @@ final class AdBlockManager {
                 style.position === 'sticky';
             var z = parseInt(style.zIndex || '0', 10);
             if (fixed && z >= 99 &&
-                (hasExternalLink(el) || hasBannerMedia(el) || adNamed)) {
-                return true;
-            }
-            if (adNamed && (fixed || hasExternalLink(el) ||
-                hasBannerMedia(el))) {
+                (hasExternalLink(el) || (adNamed && hasBannerMedia(el)))) {
                 return true;
             }
             var emptyTransparent = (el.tagName === 'DIV' ||
@@ -370,20 +431,22 @@ final class AdBlockManager {
         "[id*='quangcao']"
     ]
 
-    private static func encodedRules() -> String {
+    private func encodedRules() -> String {
         var rules: [[String: Any]] = []
         for domain in blockedDomains {
             let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
-            rules.append([
-                "trigger": ["url-filter": ".*\(escaped).*"],
-                "action": ["type": "block"]
-            ])
+            var trigger: [String: Any] = ["url-filter": ".*\(escaped).*"]
+            if !whitelistedHosts.isEmpty {
+                trigger["unless-domain"] = whitelistedHosts.map { "*\($0)" }
+            }
+            rules.append(["trigger": trigger, "action": ["type": "block"]])
         }
         for keyword in blockedKeywords {
-            rules.append([
-                "trigger": ["url-filter": ".*\(keyword).*"],
-                "action": ["type": "block"]
-            ])
+            var trigger: [String: Any] = ["url-filter": ".*\(keyword).*"]
+            if !whitelistedHosts.isEmpty {
+                trigger["unless-domain"] = whitelistedHosts.map { "*\($0)" }
+            }
+            rules.append(["trigger": trigger, "action": ["type": "block"]])
         }
         rules.append([
             "trigger": ["url-filter": ".*"],

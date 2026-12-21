@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src * blob: data: file:; connect-src *;">
+<title>KinoX</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <div id="tabbar">
+    <div id="tabs"></div>
+    <button id="btn-new-tab" class="icon-btn" title="Tab mới">+</button>
+    <button id="btn-new-incognito" class="icon-btn" title="Tab ẩn danh">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11a9 9 0 0 1 18 0"/><path d="M5 11h14l-1.5 6h-11z"/><circle cx="9" cy="14" r="0.5" fill="currentColor"/><circle cx="15" cy="14" r="0.5" fill="currentColor"/></svg>
+    </button>
+    <div id="drag-spacer"></div>
+    <div id="window-controls">
+      <button id="win-min" title="Thu nhỏ">─</button>
+      <button id="win-max" title="Phóng to">▢</button>
+      <button id="win-close" title="Đóng">✕</button>
+    </div>
+  </div>
+  <div id="navbar">
+    <button id="btn-back" class="icon-btn" title="Lùi"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <button id="btn-forward" class="icon-btn" title="Tiến"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 5l7 7-7 7"/></svg></button>
+    <button id="btn-reload" class="icon-btn" title="Tải lại"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
+    <button id="btn-home" class="icon-btn" title="Trang chủ"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
+    <div id="address-wrap">
+      <span id="bypass-dot" class="hidden"></span>
+      <span id="incognito-badge" class="hidden" title="Ẩn danh">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11a9 9 0 0 1 18 0"/><path d="M5 11h14l-1.5 6h-11z"/></svg>
+      </span>
+      <input id="address" type="text" placeholder="Tìm kiếm Google hoặc nhập URL" spellcheck="false" autocomplete="off">
+      <button id="btn-pin" class="icon-btn small hidden" title="Ghim trang">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4h6l-1 7 3 3H7l3-3z"/><path d="M12 14v7"/></svg>
+      </button>
+    </div>
+    <button id="btn-menu" class="icon-btn" title="Menu">•••</button>
+  </div>
+  <div id="content">
+    <div id="home" class="hidden"></div>
+    <div id="webviews"></div>
+    <button id="floating-player" class="hidden">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg>
+      <span>TRÌNH PHÁT</span>
+    </button>
+    <div id="player-root" class="hidden"></div>
+    <div id="panel-root" class="hidden"></div>
+    <div id="toast" class="hidden"></div>
+  </div>
+</div>
+<div id="pip-root" class="hidden"></div>
+<script src="../node_modules/hls.js/dist/hls.min.js"></script>
+<script src="adblock.js"></script>
+<script src="player.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -160,7 +160,7 @@ final class AdBlockManager {
     static func isBlockedRedirect(_ url: URL) -> Bool {
         let haystack = (url.host ?? "") + url.path
         let lowered = haystack.lowercased()
-        return blockedKeywords.contains { lowered.contains($0) }
+        return Self.blockedKeywords.contains { lowered.contains($0) }
     }
 
     private static let blockedKeywords = [
@@ -433,7 +433,7 @@ final class AdBlockManager {
 
     private func encodedRules() -> String {
         var rules: [[String: Any]] = []
-        for domain in blockedDomains {
+        for domain in Self.blockedDomains {
             let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
             var trigger: [String: Any] = ["url-filter": ".*\(escaped).*"]
             if !whitelistedHosts.isEmpty {
@@ -441,7 +441,7 @@ final class AdBlockManager {
             }
             rules.append(["trigger": trigger, "action": ["type": "block"]])
         }
-        for keyword in blockedKeywords {
+        for keyword in Self.blockedKeywords {
             var trigger: [String: Any] = ["url-filter": ".*\(keyword).*"]
             if !whitelistedHosts.isEmpty {
                 trigger["unless-domain"] = whitelistedHosts.map { "*\($0)" }
@@ -452,7 +452,7 @@ final class AdBlockManager {
             "trigger": ["url-filter": ".*"],
             "action": [
                 "type": "css-display-none",
-                "selector": hiddenSelectors.joined(separator: ", ")
+                "selector": Self.hiddenSelectors.joined(separator: ", ")
             ]
         ])
         guard let data = try? JSONSerialization.data(withJSONObject: rules),

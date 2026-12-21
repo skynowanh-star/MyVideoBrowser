@@ -1238,7 +1238,7 @@ final class BrowserViewController: UIViewController {
         components.host = "www.google.com"
         components.path = "/search"
         components.queryItems = [URLQueryItem(name: "q", value: text)]
-        return components.url ?? homeURL
+        return components.url ?? Self.homeURL
     }
 
     private func updateNavigationButtons() {

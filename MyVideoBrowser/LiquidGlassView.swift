@@ -134,19 +134,18 @@ final class LiquidGlassView: UIView {
 
 extension UIView {
     /// Soft shadow that keeps white icons/labels readable on top of
-    /// ultra-clear glass over bright film frames.
+    /// ultra-clear glass over bright film frames. On a button the
+    /// shadow lands on its icon and title, not the whole button.
     func applyGlassContentShadow() {
+        if let button = self as? UIButton {
+            button.imageView?.applyGlassContentShadow()
+            button.titleLabel?.applyGlassContentShadow()
+            return
+        }
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.60
         layer.shadowRadius = 4.0
         layer.shadowOffset = CGSize(width: 0, height: 1)
         layer.masksToBounds = false
-    }
-}
-
-extension UIButton {
-    func applyGlassContentShadow() {
-        imageView?.applyGlassContentShadow()
-        titleLabel?.applyGlassContentShadow()
     }
 }

@@ -4,8 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -72,6 +70,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var blobOnlySource = false
     private var barsHidden = false
     private var scrollAccum = 0
+    private var statusInset = 0
+    private var navInset = 0
     private lateinit var btnMoreMenu: ImageButton
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
@@ -127,17 +127,19 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) { buildHome(); updateShield(); syncAddressChrome() }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            statusInset = bars.top; navInset = bars.bottom
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            layoutBars()
             if (Prefs.addressBottom && ime > 0) {
                 (addressBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = ime + dp(8)
                 toolbarWrap.visibility = View.INVISIBLE
             } else {
-                (addressBar.layoutParams as FrameLayout.LayoutParams).bottomMargin =
-                    if (Prefs.addressBottom) dp(70) else dp(8)
                 if (!theater && customView == null) toolbarWrap.visibility = View.VISIBLE
             }
-            addressBar.requestLayout(); insets
+            addressBar.requestLayout(); toolbarWrap.requestLayout(); insets
         }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -145,7 +147,7 @@ class MainActivity : AppCompatActivity() {
      *  không đè surface video); API<=30 nền tối bán trong suốt + viền + bóng. */
     private fun applyFloatingGlass(view: View, radiusDp: Int) {
         view.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            if (Theme.dark(this)) intArrayOf(Color.argb(205, 38, 46, 64), Color.argb(215, 13, 17, 26))
+            if (Theme.dark(this)) intArrayOf(Color.argb(238, 38, 46, 64), Color.argb(242, 13, 17, 26))
             else intArrayOf(Color.argb(225, 255, 255, 255), Color.argb(215, 238, 242, 247))).apply {
             cornerRadius = dp(radiusDp).toFloat()
             setStroke((1.2f * resources.displayMetrics.density).toInt().coerceAtLeast(1),
@@ -153,17 +155,19 @@ class MainActivity : AppCompatActivity() {
         }
         view.elevation = dp(10).toFloat()
     }
-    /** Lớp nền kính riêng: RenderEffect chỉ blur lớp này, chữ/icon ở lớp trên sắc nét. */
+    /** Lớp nền kính riêng. KHÔNG RenderEffect blur lên chính view nền:
+     *  blur tự thân làm pill mờ/cắt mép (ảnh emulator v1.0), không blur được nội dung phía sau.
+     *  Kính = nền bán trong suốt đậm + viền sáng + bóng, chữ/icon lớp trên sắc nét. */
     private fun glassBackdrop(radiusDp: Int): View = View(this).apply {
         applyFloatingGlass(this, radiusDp)
-        if (Build.VERSION.SDK_INT >= 31) {
-            val r = if (Build.VERSION.SDK_INT >= 33) 18f else 10f
-            setRenderEffect(RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
-        }
     }
     private fun onPageScroll(dy: Int) {
         if (theater || customView != null || ::urlField.isInitialized && urlField.hasFocus()) return
-        if (home.visibility == View.VISIBLE) { /* Home cuộn cũng ẩn/hiện thanh */ }
+        // Home KHÔNG auto-hide: cuộn/layout Home từng kích hoạt ẩn thanh ngay khi mở app
+        // (pill bị đẩy nửa ra ngoài + mờ alpha trong ảnh emulator v1.0).
+        if (::home.isInitialized && home.visibility == View.VISIBLE) {
+            if (barsHidden) setBarsHidden(false); scrollAccum = 0; return
+        }
         scrollAccum += dy
         if (scrollAccum > dp(30) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
         else if (scrollAccum < -dp(12) && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
@@ -470,14 +474,17 @@ class MainActivity : AppCompatActivity() {
         row(R.drawable.ic_menu_download, "Phim đã tải") {
             startActivity(Intent(this, DownloadsActivity::class.java)) }
         row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
+        // Luôn hiện toggle kể cả ở Home (trước đây Home không có URL nên menu thiếu mục này).
         val pageForQc = webView.url ?: currentPageUrl
-        if (pageForQc.startsWith("http")) {
-            val off = AdBlockManager.isWhitelisted(pageForQc)
-            row(R.drawable.ic_menu_shield, "Tắt chặn QC — Trang này", null, off) {
-                AdBlockManager.setWhitelisted(pageForQc, !off)
-                toast(if (!off) "Đã tắt chặn QC cho trang này" else "Đã bật chặn QC cho trang này")
-                if (home.visibility != View.VISIBLE) webView.reload()
-            }
+        val hasPage = pageForQc.startsWith("http") && home.visibility != View.VISIBLE
+        val off = hasPage && AdBlockManager.isWhitelisted(pageForQc)
+        row(R.drawable.ic_menu_shield, "Tắt chặn QC — Trang này",
+            if (hasPage) (if (off) "Đang tắt cho trang này" else "Đang bật chặn") else "Mở trang web để tắt cho trang đó",
+            off) {
+            if (!hasPage) { toast("Mở trang web rồi tắt chặn QC cho trang đó"); return@row }
+            AdBlockManager.setWhitelisted(pageForQc, !off)
+            toast(if (!off) "Đã tắt chặn QC cho trang này" else "Đã bật chặn QC cho trang này")
+            webView.reload()
         }
         val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
         popup = PopupWindow(col, menuWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
@@ -626,13 +633,24 @@ class MainActivity : AppCompatActivity() {
     }
     private fun layoutBars() {
         val bottom = Prefs.addressBottom
+        // Edge-to-edge: cộng inset thật của status/nav bar, pill không bị cắt nửa.
+        val topSafe = if (statusInset > 0) statusInset else dp(24)
+        val navSafe = if (navInset > 0) navInset else dp(24)
         (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
             gravity = if (bottom) Gravity.BOTTOM else Gravity.TOP
-            topMargin = if (bottom) 0 else dp(28); bottomMargin = if (bottom) dp(70) else 0 }
+            topMargin = if (bottom) 0 else topSafe + dp(8)
+            bottomMargin = if (bottom) navSafe + dp(70) else 0 }
         addressBar.requestLayout()
-        val topPad = if (bottom) dp(28) else dp(90); val botPad = if (bottom) dp(132) else dp(70)
+        if (::toolbarWrap.isInitialized) {
+            (toolbarWrap.layoutParams as FrameLayout.LayoutParams).bottomMargin = navSafe + dp(8)
+            toolbarWrap.requestLayout()
+        }
+        val topPad = if (bottom) topSafe + dp(8) else topSafe + dp(68)
+        val botPad = if (bottom) navSafe + dp(132) else navSafe + dp(70)
         TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, botPad) }; home.setPadding(0, topPad, 0, botPad)
-        (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin = if (bottom) dp(138) else dp(78)
+        if (::floatingBtn.isInitialized)
+            (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin =
+                navSafe + if (bottom) dp(138) else dp(78)
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -704,7 +722,10 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Home ----------
     private fun showHome() {
-        if (barsHidden) setBarsHidden(false)
+        barsHidden = false; scrollAccum = 0
+        listOf<View>(addressBar, toolbarWrap).forEach {
+            it.animate().cancel(); it.translationY = 0f; it.alpha = 1f; it.visibility = View.VISIBLE
+        }
         home.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
         activeTab()?.homeVisible = true
         if (webView.url.isNullOrBlank()) webView.visibility = View.GONE

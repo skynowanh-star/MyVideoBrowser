@@ -40,6 +40,9 @@ final class BrowserTab: Identifiable, Equatable, Hashable {
     /// Snapshot taken by the browser when switching away from this tab.
     var thumbnail: UIImage?
     var lastValidStream: CachedStream?
+    var suspendedURL: URL?
+    var suspendedTitle: String = ""
+    var isSuspended: Bool { suspendedURL != nil }
     var currentPageBaseURL: String = ""
 
     init(webView: WKWebView, isIncognito: Bool, thumbnail: UIImage? = nil) {
@@ -49,10 +52,12 @@ final class BrowserTab: Identifiable, Equatable, Hashable {
     }
 
     /// Live page title (empty until the page provides one).
-    var title: String { webView.title ?? "" }
+    var title: String {
+        isSuspended ? suspendedTitle : (webView.title ?? "")
+    }
 
     /// Live page URL (`nil` for a fresh tab that has not loaded yet).
-    var url: URL? { webView.url }
+    var url: URL? { suspendedURL ?? webView.url }
 
     nonisolated static func == (lhs: BrowserTab, rhs: BrowserTab) -> Bool {
         lhs.id == rhs.id

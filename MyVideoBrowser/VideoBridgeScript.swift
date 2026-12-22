@@ -347,6 +347,7 @@ enum VideoBridgeScript {
         // qua cơ chế khác): quét performance resource entries mỗi 1 giây.
         // reportStream dedup theo URL nên không spam message trùng.
         function scanPerformanceEntries() {
+            if (activeVideo && !activeVideo.paused) { return; }
             try {
                 var entries = performance.getEntriesByType('resource');
                 for (var i = 0; i < entries.length; i++) {
@@ -358,7 +359,7 @@ enum VideoBridgeScript {
             } catch (e) {}
         }
         scanPerformanceEntries();
-        setInterval(scanPerformanceEntries, 1000);
+        setInterval(scanPerformanceEntries, 2500);
 
         // Web player asked for fullscreen (user tapped its expand button):
         // tell Swift to open the app player instead. Swift guards against
@@ -457,6 +458,7 @@ enum VideoBridgeScript {
         // clip, not the first <video> in DOM order.
         var lastCandidateSignature = '';
         setInterval(function () {
+            if (activeVideo && !activeVideo.paused) { return; }
             var infos = candidateInfos();
             var signature = infos.map(function (item) {
                 return item.url + ':' + item.score + ':' +
@@ -476,7 +478,15 @@ enum VideoBridgeScript {
         }
 
         try {
-            var observer = new MutationObserver(function () { scanVideos(); });
+            var scanTimer = null;
+            var observer = new MutationObserver(function () {
+                if (activeVideo && !activeVideo.paused) { return; }
+                if (scanTimer) { return; }
+                scanTimer = setTimeout(function () {
+                    scanTimer = null;
+                    scanVideos();
+                }, 250);
+            });
             var root = document.documentElement || document;
             observer.observe(root, { childList: true, subtree: true });
         } catch (e) {}
@@ -1066,6 +1076,17 @@ enum VideoBridgeScript {
       }
       function update() {
         ensureHost();
+        if (currentTarget && currentTarget.tagName === 'VIDEO' &&
+            !currentTarget.paused && document.contains(currentTarget)) {
+          const r = currentTarget.getBoundingClientRect();
+          const pillW = host.offsetWidth || 148;
+          host.style.display = 'block';
+          host.style.top = (r.bottom + window.scrollY + 6) + 'px';
+          host.style.left = Math.max(8, Math.min(
+            window.innerWidth + window.scrollX - pillW - 8,
+            r.right + window.scrollX - pillW)) + 'px';
+          return;
+        }
         let best = null, bestScore = -Infinity;
         document.querySelectorAll('video, iframe').forEach(el => {
           if (!isValid(el)) return;
@@ -1092,7 +1113,7 @@ enum VideoBridgeScript {
       window.addEventListener('scroll', schedule, { passive: true, capture: true });
       window.addEventListener('resize', schedule, { passive: true });
       new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
-      setInterval(update, 700);
+      setInterval(update, 2000);
       update();
     })();
     """#

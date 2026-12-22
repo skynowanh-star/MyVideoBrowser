@@ -283,6 +283,9 @@ final class BrowserViewController: UIViewController {
         configuration.allowsPictureInPictureMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.allowsAirPlayForMediaPlayback = true
+        configuration.preferences.isElementFullscreenEnabled = true
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.upgradeKnownHostsToHTTPS = true
         configuration.websiteDataStore = incognito
             ? .nonPersistent() : .default()
         let userContentController = WKUserContentController()
@@ -352,27 +355,52 @@ final class BrowserViewController: UIViewController {
         }
     }
 
+    private func snapshotTab(_ tab: BrowserTab) {
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = 320
+        tab.webView.takeSnapshot(with: config) { image, _ in
+            tab.thumbnail = image
+        }
+    }
+
+    /// Keep at most 6 live web views. Older background tabs keep
+    /// URL/title/thumbnail only and reload when selected again.
+    private func suspendExcessTabs() {
+        let live = TabManager.shared.tabs.filter { !$0.isSuspended }
+        guard live.count > 6 else { return }
+        for tab in live.dropLast(6)
+        where tab.id != TabManager.shared.activeTab?.id {
+            tab.suspendedURL = tab.webView.url
+            tab.suspendedTitle = tab.webView.title ?? ""
+            tab.webView.stopLoading()
+            tab.webView.loadHTMLString("", baseURL: nil)
+        }
+    }
+
     private func switchToTab(_ tab: BrowserTab) {
         if isTheaterActive { exitTheaterFallback() }
         saveHistoryNow()
         if let current = TabManager.shared.activeTab, current.id != tab.id {
-            current.webView.takeSnapshot(with: nil) { image, _ in
-                current.thumbnail = image
-            }
+            snapshotTab(current)
             current.webView.removeFromSuperview()
         }
         TabManager.shared.activeTab = tab
         resetVideoState()
         nextEpisodeURL = nil
         attachWebView(tab.webView)
+        if let suspended = tab.suspendedURL {
+            tab.suspendedURL = nil
+            tab.webView.load(URLRequest(url: suspended))
+        }
+        suspendExcessTabs()
         updateTabsButton()
         updateIncognitoAppearance()
         updateNavigationButtons()
-        if tab.webView.url == nil {
+        if tab.url == nil {
             showSpeedDial()
         } else {
             hideSpeedDial()
-            urlTextField.text = tab.webView.url?.absoluteString ?? ""
+            urlTextField.text = tab.url?.absoluteString ?? ""
         }
         if BypassManager.shared.mode != .off {
             Task { await BypassManager.shared.apply(to: tab.webView.configuration.websiteDataStore) }
@@ -381,6 +409,10 @@ final class BrowserViewController: UIViewController {
     }
 
     private func newTab(incognito: Bool) {
+        guard TabManager.shared.tabs.count < 12 else {
+            showToast("Tối đa 12 tab", seconds: 1.5)
+            return
+        }
         let tab = BrowserTab(webView: makeWebView(incognito: incognito), isIncognito: incognito)
         TabManager.shared.tabs.append(tab)
         switchToTab(tab)
@@ -428,9 +460,7 @@ final class BrowserViewController: UIViewController {
 
     @objc private func tabsTapped() {
         if let current = TabManager.shared.activeTab {
-            current.webView.takeSnapshot(with: nil) { image, _ in
-                current.thumbnail = image
-            }
+            snapshotTab(current)
         }
         let grid = TabGridViewController()
         grid.onSelectTab = { [weak self] tab in self?.switchToTab(tab) }

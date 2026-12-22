@@ -33,6 +33,13 @@ final class AdBlockManager {
     }
     private func rebuildScripts() {
         for controller in liveControllers { installUserScripts(on: controller) }
+        // unless-domain is baked into the compiled list: a per-page
+        // QC toggle must recompile, not reuse the stale list.
+        if let compiledRuleList {
+            for controller in liveControllers { controller.remove(compiledRuleList) }
+        }
+        compiledRuleList = nil
+        compileRuleList()
     }
 
     var isEnabled: Bool {
@@ -73,10 +80,18 @@ final class AdBlockManager {
             syncRuleList(compiledRuleList, on: controller)
             return
         }
+        compileRuleList()
+    }
+
+    private func compileRuleList() {
         guard !isCompiling else { return }
         isCompiling = true
+        let whitelistID = whitelistedHosts.sorted()
+            .joined(separator: ",").utf8.reduce(5381) {
+                ($0 &* 33) &+ Int($1)
+            }
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "CoreAdBlockRulesV406",
+            forIdentifier: "CoreAdBlockRulesV412_\(whitelistID)",
             encodedContentRuleList: encodedRules()
         ) { [weak self] ruleList, error in
             Task { @MainActor in

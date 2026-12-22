@@ -1420,6 +1420,7 @@ final class BrowserViewController: UIViewController {
     /// Generic glass toast reusing the history toast pill.
     private func showToast(_ text: String, seconds: Double) {
         historyToastLabel.text = text
+        view.bringSubviewToFront(historyToast)
         toastHideTask?.cancel()
         showHistoryToast()
         let task = DispatchWorkItem { [weak self] in
@@ -1920,9 +1921,10 @@ final class BrowserViewController: UIViewController {
             )
         }
         if let streamURL = detectedStreamURL,
-           Self.isCleanStreamURL(streamURL),
-           !failedNativeHosts.contains(streamURL.host?.lowercased() ?? "") {
+           Self.isCleanStreamURL(streamURL) {
             openNativePlayer(streamURL: streamURL, autoStartPiP: pip)
+        } else if hasDetectedVideo {
+            enterTheaterFallback(message: "Nguồn này chỉ phát được trên web")
         } else {
             showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
         }
@@ -1935,8 +1937,8 @@ final class BrowserViewController: UIViewController {
         let kind = StreamKind.classify(streamURL)
         guard kind == .directMP4 || kind == .hlsPlaylist,
               Self.isCleanStreamURL(streamURL) else {
-            // blob:/MSE/DASH/unknown: keep WebView playback.
-            showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
+            // blob:/MSE/DASH/unknown: never force AVPlayer.
+            enterTheaterFallback(message: "Nguồn này chỉ phát được trên web")
             return
         }
         let session = nextPlaybackSession()
@@ -1977,46 +1979,18 @@ final class BrowserViewController: UIViewController {
             }
             let validateAndPresent: (String?) -> Void = { [weak self] userAgent in
                 guard let self, self.playbackSessionId == session else { return }
-                // Attempt 1 full auth; attempt 2 drop Origin, keep
-                // Referer (common CDN 403 cause).
-                self.validateStream(url: streamURL, kind: kind,
+                // No hard probe: CDN may block the probe yet serve
+                // AVPlayer via the resource loader. Present and let
+                // first-frame/failure decide; failure -> Theater.
+                self.presentNativePlayer(session: session,
+                    streamURL: streamURL, kind: kind,
                     referer: primaryReferer, origin: primaryOrigin,
                     userAgent: userAgent, cookie: cookieHeader,
-                    session: session) { [weak self] ok in
-                    guard let self, self.playbackSessionId == session else { return }
-                    if ok {
-                        self.presentNativePlayer(session: session,
-                            streamURL: streamURL, kind: kind,
-                            referer: primaryReferer, origin: primaryOrigin,
-                            userAgent: userAgent, cookie: cookieHeader,
-                            fallbackReferer: fallbackReferer,
-                            fallbackOrigin: fallbackOrigin,
-                            startTime: startTime, rate: rate,
-                            parentURL: parentURL, resume: resume,
-                            autoStartPiP: autoStartPiP)
-                        return
-                    }
-                    self.validateStream(url: streamURL, kind: kind,
-                        referer: primaryReferer, origin: nil,
-                        userAgent: userAgent, cookie: cookieHeader,
-                        session: session) { [weak self] ok2 in
-                        guard let self, self.playbackSessionId == session else { return }
-                        if ok2 {
-                            self.presentNativePlayer(session: session,
-                                streamURL: streamURL, kind: kind,
-                                referer: primaryReferer, origin: nil,
-                                userAgent: userAgent, cookie: cookieHeader,
-                                fallbackReferer: fallbackReferer,
-                                fallbackOrigin: nil,
-                                startTime: startTime, rate: rate,
-                                parentURL: parentURL, resume: resume,
-                                autoStartPiP: autoStartPiP)
-                        } else {
-                            self.nextPlaybackSession()
-                            self.showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
-                        }
-                    }
-                }
+                    fallbackReferer: fallbackReferer,
+                    fallbackOrigin: fallbackOrigin,
+                    startTime: startTime, rate: rate,
+                    parentURL: parentURL, resume: resume,
+                    autoStartPiP: autoStartPiP)
             }
             if let customUserAgent = self.webView.customUserAgent,
                !customUserAgent.isEmpty {
@@ -2030,53 +2004,6 @@ final class BrowserViewController: UIViewController {
                 }
             }
         }
-    }
-
-    /// Short reachability/auth probe. MP4: ranged GET; HLS: playlist
-    /// GET must contain #EXTM3U. Not a guarantee segments play —
-    /// NativePlayer first-frame fallback still applies.
-    private func validateStream(url: URL, kind: StreamKind,
-        referer: String?, origin: String?, userAgent: String?,
-        cookie: String, session: UInt64,
-        completion: @escaping (Bool) -> Void) {
-        var request = URLRequest(url: url, timeoutInterval: 4)
-        request.httpMethod = "GET"
-        if kind == .directMP4 {
-            request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-        }
-        if let referer, !referer.isEmpty {
-            request.setValue(referer, forHTTPHeaderField: "Referer")
-        }
-        if let origin, !origin.isEmpty, origin != "null" {
-            request.setValue(origin, forHTTPHeaderField: "Origin")
-        }
-        if let userAgent, !userAgent.isEmpty {
-            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        }
-        if !cookie.isEmpty {
-            request.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 5
-        let task = URLSession(configuration: config).dataTask(with: request) { [weak self] data, response, _ in
-            DispatchQueue.main.async {
-                guard let self, self.playbackSessionId == session else { return }
-                self.streamValidationTask = nil
-                guard let http = response as? HTTPURLResponse,
-                      (200...299).contains(http.statusCode) else {
-                    completion(false); return
-                }
-                if kind == .hlsPlaylist {
-                    let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    completion(text.contains("#EXTM3U"))
-                } else {
-                    completion(true)
-                }
-            }
-        }
-        streamValidationTask = task
-        task.resume()
     }
 
     private func presentNativePlayer(session: UInt64, streamURL: URL,
@@ -2123,15 +2050,18 @@ final class BrowserViewController: UIViewController {
             guard let self, self.playbackSessionId == session else { return }
             self.broadcastToFrames("KINOX_PAUSE_ALL")
         }
-        player.onFailureFallback = { [weak self] position, _ in
+        player.onFailureFallback = { [weak self] position, code, message in
             guard let self, self.playbackSessionId == session else { return }
             self.isNativePlayerPresented = false
             if position > 0 {
                 TabManager.shared.activeTab?.lastValidStream?.lastKnownTime = position
                 self.lastCurrentTime = position
             }
+            NSLog("KinoX session=%llu native fallback code=%ld",
+                  session, code ?? 0)
             self.nextPlaybackSession()
-            self.showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
+            self.enterTheaterFallback(
+                message: message ?? "Nguồn này chỉ phát được trên web")
         }
         player.modalPresentationStyle = .fullScreen
         player.view.backgroundColor = .black
@@ -2172,7 +2102,45 @@ final class BrowserViewController: UIViewController {
         return "\(scheme)://\(host)"
     }
 
-    /// Legacy cleanup only: Theater is never entered automatically.
+    /// Native failed / blob source: play on the web video itself,
+    /// full-screen black, KinoX controls, no URL bar. Exit restores.
+    private func enterTheaterFallback(message: String?) {
+        guard !isTheaterActive else {
+            if let message { showToast(message, seconds: 2.5) }
+            return
+        }
+        isTheaterActive = true
+        view.backgroundColor = .black
+        addressContainer.isHidden = true
+        navToolbar.isHidden = true
+        floatingPlayerButton.isHidden = true
+        speedDialView.isHidden = true
+        NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
+        NSLayoutConstraint.activate(theaterConstraints)
+        overlayView.setTitle(webView.title)
+        overlayView.setNextEpisodeVisible(nextEpisodeURL != nil)
+        overlayView.show()
+        view.bringSubviewToFront(overlayView)
+        setNeedsStatusBarAppearanceUpdate()
+        view.layoutIfNeeded()
+        let expected = streamFrameURL
+            ?? activeVideoFrame?.request.url?.absoluteString
+        if let expected {
+            let literal = Self.javaScriptStringLiteral(expected)
+            evaluateInMainFrame(
+                "window.__playerControl && window.__playerControl.enterIframeTheater(true, \(literal));")
+        } else {
+            evaluateInMainFrame(
+                "window.__playerControl && window.__playerControl.enterIframeTheater(true);")
+        }
+        evaluateInVideoFrame(
+            "window.__playerControl && window.__playerControl.enterTheaterMode(true);"
+            + "window.top && window.top.postMessage({type:'__MYBROWSER_FIND_VIDEO_IFRAME'},'*');"
+            + "window.__playerControl && window.__playerControl.play();")
+        if let message { showToast(message, seconds: 2.5) }
+    }
+
+    /// Exit Theater and restore browser chrome/page exactly.
     private func exitTheaterFallback() {
         saveHistoryNow()
         didResumeCurrentSession = false

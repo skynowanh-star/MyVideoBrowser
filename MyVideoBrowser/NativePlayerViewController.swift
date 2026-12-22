@@ -18,7 +18,7 @@ final class NativePlayerViewController: UIViewController {
     /// Called when the stream still fails after the Referer retry: the
     /// browser dismisses this player and toasts instead of leaving a
     /// black screen or automatically entering Theater.
-    var onFailureFallback: ((Double, Int?) -> Void)?
+    var onFailureFallback: ((Double, Int?, String?) -> Void)?
 
     /// Called once when the first frame is ready for display.
     var onReadyToPlay: (() -> Void)?
@@ -53,6 +53,8 @@ final class NativePlayerViewController: UIViewController {
     private let startTime: Double
     private var desiredRate: Float
 
+    private var resourceLoader: StreamResourceLoader?
+    private var lastStreamErrorMessage: String?
     private var player: AVPlayer!
     private var playerLayer: AVPlayerLayer!
     private var pictureInPictureController: AVPictureInPictureController?
@@ -199,12 +201,31 @@ final class NativePlayerViewController: UIViewController {
         if !cookieHeader.isEmpty {
             headers["Cookie"] = cookieHeader
         }
-        // The AVURLAssetHTTPHeaderFieldsKey constant is not exposed to
-        // Swift, so the documented string key is used directly.
-        return AVURLAsset(
-            url: url,
-            options: ["AVURLAssetHTTPHeaderFieldsKey": headers]
-        )
+        // Custom scheme + resource loader: every request (redirects,
+        // HLS segments/keys) goes through URLSession with these exact
+        // iframe headers. AVURLAssetHTTPHeaderFieldsKey alone is not
+        // reliably applied beyond the first request.
+        guard let customURL = StreamResourceLoader.customURL(for: url) else {
+            return AVURLAsset(url: url,
+                options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        }
+        let loader = StreamResourceLoader(headers: headers,
+            sessionId: sessionId) { [weak self] status, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isClosing else { return }
+                self.lastStreamErrorMessage =
+                    "Nguồn bị chặn (HTTP \(status))"
+                self.statusLabel.text =
+                    "  Nguồn bị chặn (HTTP \(status)), đang thử lại…  "
+                self.statusLabel.isHidden = false
+            }
+        }
+        resourceLoader?.invalidate()
+        resourceLoader = loader
+        let asset = AVURLAsset(url: customURL)
+        asset.resourceLoader.setDelegate(
+            loader, queue: DispatchQueue(label: "kinox.stream.loader"))
+        return asset
     }
 
     private func makePlayerItem(referer: String?, origin: String?) -> AVPlayerItem {
@@ -271,6 +292,7 @@ final class NativePlayerViewController: UIViewController {
             \.isPictureInPicturePossible, options: [.new, .initial]
         ) { [weak self] controller, _ in
             guard let self, controller.isPictureInPicturePossible,
+                  self.layerReady, self.itemReady,
                   self.autoStartPiP, !self.didAutoStartPiP else { return }
             self.autoStartPiP = false
             self.didAutoStartPiP = true
@@ -328,6 +350,8 @@ final class NativePlayerViewController: UIViewController {
             player?.removeTimeObserver(timeObserver)
             self.timeObserver = nil
         }
+        resourceLoader?.invalidate()
+        resourceLoader = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         playerLayer?.player = nil
@@ -384,11 +408,17 @@ final class NativePlayerViewController: UIViewController {
         didFinishWithFailure = true
         controlsView.cancelSleepTimer()
         NowPlayingManager.shared.clear()
-        let errorCode = (item.error as NSError?)?.code
+        let nsError = item.error as NSError?
+        let errorCode = nsError?.code
+        NSLog("KinoX session=%llu player failed code=%ld %@",
+              sessionId, errorCode ?? 0,
+              nsError?.localizedDescription ?? "no first frame")
+        let message = lastStreamErrorMessage
+            ?? "Nguồn này chỉ phát được trên web"
         let position = player.currentTime().seconds
         teardownPlayer()
         dismiss(animated: true) { [weak self] in
-            self?.onFailureFallback?(position.isFinite && position > 0 ? position : self?.startTime ?? 0, errorCode)
+            self?.onFailureFallback?(position.isFinite && position > 0 ? position : self?.startTime ?? 0, errorCode, message)
         }
     }
 
@@ -775,6 +805,10 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     func playerControlsDidTapPiP(_ controls: PlayerControlsView) {
         guard let pictureInPictureController,
               !pictureInPictureController.isPictureInPictureActive else { return }
+        if !layerReady {
+            statusLabel.text = "  PiP cần video có hình trước  "
+            statusLabel.isHidden = false
+        }
         didAutoStartPiP = false
         armAutoStartPiP()
     }

@@ -27,6 +27,12 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
         }
     }
     private(set) var isVideoPlaying = false
+    var forcedLowPowerMode = UserDefaults.standard.bool(
+        forKey: "pref_low_power_glass"
+    ) {
+        didSet { refreshGlassMode() }
+    }
+    private var keyboardHeight: CGFloat = 0
 
     private weak var hostView: UIView?
     private weak var addressContainer: UIView?
@@ -58,6 +64,18 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
             self,
             selector: #selector(powerStateChanged),
             name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardFrameChanged(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardFrameChanged(_:)),
+            name: UIResponder.keyboardWillHideNotification,
             object: nil
         )
         refreshGlassMode()
@@ -108,13 +126,25 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
         refreshGlassMode()
     }
 
+    @objc private func keyboardFrameChanged(_ note: Notification) {
+        if note.name == UIResponder.keyboardWillHideNotification {
+            keyboardHeight = 0
+        } else if let frame = note.userInfo?[
+            UIResponder.keyboardFrameEndUserInfoKey
+        ] as? CGRect, let hostView {
+            keyboardHeight = max(0, hostView.bounds.height - frame.minY)
+        }
+        setBarsHidden(false, animated: true)
+        updateContentInsets()
+    }
+
     @objc private func powerStateChanged() {
         refreshGlassMode()
     }
 
     func refreshGlassMode() {
         let thermal = ProcessInfo.processInfo.thermalState
-        let constrained = isVideoPlaying
+        let constrained = forcedLowPowerMode || isVideoPlaying
             || ProcessInfo.processInfo.isLowPowerModeEnabled
             || thermal == .serious
             || thermal == .critical
@@ -131,9 +161,14 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
         let urlReserve: CGFloat = 44 + 16
         let bottomReserve: CGFloat = 54 + 16
         let top = urlAtBottom ? safe.top : safe.top + urlReserve
-        let bottom = urlAtBottom
+        var bottom = urlAtBottom
             ? safe.bottom + bottomReserve + urlReserve
             : safe.bottom + bottomReserve
+        if keyboardHeight > 0 {
+            // URL pill rides above the keyboard in bottom mode via
+            // keyboardLayoutGuide; reserve the same room in content.
+            bottom = max(bottom, keyboardHeight + urlReserve)
+        }
         webView.scrollView.contentInset = UIEdgeInsets(
             top: top, left: 0, bottom: bottom, right: 0
         )

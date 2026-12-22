@@ -1370,6 +1370,9 @@ final class BrowserViewController: UIViewController {
         case .autoProxy, .manualProxy: bypassSubtitle = "Proxy"
         }
         let desktopOn = UserDefaults.standard.bool(forKey: "pref_desktop_site")
+        let lowPowerGlassOn = UserDefaults.standard.bool(
+            forKey: "pref_low_power_glass"
+        )
         let forceDarkOn = UserDefaults.standard.bool(forKey: "pref_force_dark_web")
         menuButton.menu = UIMenu(children: [
             UIAction(title: "Lịch sử xem", image: UIImage(systemName: "clock")) { [weak self] _ in
@@ -1416,6 +1419,24 @@ final class BrowserViewController: UIViewController {
                               : "Đã bật lại chặn QC cho \(host)", seconds: 2)
                 refreshUtilityMenu()
                 webView.reload()
+            },
+            UIAction(
+                title: "Chế độ máy yếu",
+                subtitle: "Tắt blur kính nổi",
+                image: UIImage(systemName: "leaf"),
+                state: lowPowerGlassOn ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                let enabled = !UserDefaults.standard.bool(
+                    forKey: "pref_low_power_glass"
+                )
+                UserDefaults.standard.set(enabled, forKey: "pref_low_power_glass")
+                barsController?.forcedLowPowerMode = enabled
+                showToast(
+                    enabled ? "Đã bật chế độ máy yếu" : "Đã tắt chế độ máy yếu",
+                    seconds: 1.5
+                )
+                refreshUtilityMenu()
             },
             UIAction(title: "Cài đặt", image: UIImage(systemName: "gearshape")) { [weak self] _ in
                 self?.settingsTapped()

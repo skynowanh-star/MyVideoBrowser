@@ -24,11 +24,12 @@ final class BrowserViewController: UIViewController {
 
     /// Address bar container (transparent; holds the floating pill).
     private let addressContainer = UIView()
-    /// Bottom navigation toolbar, always docked at the bottom.
-    private let navToolbar = UIVisualEffectView(
-        effect: UIBlurEffect(style: .systemUltraThinMaterial)
-    )
-    private let navHairline = UIView()
+    /// Bottom floating navigation capsule. This outer container owns
+    /// the shadow and does not clip; GlassBackdropView is only its
+    /// backdrop and foreground controls sit above the glass.
+    private let navToolbar = UIView()
+    private let navGlassBackdrop = GlassBackdropView()
+    private let urlGlassBackdrop = GlassBackdropView()
     private let urlPill = UIView()
     private let searchIcon = UIImageView()
     private let pinButton = UIButton(type: .system)
@@ -113,7 +114,9 @@ final class BrowserViewController: UIViewController {
     private var lastDuration: Double = 0
     private var lastRate: Double = 1
     private var hasDetectedVideo = false
-    private var isVideoPlaying = false
+    private var isVideoPlaying = false {
+        didSet { updateGlassBackdropMode() }
+    }
     private var isTheaterActive = false
     private var isNativePlayerPresented = false
     private var lastAutoOpenAt: Date?
@@ -191,7 +194,7 @@ final class BrowserViewController: UIViewController {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        urlPill.layer.borderColor = ThemeManager.cardBorder.cgColor
+        urlPill.layer.borderColor = UIColor.clear.cgColor
         suggestionPanel.layer.borderColor = ThemeManager.cardBorder.cgColor
         blockedBanner.layer.borderColor = ThemeManager.cardBorder.cgColor
         historyToast.layer.borderColor = ThemeManager.cardBorder.cgColor
@@ -393,8 +396,8 @@ final class BrowserViewController: UIViewController {
 
     private func updateTabsButton() {
         tabCountLabel.text = "\(TabManager.shared.tabs.count)"
-        tabCountView.layer.borderColor = ThemeManager.primaryText.cgColor
-        tabCountLabel.textColor = ThemeManager.primaryText
+        tabCountView.layer.borderColor = UIColor.white.withAlphaComponent(0.92).cgColor
+        tabCountLabel.textColor = .white
     }
 
     private func updateIncognitoAppearance() {
@@ -408,10 +411,10 @@ final class BrowserViewController: UIViewController {
                 red: 168 / 255, green: 85 / 255, blue: 247 / 255, alpha: 1
             )
         } else {
-            urlPill.layer.borderColor = ThemeManager.cardBorder.cgColor
-            urlPill.layer.borderWidth = 0.5
+            urlPill.layer.borderColor = UIColor.clear.cgColor
+            urlPill.layer.borderWidth = 0
             searchIcon.image = UIImage(systemName: "magnifyingglass")
-            searchIcon.tintColor = ThemeManager.secondaryText
+            searchIcon.tintColor = UIColor.white.withAlphaComponent(0.72)
         }
     }
 
@@ -519,34 +522,76 @@ final class BrowserViewController: UIViewController {
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
+    /// Live blur only while browsing normally. Video playback, Low
+    /// Power Mode, or serious/critical thermal pressure switches both
+    /// floating bars to the supplied low-power scrim.
+    private func updateGlassBackdropMode() {
+        let thermal = ProcessInfo.processInfo.thermalState
+        let constrained = isVideoPlaying
+            || ProcessInfo.processInfo.isLowPowerModeEnabled
+            || thermal == .serious
+            || thermal == .critical
+        let mode: GlassBackdropView.Mode = constrained
+            ? .lowPowerScrim : .liquidGlass
+        urlGlassBackdrop.mode = mode
+        navGlassBackdrop.mode = mode
+    }
+
+    @objc private func glassPowerStateChanged() {
+        updateGlassBackdropMode()
+    }
+
     private func setupGlassBrowserUI() {
         // Safari-style: transparent address container with one floating
         // glass pill; toolbar is edge-to-edge blur with a hairline.
         addressContainer.backgroundColor = .clear
+        addressContainer.clipsToBounds = false
         addressContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(addressContainer)
+
+        navToolbar.backgroundColor = .clear
+        navToolbar.clipsToBounds = false
+        navToolbar.layer.shadowColor = UIColor.black.cgColor
+        navToolbar.layer.shadowOpacity = 0.28
+        navToolbar.layer.shadowRadius = 14
+        navToolbar.layer.shadowOffset = CGSize(width: 0, height: 6)
         navToolbar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(navToolbar)
-        navHairline.backgroundColor = ThemeManager.separator
-        navHairline.translatesAutoresizingMaskIntoConstraints = false
-        navToolbar.contentView.addSubview(navHairline)
+        navGlassBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        navToolbar.insertSubview(navGlassBackdrop, at: 0)
 
-        urlPill.backgroundColor = ThemeManager.pillSurface
-        urlPill.layer.cornerRadius = 21
-        urlPill.layer.borderWidth = 0.5
-        urlPill.layer.borderColor = ThemeManager.cardBorder.cgColor
+        // Outer URL container owns shadow/no clipping; backdrop is
+        // pinned behind the foreground search field and buttons.
+        urlPill.backgroundColor = .clear
+        urlPill.clipsToBounds = false
+        urlPill.layer.cornerRadius = 22
         urlPill.layer.shadowColor = UIColor.black.cgColor
-        urlPill.layer.shadowOpacity = 0.12
-        urlPill.layer.shadowRadius = 10
-        urlPill.layer.shadowOffset = CGSize(width: 0, height: 3)
+        urlPill.layer.shadowOpacity = 0.24
+        urlPill.layer.shadowRadius = 12
+        urlPill.layer.shadowOffset = CGSize(width: 0, height: 5)
         urlPill.translatesAutoresizingMaskIntoConstraints = false
         addressContainer.addSubview(urlPill)
+        urlGlassBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        urlPill.insertSubview(urlGlassBackdrop, at: 0)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(glassPowerStateChanged),
+            name: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(glassPowerStateChanged),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
+        updateGlassBackdropMode()
 
         searchIcon.image = UIImage(
             systemName: "magnifyingglass",
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         )
-        searchIcon.tintColor = ThemeManager.secondaryText
+        searchIcon.tintColor = UIColor.white.withAlphaComponent(0.72)
         searchIcon.contentMode = .scaleAspectFit
         searchIcon.translatesAutoresizingMaskIntoConstraints = false
         urlPill.addSubview(searchIcon)
@@ -556,12 +601,12 @@ final class BrowserViewController: UIViewController {
         urlPill.addSubview(bypassDot)
 
         urlTextField.borderStyle = .none
-        urlTextField.textColor = ThemeManager.primaryText
+        urlTextField.textColor = .white
         urlTextField.tintColor = ThemeManager.accent
         urlTextField.font = .systemFont(ofSize: 15)
         urlTextField.attributedPlaceholder = NSAttributedString(
             string: "Tìm kiếm hoặc nhập URL",
-            attributes: [.foregroundColor: ThemeManager.secondaryText]
+            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.62)]
         )
         urlTextField.keyboardType = .URL
         urlTextField.autocapitalizationType = .none
@@ -575,12 +620,12 @@ final class BrowserViewController: UIViewController {
         urlTextField.translatesAutoresizingMaskIntoConstraints = false
         urlPill.addSubview(urlTextField)
 
-        pinButton.tintColor = ThemeManager.secondaryText
+        pinButton.tintColor = UIColor.white.withAlphaComponent(0.82)
         pinButton.translatesAutoresizingMaskIntoConstraints = false
         pinButton.addTarget(self, action: #selector(pinTapped), for: .touchUpInside)
         urlPill.addSubview(pinButton)
 
-        reloadButton.tintColor = ThemeManager.secondaryText
+        reloadButton.tintColor = UIColor.white.withAlphaComponent(0.82)
         reloadButton.translatesAutoresizingMaskIntoConstraints = false
         reloadButton.addTarget(self, action: #selector(reloadTapped), for: .touchUpInside)
         urlPill.addSubview(reloadButton)
@@ -598,12 +643,12 @@ final class BrowserViewController: UIViewController {
         tabsButton.addTarget(self, action: #selector(tabsTapped), for: .touchUpInside)
         tabCountView.layer.cornerRadius = 6
         tabCountView.layer.borderWidth = 1.5
-        tabCountView.layer.borderColor = ThemeManager.primaryText.cgColor
+        tabCountView.layer.borderColor = UIColor.white.withAlphaComponent(0.92).cgColor
         tabCountView.isUserInteractionEnabled = false
         tabCountView.translatesAutoresizingMaskIntoConstraints = false
         tabsButton.addSubview(tabCountView)
         tabCountLabel.font = .systemFont(ofSize: 12, weight: .bold)
-        tabCountLabel.textColor = ThemeManager.primaryText
+        tabCountLabel.textColor = .white
         tabCountLabel.textAlignment = .center
         tabCountLabel.isUserInteractionEnabled = false
         tabCountLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -623,7 +668,7 @@ final class BrowserViewController: UIViewController {
             ),
             for: .normal
         )
-        menuButton.tintColor = ThemeManager.primaryText
+        menuButton.tintColor = .white
         menuButton.showsMenuAsPrimaryAction = true
         updateTabsButton()
         refreshUtilityMenu()
@@ -637,7 +682,7 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(homeButton)
         navigationStack.addArrangedSubview(tabsButton)
         navigationStack.addArrangedSubview(menuButton)
-        navToolbar.contentView.addSubview(navigationStack)
+        navToolbar.addSubview(navigationStack)
         setupBlockedBanner()
         setupSuggestionPanel()
     }
@@ -693,7 +738,7 @@ final class BrowserViewController: UIViewController {
             ),
             for: .normal
         )
-        pinButton.tintColor = pinned ? ThemeManager.accent : ThemeManager.secondaryText
+        pinButton.tintColor = pinned ? ThemeManager.accent : UIColor.white.withAlphaComponent(0.82)
     }
 
     private func currentPageIsPinned() -> Bool {
@@ -894,7 +939,7 @@ final class BrowserViewController: UIViewController {
             ),
             for: .normal
         )
-        button.tintColor = ThemeManager.primaryText
+        button.tintColor = .white
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
     }
@@ -1069,20 +1114,35 @@ final class BrowserViewController: UIViewController {
 
             addressContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             addressContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            navToolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            navToolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            navToolbar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            navToolbar.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16
+            ),
+            navToolbar.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16
+            ),
+            navToolbar.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8
+            ),
+            navToolbar.heightAnchor.constraint(equalToConstant: 54),
+            navGlassBackdrop.topAnchor.constraint(equalTo: navToolbar.topAnchor),
+            navGlassBackdrop.leadingAnchor.constraint(equalTo: navToolbar.leadingAnchor),
+            navGlassBackdrop.trailingAnchor.constraint(equalTo: navToolbar.trailingAnchor),
+            navGlassBackdrop.bottomAnchor.constraint(equalTo: navToolbar.bottomAnchor),
+            urlGlassBackdrop.topAnchor.constraint(equalTo: urlPill.topAnchor),
+            urlGlassBackdrop.leadingAnchor.constraint(equalTo: urlPill.leadingAnchor),
+            urlGlassBackdrop.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor),
+            urlGlassBackdrop.bottomAnchor.constraint(equalTo: urlPill.bottomAnchor),
 
             urlPill.topAnchor.constraint(
                 equalTo: addressContainer.topAnchor, constant: 8
             ),
             urlPill.leadingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16
             ),
             urlPill.trailingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16
             ),
-            urlPill.heightAnchor.constraint(equalToConstant: 42),
+            urlPill.heightAnchor.constraint(equalToConstant: 44),
             urlPill.bottomAnchor.constraint(
                 equalTo: addressContainer.bottomAnchor, constant: -8
             ),
@@ -1104,11 +1164,6 @@ final class BrowserViewController: UIViewController {
             reloadButton.heightAnchor.constraint(equalToConstant: 34),
             reloadButton.trailingAnchor.constraint(equalTo: urlPill.trailingAnchor, constant: -6),
 
-            navHairline.topAnchor.constraint(equalTo: navToolbar.contentView.topAnchor),
-            navHairline.leadingAnchor.constraint(equalTo: navToolbar.leadingAnchor),
-            navHairline.trailingAnchor.constraint(equalTo: navToolbar.trailingAnchor),
-            navHairline.heightAnchor.constraint(equalToConstant: 0.5),
-
             suggestionPanel.leadingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
             ),
@@ -1121,19 +1176,14 @@ final class BrowserViewController: UIViewController {
             progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
 
-            navigationStack.topAnchor.constraint(
-                equalTo: navToolbar.contentView.topAnchor, constant: 2
-            ),
+            navigationStack.topAnchor.constraint(equalTo: navToolbar.topAnchor),
             navigationStack.leadingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12
+                equalTo: navToolbar.leadingAnchor, constant: 8
             ),
             navigationStack.trailingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
+                equalTo: navToolbar.trailingAnchor, constant: -8
             ),
-            navigationStack.heightAnchor.constraint(equalToConstant: 50),
-            navigationStack.bottomAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4
-            ),
+            navigationStack.bottomAnchor.constraint(equalTo: navToolbar.bottomAnchor),
 
             historyToast.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             blockedBanner.centerXAnchor.constraint(equalTo: view.centerXAnchor),

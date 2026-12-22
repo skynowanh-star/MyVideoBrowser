@@ -1,6 +1,7 @@
 package com.phuc.kinox
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -32,6 +33,11 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
         style = Paint.Style.STROKE
         strokeWidth = 1.2f * density
     }
+    private var blurBitmap: Bitmap? = null
+    var fastScrim: Boolean = false
+        set(v) { field = v; if (v) blurBitmap = null; invalidate() }
+    fun setBlurBitmap(b: Bitmap?) { if (!fastScrim) { blurBitmap = b; invalidate() } }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = 205 }
     private val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 0.5f * density
@@ -95,7 +101,13 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width == 0 || height == 0) return
-        canvas.drawPath(path, fillPaint)
+        val bmp = blurBitmap
+        if (bmp != null && !fastScrim) {
+            val save = canvas.save(); canvas.clipPath(path)
+            canvas.drawBitmap(bmp, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), bitmapPaint)
+            canvas.restoreToCount(save)
+        }
+        fillPaint.alpha = if (fastScrim) 235 else 150; canvas.drawPath(path, fillPaint)
         canvas.drawPath(path, sheenPaint)
         canvas.drawPath(path, rimPaint)
         val innerInset = 2.2f * density

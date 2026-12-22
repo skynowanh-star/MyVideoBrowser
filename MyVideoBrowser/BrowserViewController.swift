@@ -115,10 +115,17 @@ final class BrowserViewController: UIViewController {
     private var lastRate: Double = 1
     private var hasDetectedVideo = false
     private var isVideoPlaying = false {
-        didSet { updateGlassBackdropMode() }
+        didSet { barsController?.setVideoPlayingMode(isVideoPlaying) }
     }
+    private var barsController: FloatingBrowserBarsController?
     private var isTheaterActive = false
-    private var isNativePlayerPresented = false
+    private var isNativePlayerPresented = false {
+        didSet {
+            barsController?.setVideoPlayingMode(
+                isNativePlayerPresented || isVideoPlaying
+            )
+        }
+    }
     private var lastAutoOpenAt: Date?
     /// Stream hosts whose native playback already failed (e.g. -12642).
     /// Reopening one only toasts instead of flashing a black player or
@@ -334,6 +341,7 @@ final class BrowserViewController: UIViewController {
             newWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
             newWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor)
         ])
+        barsController?.attach(webView: newWebView)
         progressObservation = newWebView.observe(\.estimatedProgress, options: [.new]) { [weak self] webView, _ in
             DispatchQueue.main.async {
                 guard let self, webView === self.webView else { return }
@@ -522,25 +530,6 @@ final class BrowserViewController: UIViewController {
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
-    /// Live blur only while browsing normally. Video playback, Low
-    /// Power Mode, or serious/critical thermal pressure switches both
-    /// floating bars to the supplied low-power scrim.
-    private func updateGlassBackdropMode() {
-        let thermal = ProcessInfo.processInfo.thermalState
-        let constrained = isVideoPlaying
-            || ProcessInfo.processInfo.isLowPowerModeEnabled
-            || thermal == .serious
-            || thermal == .critical
-        let mode: GlassBackdropView.Mode = constrained
-            ? .lowPowerScrim : .liquidGlass
-        urlGlassBackdrop.mode = mode
-        navGlassBackdrop.mode = mode
-    }
-
-    @objc private func glassPowerStateChanged() {
-        updateGlassBackdropMode()
-    }
-
     private func setupGlassBrowserUI() {
         // Safari-style: transparent address container with one floating
         // glass pill; toolbar is edge-to-edge blur with a hairline.
@@ -573,19 +562,23 @@ final class BrowserViewController: UIViewController {
         addressContainer.addSubview(urlPill)
         urlGlassBackdrop.translatesAutoresizingMaskIntoConstraints = false
         urlPill.insertSubview(urlGlassBackdrop, at: 0)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(glassPowerStateChanged),
-            name: Notification.Name.NSProcessInfoPowerStateDidChange,
-            object: nil
+        let controller = FloatingBrowserBarsController(
+            hostView: view,
+            addressContainer: addressContainer,
+            bottomBar: navToolbar,
+            backdrops: [urlGlassBackdrop, navGlassBackdrop]
         )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(glassPowerStateChanged),
-            name: ProcessInfo.thermalStateDidChangeNotification,
-            object: nil
+        controller.actions = .init(
+            back: { [weak self] in self?.backTapped() },
+            forward: { [weak self] in self?.forwardTapped() },
+            home: { [weak self] in self?.homeTapped() },
+            tabs: { [weak self] in self?.tabsTapped() },
+            more: { [weak self] in self?.refreshUtilityMenu() },
+            pin: { [weak self] in self?.pinTapped() },
+            reload: { [weak self] in self?.reloadTapped() }
         )
-        updateGlassBackdropMode()
+        barsController = controller
+        controller.setVideoPlayingMode(isVideoPlaying)
 
         searchIcon.image = UIImage(
             systemName: "magnifyingglass",
@@ -635,7 +628,7 @@ final class BrowserViewController: UIViewController {
         progressView.trackTintColor = .clear
         progressView.isHidden = true
         progressView.translatesAutoresizingMaskIntoConstraints = false
-        addressContainer.addSubview(progressView)
+        urlPill.addSubview(progressView)
 
         configureBarButton(backButton, symbol: "chevron.left", action: #selector(backTapped))
         configureBarButton(forwardButton, symbol: "chevron.right", action: #selector(forwardTapped))
@@ -683,6 +676,11 @@ final class BrowserViewController: UIViewController {
         navigationStack.addArrangedSubview(tabsButton)
         navigationStack.addArrangedSubview(menuButton)
         navToolbar.addSubview(navigationStack)
+        barsController?.wireActions(
+            back: backButton, forward: forwardButton, home: homeButton,
+            tabs: tabsButton, more: menuButton,
+            pin: pinButton, reload: reloadButton
+        )
         setupBlockedBanner()
         setupSuggestionPanel()
     }
@@ -1093,6 +1091,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func showSpeedDial() {
+        barsController?.isAutoHideEnabled = false
         speedDialView.refresh()
         speedDialView.isHidden = false
         urlTextField.text = ""
@@ -1101,6 +1100,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func hideSpeedDial() {
+        barsController?.isAutoHideEnabled = !isTheaterActive
         speedDialView.isHidden = true
         updatePillButtons()
         updateFloatingButtonVisibility()
@@ -1109,8 +1109,10 @@ final class BrowserViewController: UIViewController {
     private func layoutViews() {
         // Static internal layout of both glass bars.
         NSLayoutConstraint.activate([
+            webContainer.topAnchor.constraint(equalTo: view.topAnchor),
             webContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             addressContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             addressContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -1171,9 +1173,13 @@ final class BrowserViewController: UIViewController {
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12
             ),
 
-            progressView.bottomAnchor.constraint(equalTo: addressContainer.bottomAnchor),
-            progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            progressView.bottomAnchor.constraint(equalTo: urlPill.bottomAnchor),
+            progressView.leadingAnchor.constraint(
+                equalTo: urlPill.leadingAnchor, constant: 18
+            ),
+            progressView.trailingAnchor.constraint(
+                equalTo: urlPill.trailingAnchor, constant: -18
+            ),
             progressView.heightAnchor.constraint(equalToConstant: 2),
 
             navigationStack.topAnchor.constraint(equalTo: navToolbar.topAnchor),
@@ -1218,8 +1224,6 @@ final class BrowserViewController: UIViewController {
         // address bar and nav toolbar; floating UI sits above the toolbar.
         topModeConstraints = [
             addressContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webContainer.topAnchor.constraint(equalTo: addressContainer.bottomAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: navToolbar.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             floatingPlayerButton.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
@@ -1234,14 +1238,12 @@ final class BrowserViewController: UIViewController {
         )
         keyboardConstraint.priority = .required
         let dockConstraint = addressContainer.bottomAnchor.constraint(
-            equalTo: navToolbar.topAnchor
+            equalTo: navToolbar.topAnchor, constant: -8
         )
         dockConstraint.priority = .defaultHigh
         bottomModeConstraints = [
             keyboardConstraint,
             dockConstraint,
-            webContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: addressContainer.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             floatingPlayerButton.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
@@ -1249,14 +1251,19 @@ final class BrowserViewController: UIViewController {
                 equalTo: addressContainer.topAnchor, constant: -8
             )
         ]
-        theaterConstraints = [
-            webContainer.topAnchor.constraint(equalTo: view.topAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ]
+        theaterConstraints = []
+        if let webView { barsController?.attach(webView: webView) }
         applyAddressBarPosition(AddressBarPosition.current, animated: false)
     }
 
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        barsController?.updateContentInsets()
+    }
+
     private func applyAddressBarPosition(_ position: AddressBarPosition, animated: Bool) {
+        barsController?.urlAtBottom = position == .bottom
+        barsController?.setBarsHidden(false, animated: false)
         NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
         switch position {
         case .top:
@@ -1271,6 +1278,7 @@ final class BrowserViewController: UIViewController {
         } else {
             view.layoutIfNeeded()
         }
+        barsController?.updateContentInsets()
     }
 
     // MARK: - Navigation
@@ -2160,6 +2168,8 @@ final class BrowserViewController: UIViewController {
             return
         }
         isTheaterActive = true
+        barsController?.isAutoHideEnabled = false
+        barsController?.setVideoPlayingMode(true)
         view.backgroundColor = .black
         addressContainer.isHidden = true
         navToolbar.isHidden = true
@@ -2195,6 +2205,8 @@ final class BrowserViewController: UIViewController {
         saveHistoryNow()
         didResumeCurrentSession = false
         isTheaterActive = false
+        barsController?.isAutoHideEnabled = speedDialView.isHidden
+        barsController?.setVideoPlayingMode(isVideoPlaying)
         view.backgroundColor = ThemeManager.background
         OrientationManager.force(.portrait, on: self)
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
@@ -2215,6 +2227,7 @@ final class BrowserViewController: UIViewController {
 
 extension BrowserViewController: UITextFieldDelegate {
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        barsController?.isAutoHideEnabled = false
         updatePillButtons()
         updateSuggestions()
         if AddressBarPosition.current == .bottom {
@@ -2223,6 +2236,8 @@ extension BrowserViewController: UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
+        barsController?.isAutoHideEnabled =
+            speedDialView.isHidden && !isTheaterActive
         suggestionPanel.isHidden = true
         updatePillButtons()
         UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 1 }

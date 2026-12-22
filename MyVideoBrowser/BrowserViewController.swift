@@ -1116,12 +1116,19 @@ final class BrowserViewController: UIViewController {
             self.cancelAutoPlayFromHistory()
             self.webView.load(URLRequest(url: Self.normalizedURL(from: url)))
         }
+        speedDialView.onTapSearch = { [weak self] in
+            guard let self else { return }
+            self.addressContainer.isHidden = false
+            self.updatePillButtons()
+            self.urlTextField.becomeFirstResponder()
+        }
         // Above the web view, below floating button / overlay / bars.
         view.insertSubview(speedDialView, aboveSubview: webContainer)
     }
 
     private func showSpeedDial() {
         barsController?.isAutoHideEnabled = false
+        addressContainer.isHidden = true
         speedDialView.refresh()
         speedDialView.isHidden = false
         urlTextField.text = ""
@@ -1132,6 +1139,9 @@ final class BrowserViewController: UIViewController {
     private func hideSpeedDial() {
         barsController?.isAutoHideEnabled = !isTheaterActive
         speedDialView.isHidden = true
+        if !isTheaterActive {
+            addressContainer.isHidden = false
+        }
         updatePillButtons()
         updateFloatingButtonVisibility()
     }
@@ -1229,10 +1239,10 @@ final class BrowserViewController: UIViewController {
             ),
             floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
 
-            speedDialView.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            speedDialView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             speedDialView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
             speedDialView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            speedDialView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
+            speedDialView.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -8),
 
             overlayView.topAnchor.constraint(equalTo: view.topAnchor),
             overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -2289,6 +2299,9 @@ extension BrowserViewController: UITextFieldDelegate {
     func textFieldDidEndEditing(_ textField: UITextField) {
         barsController?.isAutoHideEnabled =
             speedDialView.isHidden && !isTheaterActive
+        if !speedDialView.isHidden {
+            addressContainer.isHidden = true
+        }
         suggestionPanel.isHidden = true
         updatePillButtons()
         UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 1 }

@@ -7,6 +7,7 @@ final class SpeedDialView: UIView {
     var onSelectItem: ((SpeedDialItem) -> Void)?
     var onSelectHistory: ((WatchHistoryItem) -> Void)?
     var onSelectLastVisited: ((String) -> Void)?
+    var onTapSearch: (() -> Void)?
 
     private let gradientLayer = CAGradientLayer()
     private let scrollView = UIScrollView()
@@ -24,8 +25,8 @@ final class SpeedDialView: UIView {
 
     override init(frame: CGRect) {
         let layout = UICollectionViewFlowLayout()
-        layout.minimumInteritemSpacing = 12
-        layout.minimumLineSpacing = 14
+        layout.minimumInteritemSpacing = 14
+        layout.minimumLineSpacing = 20
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(frame: frame)
         layer.insertSublayer(gradientLayer, at: 0)
@@ -81,26 +82,26 @@ final class SpeedDialView: UIView {
         scrollView.addSubview(stack)
 
         titleLabel.text = "KinoX"
-        titleLabel.textColor = ThemeManager.primaryText
-        titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 36, weight: .bold)
         titleLabel.textAlignment = .center
-        titleLabel.attributedText = NSAttributedString(
-            string: "KinoX",
-            attributes: [
-                .font: UIFont.systemFont(ofSize: 28, weight: .bold),
-                .foregroundColor: ThemeManager.primaryText,
-                .kern: 0.5
-            ]
-        )
+        titleLabel.layer.shadowColor = UIColor.white.withAlphaComponent(0.25).cgColor
+        titleLabel.layer.shadowOpacity = 1
+        titleLabel.layer.shadowRadius = 10
+        titleLabel.layer.shadowOffset = .zero
         stack.addArrangedSubview(titleLabel)
 
-        subtitleLabel.text = "Trình duyệt xem phim không quảng cáo"
-        subtitleLabel.textColor = ThemeManager.secondaryText
-        subtitleLabel.font = .systemFont(ofSize: 12)
+        subtitleLabel.text = "Trình duyệt thông minh"
+        subtitleLabel.textColor = UIColor.white.withAlphaComponent(0.55)
+        subtitleLabel.font = .systemFont(ofSize: 14)
         subtitleLabel.textAlignment = .center
         stack.addArrangedSubview(subtitleLabel)
-        stack.setCustomSpacing(4, after: titleLabel)
-        stack.setCustomSpacing(26, after: subtitleLabel)
+        stack.setCustomSpacing(6, after: titleLabel)
+        stack.setCustomSpacing(24, after: subtitleLabel)
+
+        let searchPill = makeSearchPill()
+        stack.addArrangedSubview(searchPill)
+        stack.setCustomSpacing(28, after: searchPill)
 
         collectionView.backgroundColor = .clear
         collectionView.isScrollEnabled = false
@@ -141,7 +142,7 @@ final class SpeedDialView: UIView {
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             stack.topAnchor.constraint(
-                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 32
+                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 44
             ),
             stack.leadingAnchor.constraint(
                 equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 16
@@ -263,8 +264,78 @@ final class SpeedDialView: UIView {
 
     private func cellSize() -> CGSize {
         let width = max(bounds.width - 32, 240)
-        let side = floor((width - 36) / 4)
-        return CGSize(width: side, height: 58 + 20)
+        let side = floor((width - 42) / 4)
+        return CGSize(width: side, height: 60 + 5 + 15)
+    }
+
+    private func makeSearchPill() -> UIControl {
+        let pill = UIControl()
+        pill.backgroundColor = .clear
+        pill.layer.cornerRadius = 23
+        pill.layer.shadowColor = UIColor.black.cgColor
+        pill.layer.shadowOpacity = 0.24
+        pill.layer.shadowRadius = 12
+        pill.layer.shadowOffset = CGSize(width: 0, height: 5)
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.addTarget(self, action: #selector(searchPillTapped), for: .touchUpInside)
+
+        let glass = GlassBackdropView()
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(glass)
+
+        let searchIcon = UIImageView(image: UIImage(
+            systemName: "magnifyingglass",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        ))
+        searchIcon.tintColor = UIColor.white.withAlphaComponent(0.72)
+        searchIcon.contentMode = .scaleAspectFit
+        searchIcon.isUserInteractionEnabled = false
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(searchIcon)
+
+        let placeholder = UILabel()
+        placeholder.text = "Tìm kiếm hoặc nhập URL"
+        placeholder.textColor = UIColor.white.withAlphaComponent(0.6)
+        placeholder.font = .systemFont(ofSize: 15)
+        placeholder.isUserInteractionEnabled = false
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(placeholder)
+
+        let micIcon = UIImageView(image: UIImage(
+            systemName: "mic.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        ))
+        micIcon.tintColor = UIColor.white.withAlphaComponent(0.72)
+        micIcon.contentMode = .scaleAspectFit
+        micIcon.isUserInteractionEnabled = false
+        micIcon.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(micIcon)
+
+        NSLayoutConstraint.activate([
+            pill.heightAnchor.constraint(equalToConstant: 46),
+            glass.topAnchor.constraint(equalTo: pill.topAnchor),
+            glass.leadingAnchor.constraint(equalTo: pill.leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: pill.trailingAnchor),
+            glass.bottomAnchor.constraint(equalTo: pill.bottomAnchor),
+            searchIcon.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 16),
+            searchIcon.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+            searchIcon.widthAnchor.constraint(equalToConstant: 18),
+            searchIcon.heightAnchor.constraint(equalToConstant: 18),
+            placeholder.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
+            placeholder.trailingAnchor.constraint(
+                lessThanOrEqualTo: micIcon.leadingAnchor, constant: -10
+            ),
+            placeholder.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+            micIcon.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -16),
+            micIcon.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+            micIcon.widthAnchor.constraint(equalToConstant: 18),
+            micIcon.heightAnchor.constraint(equalToConstant: 18)
+        ])
+        return pill
+    }
+
+    @objc private func searchPillTapped() {
+        onTapSearch?()
     }
 
     private func updateCollectionHeight() {
@@ -273,7 +344,7 @@ final class SpeedDialView: UIView {
         let rows = Int(ceil(Double(count) / 4.0))
         let size = cellSize()
         collectionHeight?.constant = CGFloat(rows) * size.height
-            + CGFloat(max(rows - 1, 0)) * 14
+            + CGFloat(max(rows - 1, 0)) * 20
     }
 
     // MARK: - Continue watching
@@ -531,10 +602,14 @@ private final class SpeedDialCell: UICollectionViewCell {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        tile.backgroundColor = ThemeManager.cardSurface
+        tile.backgroundColor = UIColor.white.withAlphaComponent(0.08)
         tile.layer.cornerRadius = 16
-        tile.layer.borderWidth = 0.5
-        tile.layer.borderColor = ThemeManager.cardBorder.cgColor
+        tile.layer.borderWidth = 0.8
+        tile.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        tile.layer.shadowColor = UIColor.black.cgColor
+        tile.layer.shadowOpacity = 0.18
+        tile.layer.shadowRadius = 8
+        tile.layer.shadowOffset = CGSize(width: 0, height: 4)
         tile.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(tile)
         tile.layer.addSublayer(dashLayer)
@@ -566,8 +641,8 @@ private final class SpeedDialCell: UICollectionViewCell {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(imageView)
 
-        titleLabel.textColor = ThemeManager.primaryText
-        titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 12)
         titleLabel.textAlignment = .center
         titleLabel.numberOfLines = 1
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -577,8 +652,8 @@ private final class SpeedDialCell: UICollectionViewCell {
         NSLayoutConstraint.activate([
             tile.topAnchor.constraint(equalTo: contentView.topAnchor),
             tile.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            tile.widthAnchor.constraint(equalToConstant: 58),
-            tile.heightAnchor.constraint(equalToConstant: 58),
+            tile.widthAnchor.constraint(equalToConstant: 60),
+            tile.heightAnchor.constraint(equalToConstant: 60),
             letterLabel.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
             letterLabel.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
             plusImage.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
@@ -612,14 +687,14 @@ private final class SpeedDialCell: UICollectionViewCell {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        tile.layer.borderColor = ThemeManager.cardBorder.cgColor
+        tile.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
         setNeedsLayout()
     }
 
     func configure(item: SpeedDialItem, favicon: UIImage?) {
         representedURL = item.url
         dashLayer.isHidden = true
-        tile.layer.borderWidth = 0.5
+        tile.layer.borderWidth = 0.8
         plusImage.isHidden = true
         letterLabel.text = String(item.title.prefix(1)).uppercased()
         titleLabel.text = item.title

@@ -52,6 +52,8 @@ final class PlayerControlsView: UIView {
     private let closeButton = UIButton(type: .system)
     private let moreButton = UIButton(type: .system)
     private let rotateButton = UIButton(type: .system)
+    private let titleLabel = UILabel()
+    private var titleGlass: LiquidGlassView?
     private let pipButton = UIButton(type: .system)
     private let aspectRatioButton = UIButton(type: .system)
     private let rateButton = UIButton(type: .system)
@@ -68,7 +70,7 @@ final class PlayerControlsView: UIView {
     // Menu keeps a denser blur + dark tint so its rows stay
     // readable over subtitles; everything else is ultra-clear.
     private let sideMenuView = LiquidGlassView(
-        cornerRadius: 16,
+        cornerRadius: 18,
         blurAlpha: 0.68,
         tintColor: UIColor.black.withAlphaComponent(0.15)
     )
@@ -149,10 +151,16 @@ final class PlayerControlsView: UIView {
         super.layoutSubviews()
         // Narrow (portrait) screens: capsule keeps icons only.
         let hideTitles = bounds.width < 520
-        if capsuleTitlesHidden != hideTitles {
+        let isLandscape = bounds.width > bounds.height
+        titleGlass?.isHidden = bounds.width < 420
+            || (titleLabel.text?.isEmpty ?? true)
+        if capsuleTitlesHidden != hideTitles || isLandscape {
             capsuleTitlesHidden = hideTitles
             pipButton.setTitle(hideTitles ? nil : "Ghim", for: .normal)
-            rotateButton.setTitle(hideTitles ? nil : "Xoay", for: .normal)
+            rotateButton.setTitle(
+                (isLandscape || !hideTitles) ? "Xoay" : nil,
+                for: .normal
+            )
             aspectRatioButton.setTitle(hideTitles ? nil : "Tỷ lệ", for: .normal)
             // Portrait: icons only + tighter spacing so the pill
             // always fits between X and ⋯; landscape: full titles.
@@ -163,9 +171,9 @@ final class PlayerControlsView: UIView {
     // MARK: - Public API
 
     func setTitle(_ title: String?) {
-        // v3.0 top bar is X | capsule | ⋯ with no title slot; keep the
-        // API so owners do not change.
-        _ = title
+        titleLabel.text = title
+        titleGlass?.isHidden = bounds.width < 420
+            || (title?.isEmpty ?? true)
     }
 
     func setPiPButtonVisible(_ visible: Bool) {
@@ -336,9 +344,11 @@ final class PlayerControlsView: UIView {
     private func makeGlassCircle(
         diameter: CGFloat,
         button: UIButton,
-        blurAlpha: CGFloat = 0.30
+        blurAlpha: CGFloat = 0.30,
+        highlightedRim: Bool = false
     ) -> LiquidGlassView {
         let glass = makeGlassView(cornerRadius: diameter / 2, blurAlpha: blurAlpha)
+        glass.isRimHighlighted = highlightedRim
         button.translatesAutoresizingMaskIntoConstraints = false
         glass.contentView.addSubview(button)
         NSLayoutConstraint.activate([
@@ -410,13 +420,30 @@ final class PlayerControlsView: UIView {
         self.capsuleStack = capsuleStack
         topCapsule.contentView.addSubview(capsuleStack)
 
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .white
+        titleLabel.numberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.applyGlassContentShadow()
+        let titleGlass = makeGlassView(cornerRadius: 20)
+        titleGlass.isHidden = true
+        titleGlass.contentView.addSubview(titleLabel)
+        self.titleGlass = titleGlass
+
         topBar.addSubview(closeGlass)
+        topBar.addSubview(titleGlass)
         topBar.addSubview(topCapsule)
         topBar.addSubview(moreGlass)
 
         // Side menu card
         sideMenuView.isHidden = true
         sideMenuView.alpha = 0
+        sideMenuView.layer.borderWidth = 0.8
+        sideMenuView.layer.borderColor =
+            UIColor.white.withAlphaComponent(0.28).cgColor
         sideMenuView.translatesAutoresizingMaskIntoConstraints = false
         configureMenuButton(lockMenuButton, symbol: "lock.fill", action: #selector(lockTapped))
         configureMenuButton(sleepMenuButton, symbol: "moon.zzz.fill", action: #selector(sleepTapped(_:)))
@@ -444,9 +471,9 @@ final class PlayerControlsView: UIView {
         centerControlsStack.alignment = .center
         centerControlsStack.spacing = 28
         centerControlsStack.translatesAutoresizingMaskIntoConstraints = false
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerBackButton, blurAlpha: 0.25))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 64, button: centerPlayPauseButton, blurAlpha: 0.25))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerForwardButton, blurAlpha: 0.25))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerBackButton, blurAlpha: 0.25, highlightedRim: true))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 64, button: centerPlayPauseButton, blurAlpha: 0.25, highlightedRim: true))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerForwardButton, blurAlpha: 0.25, highlightedRim: true))
 
         // Bottom: AirPlay glass | seek capsule | loop glass
         routePickerView.tintColor = .white
@@ -469,10 +496,12 @@ final class PlayerControlsView: UIView {
         timeSlider.minimumValue = 0
         timeSlider.maximumValue = 0.01
         timeSlider.value = 0
-        timeSlider.minimumTrackTintColor = .white
+        timeSlider.minimumTrackTintColor = UIColor(
+            red: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1
+        )
         timeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
-        timeSlider.setThumbImage(Self.transparentThumbImage(), for: .normal)
-        timeSlider.setThumbImage(Self.transparentThumbImage(), for: .highlighted)
+        timeSlider.setThumbImage(Self.seekThumbImage(), for: .normal)
+        timeSlider.setThumbImage(Self.seekThumbImage(), for: .highlighted)
         timeSlider.translatesAutoresizingMaskIntoConstraints = false
         timeSlider.applyGlassContentShadow()
         timeSlider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
@@ -601,6 +630,21 @@ final class PlayerControlsView: UIView {
 
             closeGlass.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
             closeGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            titleGlass.leadingAnchor.constraint(equalTo: closeGlass.trailingAnchor, constant: 8),
+            titleGlass.trailingAnchor.constraint(
+                lessThanOrEqualTo: topCapsule.leadingAnchor, constant: -8
+            ),
+            titleGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            titleGlass.heightAnchor.constraint(equalToConstant: 40),
+            titleLabel.leadingAnchor.constraint(
+                equalTo: titleGlass.contentView.leadingAnchor, constant: 14
+            ),
+            titleLabel.trailingAnchor.constraint(
+                equalTo: titleGlass.contentView.trailingAnchor, constant: -14
+            ),
+            titleLabel.centerYAnchor.constraint(
+                equalTo: titleGlass.contentView.centerYAnchor
+            ),
             moreGlass.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
             moreGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
@@ -617,10 +661,10 @@ final class PlayerControlsView: UIView {
             sideMenuView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
             sideMenuView.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             sideMenuView.widthAnchor.constraint(equalToConstant: 248),
-            menuStack.topAnchor.constraint(equalTo: sideMenuView.contentView.topAnchor, constant: 8),
-            menuStack.bottomAnchor.constraint(equalTo: sideMenuView.contentView.bottomAnchor, constant: -8),
-            menuStack.leadingAnchor.constraint(equalTo: sideMenuView.contentView.leadingAnchor, constant: 8),
-            menuStack.trailingAnchor.constraint(equalTo: sideMenuView.contentView.trailingAnchor, constant: -8),
+            menuStack.topAnchor.constraint(equalTo: sideMenuView.contentView.topAnchor, constant: 12),
+            menuStack.bottomAnchor.constraint(equalTo: sideMenuView.contentView.bottomAnchor, constant: -12),
+            menuStack.leadingAnchor.constraint(equalTo: sideMenuView.contentView.leadingAnchor, constant: 12),
+            menuStack.trailingAnchor.constraint(equalTo: sideMenuView.contentView.trailingAnchor, constant: -12),
             lockMenuButton.heightAnchor.constraint(equalToConstant: 44),
             sleepMenuButton.heightAnchor.constraint(equalToConstant: 44),
             rateMenuButton.heightAnchor.constraint(equalToConstant: 44),
@@ -1323,12 +1367,21 @@ final class PlayerControlsView: UIView {
 
     // MARK: - Formatting
 
-    /// Invisible thumb with a generous touch area: the seek bar reads as
-    /// a plain rounded progress track, no round knob.
-    private static func transparentThumbImage() -> UIImage? {
-        let size = CGSize(width: 28, height: 28)
+    /// White 12pt seek thumb with a soft shadow; the transparent
+    /// padding keeps the shadow from being clipped.
+    private static func seekThumbImage() -> UIImage? {
+        let size = CGSize(width: 20, height: 20)
         let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { _ in }
+        return renderer.image { context in
+            let rect = CGRect(x: 4, y: 4, width: 12, height: 12)
+            context.cgContext.setShadow(
+                offset: CGSize(width: 0, height: 1),
+                blur: 3,
+                color: UIColor.black.withAlphaComponent(0.45).cgColor
+            )
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: rect).fill()
+        }
     }
 
     private static func formatTime(_ seconds: Double) -> String {
@@ -1374,7 +1427,7 @@ extension PlayerControlsView: UIGestureRecognizerDelegate {
     }
 }
 
-/// Seek slider with a 6pt rounded track and no visible thumb.
+/// Seek slider with a 6pt rounded track and a white 12pt thumb.
 private final class SeekSlider: UISlider {
     override func trackRect(forBounds bounds: CGRect) -> CGRect {
         var rect = super.trackRect(forBounds: bounds)

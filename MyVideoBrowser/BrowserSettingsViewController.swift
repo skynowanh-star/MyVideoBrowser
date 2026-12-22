@@ -57,6 +57,7 @@ final class BrowserSettingsViewController: UIViewController {
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .close, target: self, action: #selector(closeTapped)
         )
+        configureNavigationBarAppearance()
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollView)
@@ -93,7 +94,20 @@ final class BrowserSettingsViewController: UIViewController {
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         view.backgroundColor = ThemeManager.background
+        configureNavigationBarAppearance()
         refreshCardBorders(in: view)
+    }
+
+    private func configureNavigationBarAppearance() {
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = ThemeManager.background
+        appearance.titleTextAttributes = [
+            .foregroundColor: ThemeManager.primaryText
+        ]
+        navigationController?.navigationBar.standardAppearance = appearance
+        navigationController?.navigationBar.scrollEdgeAppearance = appearance
+        navigationController?.navigationBar.compactAppearance = appearance
     }
 
     private func refreshCardBorders(in root: UIView) {
@@ -113,7 +127,7 @@ final class BrowserSettingsViewController: UIViewController {
         forceDarkSwitch.onTintColor = ThemeManager.accent
         forceDarkSwitch.addTarget(self, action: #selector(forceDarkChanged), for: .valueChanged)
         addCard(title: "GIAO DIỆN", rows: [
-            makeRow(
+            makeStackedRow(
                 icon: "paintbrush.fill",
                 color: ThemeManager.accent,
                 label: "Chế độ hiển thị",
@@ -211,7 +225,7 @@ final class BrowserSettingsViewController: UIViewController {
         manualStack.addArrangedSubview(saveManualButton)
 
         var rows: [UIView] = [
-            makeRow(
+            makeStackedRow(
                 icon: "shield.lefthalf.filled",
                 color: UIColor(red: 245 / 255, green: 158 / 255, blue: 11 / 255, alpha: 1),
                 label: "Chế độ",
@@ -372,6 +386,35 @@ final class BrowserSettingsViewController: UIViewController {
         control: UIView?
     ) -> UIView {
         makeRowContent(icon: icon, color: color, labelView: rowLabel(label), control: control)
+    }
+
+    private func makeStackedRow(
+        icon: String,
+        color: UIColor,
+        label: String,
+        control: UIView
+    ) -> UIView {
+        let container = UIView()
+        let headerRow = makeRowContent(
+            icon: icon,
+            color: color,
+            labelView: rowLabel(label),
+            control: nil
+        )
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        control.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(headerRow)
+        container.addSubview(control)
+        NSLayoutConstraint.activate([
+            headerRow.topAnchor.constraint(equalTo: container.topAnchor),
+            headerRow.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            headerRow.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            control.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 4),
+            control.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            control.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            control.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12)
+        ])
+        return container
     }
 
     private func makeRowContent(

@@ -63,6 +63,9 @@ final class NativePlayerViewController: UIViewController {
     private var didRestoreFromPiP = false
     private var timeObserver: Any?
     private var didSeekToStartTime = false
+    private var pendingSeekTarget: Double?
+    private var seekDebounceWorkItem: DispatchWorkItem?
+    private static let fastSeekTolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
 
     private let controlsView = PlayerControlsView()
     private let statusLabel = UILabel()
@@ -218,6 +221,10 @@ final class NativePlayerViewController: UIViewController {
                 self.statusLabel.text =
                     "  Nguồn bị chặn (HTTP \(status)), đang thử lại…  "
                 self.statusLabel.isHidden = false
+                if (status == 401 || status == 403), !self.layerReady,
+                   self.retryStage < 2, let item = self.player?.currentItem {
+                    self.handleItemFailure(item)
+                }
             }
         }
         resourceLoader?.invalidate()
@@ -330,6 +337,7 @@ final class NativePlayerViewController: UIViewController {
                     guard let self, !self.isClosing else { return }
                     self.player.playImmediately(atRate: self.desiredRate)
                     self.updatePlayPauseButton()
+                    self.syncNowPlaying()
                     self.scheduleNoFrameFallback()
                 }
             }
@@ -340,6 +348,8 @@ final class NativePlayerViewController: UIViewController {
     /// the player never leaves a black frame. A fresh VC/asset/item/
     /// player is built on every open; nothing here is reused.
     private func teardownPlayer() {
+        seekDebounceWorkItem?.cancel(); seekDebounceWorkItem = nil
+        pendingSeekTarget = nil
         pipPossibleObserver?.invalidate(); pipPossibleObserver = nil
         noFrameWorkItem?.cancel(); noFrameWorkItem = nil
         readyForDisplayObservation?.invalidate(); readyForDisplayObservation = nil
@@ -589,9 +599,16 @@ final class NativePlayerViewController: UIViewController {
         if player.rate != 0 {
             saveHistoryThrottled(current: currentSeconds, duration: duration)
         }
+    }
+
+    private func syncNowPlaying() {
+        guard let player else { return }
+        let current = player.currentTime().seconds
+        let durationSeconds = player.currentItem?.duration.seconds ?? 0
+        let duration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
         NowPlayingManager.shared.update(
             title: playerTitle,
-            currentTime: currentSeconds.isFinite ? max(0, currentSeconds) : 0,
+            currentTime: current.isFinite ? max(0, current) : 0,
             duration: duration,
             isPlaying: player.rate != 0,
             rate: Double(player.rate)
@@ -607,12 +624,14 @@ final class NativePlayerViewController: UIViewController {
             self.player.play()
             self.player.rate = self.desiredRate
             self.updatePlayPauseButton()
+            self.syncNowPlaying()
         }
         manager.onPause = { [weak self] in
             guard let self, !self.isClosing else { return }
             self.player.pause()
             self.saveHistoryNow()
             self.updatePlayPauseButton()
+            self.syncNowPlaying()
         }
         manager.onTogglePlayPause = { [weak self] in
             guard let self, !self.isClosing else { return }
@@ -627,7 +646,9 @@ final class NativePlayerViewController: UIViewController {
         manager.onSeek = { [weak self] seconds in
             guard let self, !self.isClosing else { return }
             let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-            self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            self.player.seek(to: target, toleranceBefore: Self.fastSeekTolerance, toleranceAfter: Self.fastSeekTolerance) { [weak self] _ in
+                DispatchQueue.main.async { self?.syncNowPlaying() }
+            }
         }
     }
 
@@ -640,21 +661,32 @@ final class NativePlayerViewController: UIViewController {
             saveHistoryNow()
         }
         updatePlayPauseButton()
+        syncNowPlaying()
     }
 
     private func seekBy(_ seconds: Double) {
-        let current = player.currentTime().seconds
-        guard current.isFinite else { return }
+        let base = pendingSeekTarget ?? player.currentTime().seconds
+        guard base.isFinite else { return }
         let duration = player.currentItem?.duration.seconds ?? 0
-        var target = max(0, current + seconds)
+        var target = max(0, base + seconds)
         if duration.isFinite, duration > 0 {
             target = min(target, duration)
         }
-        player.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
-        )
+        pendingSeekTarget = target
+        seekDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosing, let finalTarget = self.pendingSeekTarget else { return }
+            self.pendingSeekTarget = nil
+            self.player.seek(
+                to: CMTime(seconds: finalTarget, preferredTimescale: 600),
+                toleranceBefore: Self.fastSeekTolerance,
+                toleranceAfter: Self.fastSeekTolerance
+            ) { [weak self] _ in
+                DispatchQueue.main.async { self?.syncNowPlaying() }
+            }
+        }
+        seekDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     // MARK: - Download
@@ -709,8 +741,12 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
     }
 
     func playerControls(_ controls: PlayerControlsView, didSeekTo seconds: Double) {
+        pendingSeekTarget = nil
+        seekDebounceWorkItem?.cancel()
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: target, toleranceBefore: Self.fastSeekTolerance, toleranceAfter: Self.fastSeekTolerance) { [weak self] _ in
+            DispatchQueue.main.async { self?.syncNowPlaying() }
+        }
     }
 
     func playerControls(_ controls: PlayerControlsView, didSeekBy seconds: Double) {
@@ -725,6 +761,7 @@ extension NativePlayerViewController: PlayerControlsViewDelegate {
         if player.rate != 0 {
             player.rate = desiredRate
         }
+        syncNowPlaying()
     }
 
     func playerControls(_ controls: PlayerControlsView, didSetTemporaryRate rate: Double) {

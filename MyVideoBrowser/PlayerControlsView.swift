@@ -1252,11 +1252,15 @@ final class PlayerControlsView: UIView {
             panGesture?.isEnabled = false
             setSideMenuOpen(false, animated: true)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            delegate?.playerControls(self, didSetTemporaryRate: Double(PlayerPreferences.shared.longPressSpeed))
+            let speed = Double(PlayerPreferences.shared.longPressSpeed)
+            showHUD("⏩ \(Self.formatRate(speed))", duration: 60)
+            delegate?.playerControls(self, didSetTemporaryRate: speed)
         case .ended, .cancelled, .failed:
             guard isBoosting else { return }
             isBoosting = false
             panGesture?.isEnabled = true
+            hudHideWorkItem?.cancel()
+            UIView.animate(withDuration: 0.15) { self.hudLabel.alpha = 0 }
             delegate?.playerControls(self, didSetTemporaryRate: rateBeforeBoost)
         default:
             break

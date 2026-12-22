@@ -17,6 +17,7 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     private let sessionId: UInt64
     private let onHTTPError: (Int, String) -> Void
     private var invalidated = false
+    private let lock = NSLock()
     private var contexts: [ObjectIdentifier: Context] = [:]
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -24,8 +25,10 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         config.timeoutIntervalForResource = 3600
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
         return URLSession(configuration: config, delegate: self,
-                          delegateQueue: OperationQueue())
+                          delegateQueue: queue)
     }()
 
     private final class Context {
@@ -49,8 +52,12 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     func invalidate() {
+        lock.lock()
         invalidated = true
-        for context in contexts.values {
+        let all = Array(contexts.values)
+        contexts.removeAll()
+        lock.unlock()
+        for context in all {
             context.task?.cancel()
             if !context.finished {
                 context.finished = true
@@ -59,7 +66,6 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
                                   code: NSURLErrorCancelled))
             }
         }
-        contexts.removeAll()
         session.invalidateAndCancel()
     }
 
@@ -91,7 +97,10 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         _ resourceLoader: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
-        guard !invalidated,
+        lock.lock()
+        let isInvalidated = invalidated
+        lock.unlock()
+        guard !isInvalidated,
               let customURL = loadingRequest.request.url,
               let url = Self.originalURL(for: customURL) else {
             return false
@@ -115,7 +124,9 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         }
         let context = Context(loadingRequest)
         context.isPlaylist = url.path.lowercased().hasSuffix(".m3u8")
+        lock.lock()
         contexts[ObjectIdentifier(loadingRequest)] = context
+        lock.unlock()
         let task = session.dataTask(with: request)
         context.task = task
         task.resume()
@@ -127,20 +138,29 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
         let key = ObjectIdentifier(loadingRequest)
-        contexts[key]?.task?.cancel()
-        contexts[key]?.finished = true
-        contexts.removeValue(forKey: key)
+        lock.lock()
+        let context = contexts.removeValue(forKey: key)
+        lock.unlock()
+        context?.task?.cancel()
+        context?.finished = true
     }
 
     private func context(for task: URLSessionTask) -> Context? {
-        contexts.values.first { $0.task === task }
+        lock.lock()
+        defer { lock.unlock() }
+        return contexts.values.first { $0.task === task }
     }
 
     private func fail(_ context: Context, error: Error) {
-        guard !context.finished else { return }
+        lock.lock()
+        guard !context.finished else {
+            lock.unlock()
+            return
+        }
         context.finished = true
         contexts.removeValue(
             forKey: ObjectIdentifier(context.loadingRequest))
+        lock.unlock()
         context.loadingRequest.finishLoading(with: error)
     }
 
@@ -248,9 +268,11 @@ extension StreamResourceLoader: URLSessionDataDelegate {
                                    playlistLength: Int64(data.count))
             context.loadingRequest.dataRequest?.respond(with: data)
         }
+        lock.lock()
         context.finished = true
         contexts.removeValue(
             forKey: ObjectIdentifier(context.loadingRequest))
+        lock.unlock()
         context.loadingRequest.finishLoading()
     }
 

@@ -1112,7 +1112,11 @@ enum VideoBridgeScript {
       }
       window.addEventListener('scroll', schedule, { passive: true, capture: true });
       window.addEventListener('resize', schedule, { passive: true });
-      new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+      let mutTimer = null;
+      new MutationObserver(() => {
+        if (mutTimer) return;
+        mutTimer = setTimeout(() => { mutTimer = null; schedule(); }, 250);
+      }).observe(document.documentElement, { childList: true, subtree: true });
       setInterval(update, 2000);
       update();
     })();

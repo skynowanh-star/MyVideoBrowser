@@ -39,6 +39,9 @@ object Prefs {
     var forceDarkWeb: Boolean get() = sp.getBoolean("pref_force_dark_web", false); set(v) = sp.edit().putBoolean("pref_force_dark_web", v).apply()
     var desktopSite: Boolean get() = sp.getBoolean("pref_desktop_site", false); set(v) = sp.edit().putBoolean("pref_desktop_site", v).apply()
     var appLock: Boolean get() = sp.getBoolean("pref_app_lock_biometric", false); set(v) = sp.edit().putBoolean("pref_app_lock_biometric", v).apply()
+    var adBlockWhitelist: Set<String>
+        get() = sp.getStringSet("pref_adblock_whitelist_domains", emptySet()) ?: emptySet()
+        set(v) = sp.edit().putStringSet("pref_adblock_whitelist_domains", v).apply()
 }
 
 object Theme {
@@ -86,9 +89,20 @@ object AdBlockManager {
         val host = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
         return cleanDomains.any { host == it || host.endsWith(".$it") }
     }
+    fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
+    fun isWhitelisted(url: String?): Boolean {
+        val host = hostOf(url); if (host.isBlank()) return false
+        return Prefs.adBlockWhitelist.any { host == it || host.endsWith(".$it") }
+    }
+    fun setWhitelisted(url: String?, off: Boolean) {
+        val host = hostOf(url); if (host.isBlank()) return
+        val next = Prefs.adBlockWhitelist.toMutableSet()
+        if (off) next.add(host) else next.remove(host)
+        Prefs.adBlockWhitelist = next
+    }
     fun isAdUrl(url: String?): Boolean = shouldBlock(url)
     fun shouldBlock(url: String?): Boolean {
-        if (!Prefs.adBlock || url.isNullOrBlank()) return false
+        if (!Prefs.adBlock || url.isNullOrBlank() || isWhitelisted(url)) return false
         val lower = url.lowercase()
         val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
         if (domains.any { host == it || host.endsWith(".$it") }) return true

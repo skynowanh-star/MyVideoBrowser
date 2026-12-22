@@ -49,6 +49,10 @@ class PlayerActivity : AppCompatActivity() {
     private var selectedRate = 1f
     private var sleepHandler = Handler(Looper.getMainLooper()); private var sleepRunnable: Runnable? = null
     private var lastSave = 0L
+    private var sessionId = 0L
+    private var retriedNoOrigin = false
+    private var firstFrame = false
+    private lateinit var baseHeaders: MutableMap<String, String>
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -69,7 +73,12 @@ class PlayerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState); Prefs.init(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        val stream = intent.getStringExtra("stream") ?: run { finish(); return }
+        val stream = intent.getStringExtra("stream")?.takeIf { it.isNotBlank() && !it.startsWith("blob:") }
+            ?: run {
+                Toast.makeText(this, "Nguồn này chỉ phát được trên web", Toast.LENGTH_LONG).show()
+                finish(); return
+            }
+        sessionId = intent.getLongExtra("sessionId", System.currentTimeMillis())
         streamUrl = stream; offline = intent.getBooleanExtra("offline", false)
         if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         pageUrl = intent.getStringExtra("pageUrl") ?: stream; pageTitle = intent.getStringExtra("title") ?: ""
@@ -97,6 +106,7 @@ class PlayerActivity : AppCompatActivity() {
                 parsed?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) headers[k] = v }
             }
         }
+        baseHeaders = headers
         val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
             .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
@@ -122,9 +132,13 @@ class PlayerActivity : AppCompatActivity() {
         registerPlaybackControl()
         player.setMediaItem(item); player.prepare()
         player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                firstFrame = true; playerReady = true; fallbackJob?.cancel()
+                android.util.Log.d("KinoX", "first frame session=$sessionId")
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
-                    playerReady = true; fallbackJob?.cancel()
+                    playerReady = true; if (firstFrame) fallbackJob?.cancel()
                     if (startAt >= 10 && !seekApplied) {
                         seekApplied = true
                         player.seekTo((startAt * 1000).toLong()); showBanner(startAt)
@@ -132,12 +146,26 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
             }
-            override fun onPlayerError(error: PlaybackException) { triggerTheaterFallback() }
+            override fun onPlayerError(error: PlaybackException) {
+                android.util.Log.e("KinoX",
+                    "ExoPlayer error session=$sessionId code=${error.errorCode} ${error.errorCodeName}", error)
+                if (!retriedNoOrigin && !offline &&
+                    baseHeaders.keys.any { it.equals("Origin", true) }) {
+                    retriedNoOrigin = true
+                    Toast.makeText(this@PlayerActivity,
+                        "Lỗi phát (${error.errorCodeName}), đang thử lại…", Toast.LENGTH_SHORT).show()
+                    retryWithoutOrigin(stream)
+                } else {
+                    Toast.makeText(this@PlayerActivity,
+                        "Không phát được (${error.errorCodeName}), chuyển Theater", Toast.LENGTH_SHORT).show()
+                    triggerTheaterFallback()
+                }
+            }
         })
         player.playWhenReady = true
         fallbackJob = lifecycleScope.launch {
             delay(5000)
-            if (!playerReady || player.duration <= 0) triggerTheaterFallback()
+            if (!firstFrame || player.duration <= 0) triggerTheaterFallback()
         }
 
         hud = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f; setPadding(28, 14, 28, 14)
@@ -152,7 +180,7 @@ class PlayerActivity : AppCompatActivity() {
         // Lớp phủ kính mờ dùng chung Theater: vector trắng, scrim, center controls.
         overlay = TheaterOverlayView(this).apply {
             longPressRate = Prefs.longPressSpeed
-            onExit = { saveHistory(); finish() }
+            onExit = { closePlayer() }
             onTogglePlay = {
                 if (player.isPlaying) { player.pause(); saveHistory() } else player.play()
             }
@@ -234,6 +262,35 @@ class PlayerActivity : AppCompatActivity() {
         handler.post(ticker)
     }
 
+    private fun retryWithoutOrigin(stream: String) {
+        val mySession = sessionId
+        val headers = baseHeaders.filterKeys { !it.equals("Origin", true) }.toMutableMap()
+        val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: ""
+        val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
+            .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
+        val item = MediaItem.Builder().setUri(Uri.parse(stream)).apply {
+            if (stream.contains(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8)
+            setMediaMetadata(MediaMetadata.Builder().setTitle(pageTitle).build())
+        }.build()
+        val pos = if (::player.isInitialized) player.currentPosition else (startAtSec * 1000).toLong()
+        player.setMediaSource(
+            DefaultMediaSourceFactory(this).setDataSourceFactory(httpFactory).createMediaSource(item))
+        player.prepare(); if (pos > 0) player.seekTo(pos); player.playWhenReady = true
+        fallbackJob?.cancel()
+        fallbackJob = lifecycleScope.launch {
+            delay(6000)
+            if (mySession == sessionId && !firstFrame) triggerTheaterFallback()
+        }
+    }
+    private fun closePlayer() {
+        sessionId++ // vô hiệu callback phiên này
+        saveHistory()
+        if (::player.isInitialized && !playerReleased) {
+            runCatching { player.stop() }
+        }
+        finish()
+    }
     private fun originOf(url: String): String = try { val u = Uri.parse(url); "${u.scheme}://${u.host}" } catch (e: Exception) { "" }
     private fun glassBg(r: Float) = android.graphics.drawable.GradientDrawable().apply {
         cornerRadius = r; setColor(Color.argb(90, 20, 24, 34)); setStroke(1, Color.argb(60, 255, 255, 255)) }

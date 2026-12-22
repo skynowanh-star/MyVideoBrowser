@@ -143,24 +143,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    /** Kính nổi: API31+ RenderEffect blur nhẹ trên lớp nền riêng (không blur chữ/icon,
-     *  không đè surface video); API<=30 nền tối bán trong suốt + viền + bóng. */
-    private fun applyFloatingGlass(view: View, radiusDp: Int) {
-        view.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            if (Theme.dark(this)) intArrayOf(Color.argb(238, 38, 46, 64), Color.argb(242, 13, 17, 26))
-            else intArrayOf(Color.argb(225, 255, 255, 255), Color.argb(215, 238, 242, 247))).apply {
-            cornerRadius = dp(radiusDp).toFloat()
-            setStroke((1.2f * resources.displayMetrics.density).toInt().coerceAtLeast(1),
-                if (Theme.dark(this@MainActivity)) Color.argb(110, 255, 255, 255) else Color.argb(70, 15, 23, 42))
-        }
-        view.elevation = dp(10).toFloat()
-    }
-    /** Lớp nền kính riêng. KHÔNG RenderEffect blur lên chính view nền:
-     *  blur tự thân làm pill mờ/cắt mép (ảnh emulator v1.0), không blur được nội dung phía sau.
-     *  Kính = nền bán trong suốt đậm + viền sáng + bóng, chữ/icon lớp trên sắc nét. */
-    private fun glassBackdrop(radiusDp: Int): View = View(this).apply {
-        applyFloatingGlass(this, radiusDp)
-    }
+    /** Kính lỏng xuyên thấu theo mẫu: nền trong suốt + sheen chéo + viền
+     *  gradient 1.2dp/viền mảnh 0.5dp + bóng (GlassBackdropView).
+     *  Không RenderEffect blur tự thân (cắt/mờ mép pill, không blur được nền sau). */
+    private fun glassBackdrop(radiusDp: Int): View = GlassBackdropView(this, Theme.dark(this))
     private fun onPageScroll(dy: Int) {
         if (theater || customView != null || ::urlField.isInitialized && urlField.hasFocus()) return
         // Home KHÔNG auto-hide: cuộn/layout Home từng kích hoạt ẩn thanh ngay khi mở app

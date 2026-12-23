@@ -65,9 +65,9 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
         fillPaint.shader = LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             if (dark) intArrayOf(
-                Color.argb(96, 210, 225, 245),
-                Color.argb(72, 120, 145, 185),
-                Color.argb(104, 28, 38, 58)
+                Color.argb(68, 42, 52, 74),
+                Color.argb(56, 22, 28, 42),
+                Color.argb(82, 14, 18, 28)
             ) else intArrayOf(
                 Color.argb(112, 255, 255, 255),
                 Color.argb(84, 235, 242, 250),
@@ -79,19 +79,19 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
         sheenPaint.shader = LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             intArrayOf(
-                Color.argb(74, 255, 255, 255),
+                Color.argb(42, 255, 255, 255),
                 Color.argb(18, 255, 255, 255),
                 Color.TRANSPARENT,
-                Color.argb(36, 255, 255, 255)
+                Color.argb(24, 255, 255, 255)
             ),
             floatArrayOf(0f, 0.32f, 0.62f, 1f), Shader.TileMode.CLAMP
         )
         rimPaint.shader = LinearGradient(
             0f, 0f, 0f, h.toFloat(),
             intArrayOf(
-                Color.argb(235, 255, 255, 255),
-                Color.argb(90, 255, 255, 255),
-                Color.argb(170, 255, 255, 255)
+                Color.argb(210, 255, 255, 255),
+                Color.argb(65, 255, 255, 255),
+                Color.argb(140, 255, 255, 255)
             ),
             floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
         )

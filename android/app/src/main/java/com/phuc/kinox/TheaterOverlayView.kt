@@ -15,6 +15,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -124,7 +125,13 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private val returnBtn: ImageButton
     private val menuScrim: View
     private val menuPanel: LinearLayout
-    private val capsuleLabels = mutableListOf<TextView>()
+    private lateinit var menuScroll: ScrollView
+    private val titleLabel = TextView(context).apply {
+        setTextColor(Color.WHITE); textSize = 15f; maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        visibility = View.GONE
+    }
     private lateinit var speedTopLabel: TextView
     private lateinit var replayNum: TextView
     private lateinit var forwardNum: TextView
@@ -154,31 +161,26 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         }
         addView(bottomScrim, LayoutParams(-1, dp(120), Gravity.BOTTOM))
 
-        // ---- Top bar: X | capsule Ghim/Xoay/Tỷ lệ/Tốc độ | ... ----
+        // ---- Top bar: 1 thanh kính dài X | title | PiP/Xoay/Tỷ lệ/... ----
         topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), 0)
-        }
-        topBar.addView(circleBtn(R.drawable.ic_player_close, 42, 22, "Thoát") { onExit() },
-            LinearLayout.LayoutParams(dp(42), dp(42)))
-        val capsule = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
             setBackgroundResource(R.drawable.bg_glass_pill)
             setPadding(dp(6), 0, dp(6), 0)
         }
-        capsule.addView(capsuleItem(R.drawable.ic_player_pip, "Ghim") { onPip() },
-            LinearLayout.LayoutParams(0, -1, 1f))
-        capsule.addView(capsuleItem(R.drawable.ic_player_rotate, "Xoay") { onRotate() },
-            LinearLayout.LayoutParams(0, -1, 1f))
-        capsule.addView(capsuleItem(R.drawable.ic_player_aspect, "Tỷ lệ") { toggleAspect() },
-            LinearLayout.LayoutParams(0, -1, 1f))
-        val speedItem = capsuleItem(R.drawable.ic_player_speed, "1x", keepLabel = true) { cycleRate() }
-        capsule.addView(speedItem, LinearLayout.LayoutParams(0, -1, 1f))
-        topBar.addView(capsule, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
-            leftMargin = dp(10); rightMargin = dp(10) })
-        topBar.addView(circleBtn(R.drawable.ic_player_more, 42, 22, "Menu") { toggleMenu() },
-            LinearLayout.LayoutParams(dp(42), dp(42)))
-        addView(topBar, LayoutParams(-1, -2, Gravity.TOP))
+        topBar.addView(circleBtn(R.drawable.ic_player_close, 36, 18, "Thoát") { onExit() },
+            LinearLayout.LayoutParams(dp(36), dp(36)))
+        topBar.addView(titleLabel, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            leftMargin = dp(10); rightMargin = dp(8) })
+        topBar.addView(circleBtn(R.drawable.ic_player_pip, 36, 18, "Ghim PiP") { onPip() },
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(6) })
+        topBar.addView(circleBtn(R.drawable.ic_player_rotate, 36, 18, "Xoay") { onRotate() },
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(6) })
+        topBar.addView(circleBtn(R.drawable.ic_player_aspect, 36, 18, "Tỷ lệ") { toggleAspect() },
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(6) })
+        topBar.addView(circleBtn(R.drawable.ic_player_more, 36, 18, "Menu") { toggleMenu() },
+            LinearLayout.LayoutParams(dp(36), dp(36)))
+        addView(topBar, LayoutParams(-1, dp(48), Gravity.TOP).apply {
+            leftMargin = dp(16); rightMargin = dp(16); topMargin = dp(12) })
 
         // ---- Center controls căn giữa tuyệt đối ----
         centerControls = LinearLayout(context).apply {
@@ -188,42 +190,33 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             val s = Prefs.seekSeconds; onSeekBy(-s.toDouble()); showHud("-${s}s") }
         replayNum = replay.second
         centerControls.addView(replay.first,
-            LinearLayout.LayoutParams(dp(54), dp(54)).apply { rightMargin = dp(36) })
-        playBtn = circleBtn(R.drawable.ic_player_pause, 70, 36, "Phát/Tạm dừng") { onTogglePlay() }
+            LinearLayout.LayoutParams(dp(56), dp(56)).apply { rightMargin = dp(36) })
+        playBtn = circleBtn(R.drawable.ic_player_pause, 74, 38, "Phát/Tạm dừng") { onTogglePlay() }
         centerControls.addView(playBtn,
-            LinearLayout.LayoutParams(dp(70), dp(70)).apply { rightMargin = dp(36) })
+            LinearLayout.LayoutParams(dp(74), dp(74)).apply { rightMargin = dp(36) })
         val forward = seekCircle(R.drawable.ic_player_forward_10, "Tua tới") {
             val s = Prefs.seekSeconds; onSeekBy(s.toDouble()); showHud("+${s}s") }
         forwardNum = forward.second
-        centerControls.addView(forward.first, LinearLayout.LayoutParams(dp(54), dp(54)))
+        centerControls.addView(forward.first, LinearLayout.LayoutParams(dp(56), dp(56)))
         addView(centerControls, LayoutParams(-2, -2, Gravity.CENTER))
 
-        // ---- Bottom bar: web | seek pill | repeat ----
+        // ---- Bottom bar: 1 thanh kính dài current/seek/total | 1x | Lặp | web ----
         bottomBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), 0, dp(16), dp(14))
-        }
-        webBtn = circleBtn(R.drawable.ic_player_web, 42, 22, "Chạm xuyên web") {
-            val cb = onWebButton
-            if (cb != null) cb() else setWebMode(true)
-        }
-        bottomBar.addView(webBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
-        val seekPill = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setBackgroundResource(R.drawable.bg_glass_pill)
-            setPadding(dp(14), 0, dp(14), 0)
+            setPadding(dp(14), 0, dp(6), 0)
         }
-        seekPill.addView(currentLabel, LinearLayout.LayoutParams(-2, -2))
+        bottomBar.addView(currentLabel, LinearLayout.LayoutParams(-2, -2))
         seekBar = SeekBar(context).apply {
             max = 1000
-            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#EF4444"))
             progressBackgroundTintList =
                 android.content.res.ColorStateList.valueOf(Color.parseColor("#4DFFFFFF"))
             thumb = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(Color.WHITE)
-                setSize(dp(8), dp(8))
+                setSize(dp(14), dp(14))
             }
-            thumbOffset = dp(4)
+            thumbOffset = dp(7)
             splitTrack = false
             setPadding(dp(10), 0, dp(10), 0)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -239,13 +232,25 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
                 }
             })
         }
-        seekPill.addView(seekBar, LinearLayout.LayoutParams(0, -2, 1f))
-        seekPill.addView(totalLabel, LinearLayout.LayoutParams(-2, -2))
-        bottomBar.addView(seekPill, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
-            leftMargin = dp(10); rightMargin = dp(10) })
-        repeatBtn = circleBtn(R.drawable.ic_player_repeat, 42, 22, "Lặp lại") { toggleRepeat() }
-        bottomBar.addView(repeatBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
-        addView(bottomBar, LayoutParams(-1, -2, Gravity.BOTTOM))
+        bottomBar.addView(seekBar, LinearLayout.LayoutParams(0, -2, 1f))
+        bottomBar.addView(totalLabel, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(4) })
+        speedTopLabel = TextView(context).apply {
+            text = "1x"; textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setBackgroundResource(R.drawable.bg_glass_circle)
+            isClickable = true; contentDescription = "Tốc độ phát"
+            setOnClickListener { cycleRate(); pokeControls() }
+        }
+        bottomBar.addView(speedTopLabel, LinearLayout.LayoutParams(dp(40), dp(36)).apply { rightMargin = dp(6) })
+        repeatBtn = circleBtn(R.drawable.ic_player_repeat, 36, 18, "Lặp lại") { toggleRepeat() }
+        bottomBar.addView(repeatBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(6) })
+        webBtn = circleBtn(R.drawable.ic_player_web, 36, 18, "Chạm xuyên web") {
+            val cb = onWebButton
+            if (cb != null) cb() else setWebMode(true)
+        }
+        bottomBar.addView(webBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+        addView(bottomBar, LayoutParams(-1, dp(48), Gravity.BOTTOM).apply {
+            leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(12) })
 
         // ---- Pill Nhảy Intro nổi trên phải thanh đáy ----
         introPill = TextView(context).apply {
@@ -277,7 +282,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         pillRow.addView(nextPill, LinearLayout.LayoutParams(-2, dp(36)).apply { rightMargin = dp(10) })
         pillRow.addView(introPill, LinearLayout.LayoutParams(-2, dp(36)))
         addView(pillRow, LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(16); bottomMargin = dp(14 + 42 + 12) })
+            rightMargin = dp(16); bottomMargin = dp(12 + 48 + 12) })
 
         addView(hud, LayoutParams(-2, -2, Gravity.CENTER).apply { bottomMargin = dp(120) })
         addView(boostPill, LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -290,15 +295,22 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         }
         addView(menuScrim, LayoutParams(-1, -1))
         menuPanel = buildMenu()
-        addView(menuPanel, LayoutParams(dp(240), -2, Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(14 + 42 + 8); rightMargin = dp(16) })
+        menuPanel.visibility = View.VISIBLE
+        menuScroll = ScrollView(context).apply {
+            visibility = View.GONE
+            isVerticalScrollBarEnabled = false
+            addView(menuPanel, LayoutParams(-1, -2))
+        }
+        // Giới hạn giữa topBar (12+48+8) và bottomBar (12+48+16): ngang cuộn trong thẻ.
+        addView(menuScroll, LayoutParams(dp(240), -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(68); rightMargin = dp(16); bottomMargin = dp(76) })
 
         unlockBtn = circleBtn(R.drawable.ic_player_unlock, 42, 22, "Mở khóa") {}.apply {
             alpha = 0.55f; visibility = View.GONE
             setOnClickListener { setLocked(false) }
         }
         addView(unlockBtn, LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(16); topMargin = dp(14) })
+            leftMargin = dp(16); topMargin = dp(12) })
 
         returnBtn = circleBtn(R.drawable.ic_player_web, 42, 22, "Ẩn nút web") {}.apply {
             visibility = View.GONE
@@ -306,29 +318,9 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             setOnClickListener { setWebMode(false) }
         }
         addView(returnBtn, LayoutParams(dp(42), dp(42), Gravity.BOTTOM or Gravity.START).apply {
-            leftMargin = dp(16); bottomMargin = dp(14) })
+            leftMargin = dp(16); bottomMargin = dp(12) })
 
         setupGestures()
-    }
-
-    private fun capsuleItem(iconRes: Int, label: String, keepLabel: Boolean = false,
-                            click: () -> Unit): LinearLayout {
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
-            isClickable = true
-            setOnClickListener { click(); pokeControls() }
-        }
-        row.addView(ImageView(context).apply {
-            setImageResource(iconRes); scaleType = ImageView.ScaleType.CENTER_INSIDE
-        }, LinearLayout.LayoutParams(dp(20), dp(20)))
-        val tv = TextView(context).apply {
-            text = label; textSize = 13f; setTextColor(Color.WHITE); maxLines = 1
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(dp(5), 0, 0, 0)
-        }
-        if (keepLabel) speedTopLabel = tv else capsuleLabels.add(tv)
-        row.addView(tv, LinearLayout.LayoutParams(-2, -2))
-        return row
     }
 
     private fun seekCircle(iconRes: Int, desc: String, click: () -> Unit): Pair<FrameLayout, TextView> {
@@ -371,35 +363,34 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             orientation = LinearLayout.VERTICAL
             background = glass(18, Color.parseColor("#D9181B22"))
             setPadding(0, dp(6), 0, dp(6))
-            visibility = View.GONE
             isClickable = true
         }
         panel.addView(menuRow("lock", R.drawable.ic_player_lock, "Khóa cảm ứng") {
-            closeMenu(); setLocked(true) }, LinearLayout.LayoutParams(-1, dp(48)))
+            closeMenu(); setLocked(true) }, LinearLayout.LayoutParams(-1, dp(42)))
         panel.addView(menuRow("timer", R.drawable.ic_player_timer, "Hẹn giờ tắt") {
-            cycleSleepTimer() }, LinearLayout.LayoutParams(-1, dp(48)))
+            cycleSleepTimer() }, LinearLayout.LayoutParams(-1, dp(42)))
         panel.addView(menuRow("rate", R.drawable.ic_player_speed, "Tốc độ phát · 1x") {
-            cycleRate() }, LinearLayout.LayoutParams(-1, dp(48)))
+            cycleRate() }, LinearLayout.LayoutParams(-1, dp(42)))
         panel.addView(menuRow("gesture", R.drawable.ic_player_gesture, "Cử chỉ vuốt · Bật") {
             Prefs.swipeGestures = !Prefs.swipeGestures; refreshMenuLabels(); pokeControls() },
-            LinearLayout.LayoutParams(-1, dp(48)))
+            LinearLayout.LayoutParams(-1, dp(42)))
         panel.addView(menuRow("hold", R.drawable.ic_player_hold, "Tốc độ nhấn giữ (2x)") {
             val opts = floatArrayOf(1.5f, 2f, 2.5f, 3f)
             val i = opts.indexOfFirst { it == Prefs.holdSpeed }.let { if (it < 0) 1 else it }
             Prefs.holdSpeed = opts[(i + 1) % opts.size]
-            refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, dp(48)))
+            refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, dp(42)))
         panel.addView(menuRow("seek", R.drawable.ic_player_seek, "Thời gian tua (10s)") {
             val opts = intArrayOf(5, 10, 15, 30)
             val i = opts.indexOf(Prefs.seekSeconds).let { if (it < 0) 1 else it }
             Prefs.seekSeconds = opts[(i + 1) % opts.size]
             replayNum.text = Prefs.seekSeconds.toString()
             forwardNum.text = Prefs.seekSeconds.toString()
-            refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, dp(48)))
+            refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, dp(42)))
         panel.addView(menuRow("download", R.drawable.ic_menu_download, "Tải phim về máy") {
             closeMenu()
             val cb = onDownload
             if (cb != null) cb() else Toast.makeText(context, "Chưa bắt được link tải", Toast.LENGTH_SHORT).show()
-            pokeControls() }, LinearLayout.LayoutParams(-1, dp(48)))
+            pokeControls() }, LinearLayout.LayoutParams(-1, dp(42)))
         return panel
     }
 
@@ -416,16 +407,16 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     }
 
     private fun toggleMenu() {
-        if (menuPanel.visibility == View.VISIBLE) closeMenu()
+        if (menuScroll.visibility == View.VISIBLE) closeMenu()
         else {
             refreshMenuLabels()
             menuScrim.visibility = View.VISIBLE
-            menuPanel.visibility = View.VISIBLE
+            menuScroll.visibility = View.VISIBLE
             handler.removeCallbacks(hideRunnable) // giữ controls khi menu mở
         }
     }
     private fun closeMenu() {
-        menuPanel.visibility = View.GONE
+        menuScroll.visibility = View.GONE
         menuScrim.visibility = View.GONE
     }
 
@@ -464,7 +455,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             sleepTimer = object : CountDownTimer(total, 1000) {
                 override fun onTick(ms: Long) {
                     sleepRemainingMs = ms
-                    if (menuPanel.visibility == View.VISIBLE) refreshMenuLabels()
+                    if (menuScroll.visibility == View.VISIBLE) refreshMenuLabels()
                 }
                 override fun onFinish() {
                     sleepMinutes = 0; sleepRemainingMs = 0; sleepTimer = null
@@ -480,9 +471,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        // Ngang: đủ icon+chữ; dọc: ẩn chữ 3 nút đầu, giữ icon + tốc độ.
-        val landscape = w > h
-        capsuleLabels.forEach { it.visibility = if (landscape) View.VISIBLE else View.GONE }
+        // Title chỉ hiện ngang và có chữ; dọc ẩn để cụm nút không chật.
+        titleLabel.visibility = if (w > h && titleLabel.text.isNotBlank()) View.VISIBLE else View.GONE
     }
 
     private fun setupGestures() {
@@ -492,7 +482,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             override fun onDown(e: MotionEvent): Boolean = true
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (!locked && !webMode) {
-                    if (menuPanel.visibility == View.VISIBLE) { closeMenu(); pokeControls() }
+                    if (menuScroll.visibility == View.VISIBLE) { closeMenu(); pokeControls() }
                     else {
                         val show = topBar.visibility != View.VISIBLE
                         setControlsVisible(show)
@@ -556,7 +546,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         if (locked || webMode) return
         setControlsVisible(true)
         handler.removeCallbacks(hideRunnable)
-        if (menuPanel.visibility != View.VISIBLE)
+        if (menuScroll.visibility != View.VISIBLE)
             handler.postDelayed(hideRunnable, 3500)
     }
     fun showHud(text: String) {
@@ -583,6 +573,12 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     }
 
     fun show(title: String, introSkipSeconds: Int) {
+        titleLabel.text = title
+        titleLabel.visibility =
+            if (width > height && title.isNotBlank()) View.VISIBLE else View.GONE
+        // Theater (onWebButton == null): nút chạm xuyên web. ExoPlayer đặt callback
+        // HUD "không có nút web" nên ẩn nút cho gọn thanh dưới.
+        webBtn.visibility = if (onWebButton == null) View.VISIBLE else View.GONE
         introSkip = introSkipSeconds
         introPill.text = "+${introSkip}s"
         locked = false; webMode = false; longPressing = false

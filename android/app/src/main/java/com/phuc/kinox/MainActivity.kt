@@ -69,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     private var theaterPlaying = false
     private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
+    private var homeHeaderGroup: LinearLayout? = null
     @Volatile private var currentPageUrl: String = ""
     @Volatile private var detectedVideoUrl: String? = null
     @Volatile private var detectedVideoHeaders: Map<String, String> = emptyMap()
@@ -126,7 +127,7 @@ class MainActivity : AppCompatActivity() {
         buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay()
         setContentView(root)
         applyTheme(); layoutBars(); syncAddressChrome()
-        home.visibility = View.VISIBLE; webView.visibility = View.GONE
+        home.visibility = View.VISIBLE; webView.visibility = View.GONE; addressBar.visibility = View.GONE
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 runCatching { AdBlockManager.init() }
@@ -393,7 +394,15 @@ class MainActivity : AppCompatActivity() {
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { showSuggestions(s?.toString() ?: "") }
                 override fun afterTextChanged(s: android.text.Editable?) {}
             })
-            setOnFocusChangeListener { _, has -> if (!has) suggestBox.visibility = View.GONE }
+            setOnFocusChangeListener { _, has ->
+                if (!has) {
+                    suggestBox.visibility = View.GONE
+                    if (home.visibility == View.VISIBLE) {
+                        addressBar.visibility = View.GONE
+                        homeHeaderGroup?.visibility = View.VISIBLE
+                    }
+                }
+            }
         }
         pill.addView(urlField, LinearLayout.LayoutParams(0, dp(44), 1f))
         pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
@@ -742,9 +751,16 @@ class MainActivity : AppCompatActivity() {
     // ---------- Home ----------
     private fun showHome() {
         barsHidden = false; scrollAccum = 0
-        listOf<View>(addressBar, toolbarWrap).forEach {
-            it.animate().cancel(); it.translationY = 0f; it.alpha = 1f; it.visibility = View.VISIBLE
+        // Start Page: ẩn addressBar, chỉ hiện khi chạm search giả / hideHome.
+        if (::urlField.isInitialized && urlField.hasFocus()) {
+            urlField.clearFocus()
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(urlField.windowToken, 0)
         }
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+        addressBar.visibility = View.GONE
+        toolbarWrap.animate().cancel(); toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f
+        toolbarWrap.visibility = View.VISIBLE
         home.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
         activeTab()?.homeVisible = true
         if (webView.url.isNullOrBlank()) webView.visibility = View.GONE
@@ -752,19 +768,54 @@ class MainActivity : AppCompatActivity() {
     }
     private fun hideHome() {
         home.visibility = View.GONE; webView.visibility = View.VISIBLE
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+        addressBar.visibility = View.VISIBLE
         activeTab()?.homeVisible = false
         syncAddressChrome()
     }
     private fun buildHome() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(32), dp(20), dp(24)); gravity = Gravity.CENTER_HORIZONTAL }
-        col.addView(android.widget.ImageView(this).apply {
-            setImageResource(R.drawable.ic_kinox_logo)
-            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { bottomMargin = dp(8); gravity = Gravity.CENTER_HORIZONTAL }
+        // Cụm header Start Page: logo chữ + subtitle + search giả kính.
+        // buildHome tạo header mới mỗi lần, homeHeaderGroup luôn trỏ view hiện tại.
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+        }
+        homeHeaderGroup = header
+        header.addView(label("KinoX", 40f, Theme.text(this), true).apply {
+            gravity = Gravity.CENTER
+            setShadowLayer(24f, 0f, 0f, Color.argb(95, 255, 255, 255))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) }
         })
-        col.addView(label("KinoX", 28f, Theme.text(this), true).apply { gravity = Gravity.CENTER; layoutParams = LinearLayout.LayoutParams(-1, -2) })
-        col.addView(label("Trình duyệt xem phim không quảng cáo", 12f, Theme.sub(this)).apply {
-            gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(28)); layoutParams = LinearLayout.LayoutParams(-1, -2) })
+        header.addView(label("Trình duyệt thông minh", 14f, Theme.sub(this)).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(22) }
+        })
+        val fakeSearch = FrameLayout(this).apply {
+            isClickable = true; contentDescription = "Tìm kiếm hoặc nhập URL"
+            setOnClickListener {
+                homeHeaderGroup?.visibility = View.INVISIBLE
+                addressBar.visibility = View.VISIBLE
+                urlField.setText("")
+                urlField.requestFocus()
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                imm.showSoftInput(urlField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        fakeSearch.addView(glassBackdrop(24), FrameLayout.LayoutParams(-1, -1))
+        val fakeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(16), 0)
+        }
+        fakeRow.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_nav_search)
+            setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm"
+        }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Theme.sub(this)),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        fakeSearch.addView(fakeRow, FrameLayout.LayoutParams(-1, -1))
+        header.addView(fakeSearch, LinearLayout.LayoutParams(-1, dp(48)).apply { bottomMargin = dp(28) })
+        col.addView(header, LinearLayout.LayoutParams(-1, -2))
         val grid = GridLayout(this).apply { columnCount = 4 }
         for (item in SpeedDialManager.all()) grid.addView(speedCell(item.title, item.url) { navigate(item.url) }
             .apply { setOnLongClickListener { editSpeed(item); true } })
@@ -807,9 +858,10 @@ class MainActivity : AppCompatActivity() {
         val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(6), dp(8), dp(6), dp(8)); setOnClickListener { click() } }
         val icon = FrameLayout(this).apply {
-            background = if (title == "+") GradientDrawable().apply { cornerRadius = dp(16).toFloat()
+            background = if (title == "+") GradientDrawable().apply { cornerRadius = dp(18).toFloat()
                 setColor(Color.TRANSPARENT); setStroke(2, Theme.sub(this@MainActivity), dp(6).toFloat(), dp(4).toFloat()) }
-            else glass(dp(16).toFloat(), Theme.card(this@MainActivity)) }
+            else GradientDrawable().apply { cornerRadius = dp(18).toFloat()
+                setColor(Theme.card(this@MainActivity)); setStroke(1, Color.argb(45, 255, 255, 255)) } }
         val letter = label(if (title == "+") "+" else title.take(1).uppercase(), 22f, Theme.text(this), true)
             .apply { gravity = Gravity.CENTER }
         icon.addView(letter, FrameLayout.LayoutParams(-1, -1))
@@ -826,7 +878,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: Exception) {}
             }
         }
-        cell.addView(icon, LinearLayout.LayoutParams(dp(58), dp(58)))
+        cell.addView(icon, LinearLayout.LayoutParams(dp(64), dp(64)))
         cell.addView(label(if (title == "+") "Thêm" else title, 12f, Theme.text(this)).apply {
             maxLines = 1; gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
         cell.layoutParams = GridLayout.LayoutParams().apply {
@@ -1452,7 +1504,7 @@ class MainActivity : AppCompatActivity() {
               report(r.name,String(r.name).indexOf('.m3u8')>=0?90:30);});
           }catch(e){}
         }
-        scan();setInterval(scan,500);})();"""
+        scan();setInterval(scan,1500);})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {

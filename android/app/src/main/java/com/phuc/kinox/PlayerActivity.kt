@@ -54,14 +54,14 @@ class PlayerActivity : AppCompatActivity() {
     private var firstFrame = false
     private lateinit var baseHeaders: MutableMap<String, String>
     private val handler = Handler(Looper.getMainLooper())
+    private var pendingSeekMs: Long? = null
+    private var seekDebounceRunnable: Runnable? = null
     private val ticker = object : Runnable {
         override fun run() {
             if (::player.isInitialized && !playerReleased) {
                 val pos = player.currentPosition.coerceAtLeast(0); val dur = player.duration.coerceAtLeast(0)
                 if (::overlay.isInitialized)
                     overlay.update(pos / 1000.0, dur / 1000.0, !player.isPlaying)
-                PlaybackControl.update(this@PlayerActivity, pageTitle.ifBlank { "KinoX" },
-                    player.isPlaying, pos / 1000.0, dur / 1000.0)
                 val now = System.currentTimeMillis()
                 if (player.isPlaying && now - lastSave >= 5000) { lastSave = now; saveHistory() }
             }
@@ -128,6 +128,7 @@ class PlayerActivity : AppCompatActivity() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build(); playerView.player = player
+        player.setSeekParameters(androidx.media3.exoplayer.SeekParameters(500_000L, 500_000L))
         runCatching { mediaSession = MediaSession.Builder(this, player).build() }
         registerPlaybackControl()
         player.setMediaItem(item); player.prepare()
@@ -145,7 +146,9 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
+                syncPlaybackControl()
             }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { syncPlaybackControl() }
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("KinoX",
                     "ExoPlayer error session=$sessionId code=${error.errorCode} ${error.errorCodeName}", error)
@@ -184,9 +187,9 @@ class PlayerActivity : AppCompatActivity() {
             onTogglePlay = {
                 if (player.isPlaying) { player.pause(); saveHistory() } else player.play()
             }
-            onSeekTo = { player.seekTo((it * 1000).toLong()) }
+            onSeekTo = { player.seekTo((it * 1000).toLong()); syncPlaybackControl() }
             onSeekBy = { seekBy(it) }
-            onRate = { selectedRate = it; player.setPlaybackSpeed(it) }
+            onRate = { selectedRate = it; player.setPlaybackSpeed(it); syncPlaybackControl() }
             onAspect = { fill ->
                 playerView.resizeMode = if (fill)
                     androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -294,10 +297,32 @@ class PlayerActivity : AppCompatActivity() {
     private fun originOf(url: String): String = try { val u = Uri.parse(url); "${u.scheme}://${u.host}" } catch (e: Exception) { "" }
     private fun glassBg(r: Float) = android.graphics.drawable.GradientDrawable().apply {
         cornerRadius = r; setColor(Color.argb(90, 20, 24, 34)); setStroke(1, Color.argb(60, 255, 255, 255)) }
+    private fun syncPlaybackControl() {
+        if (!::player.isInitialized || playerReleased) return
+        val pos = player.currentPosition.coerceAtLeast(0)
+        val dur = player.duration.coerceAtLeast(0)
+        PlaybackControl.update(this, pageTitle.ifBlank { "KinoX" },
+            player.isPlaying, pos / 1000.0, dur / 1000.0)
+    }
     private fun seekBy(sec: Double) {
-        val dur = player.duration; var target = player.currentPosition + (sec * 1000).toLong()
+        // Gộp seek liên tiếp (debounce 120ms): HUD hiện ngay, seekTo 1 lần.
+        val dur = player.duration
+        val base = pendingSeekMs ?: player.currentPosition
+        var target = base + (sec * 1000).toLong()
         if (dur > 0) target = target.coerceIn(0, (dur - 1000).coerceAtLeast(0))
-        player.seekTo(target.coerceAtLeast(0)); showHud(if (sec >= 0) "+${sec.toInt()}s" else "${sec.toInt()}s")
+        pendingSeekMs = target.coerceAtLeast(0)
+        showHud(if (sec >= 0) "+${sec.toInt()}s" else "${sec.toInt()}s")
+        seekDebounceRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            val finalPos = pendingSeekMs ?: return@Runnable
+            pendingSeekMs = null
+            if (::player.isInitialized && !playerReleased) {
+                player.seekTo(finalPos)
+                syncPlaybackControl()
+            }
+        }
+        seekDebounceRunnable = r
+        handler.postDelayed(r, 120)
     }
     private fun showHud(text: String) {
         hud.text = text; hud.visibility = View.VISIBLE
@@ -307,7 +332,7 @@ class PlayerActivity : AppCompatActivity() {
         banner.removeAllViews(); banner.visibility = View.VISIBLE
         banner.addView(TextView(this).apply { text = "Đã tiếp tục từ ${fmtTime(at)}  "; setTextColor(Color.WHITE) })
         banner.addView(TextView(this).apply { text = "Xem từ đầu"; setTextColor(Color.parseColor("#38BDF8"))
-            setOnClickListener { player.seekTo(0); banner.visibility = View.GONE } })
+            setOnClickListener { player.seekTo(0); banner.visibility = View.GONE; syncPlaybackControl() } })
         handler.postDelayed({ banner.visibility = View.GONE }, 4000)
     }
     private fun showMenu() {
@@ -339,7 +364,7 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlay() { player.play() }
             override fun onPause() { player.pause(); saveHistory() }
             override fun onSeekBy(seconds: Double) { seekBy(seconds) }
-            override fun onSeekTo(seconds: Double) { player.seekTo((seconds * 1000).toLong()) }
+            override fun onSeekTo(seconds: Double) { player.seekTo((seconds * 1000).toLong()); syncPlaybackControl() }
         }
     }
     private fun triggerTheaterFallback() {
@@ -387,6 +412,7 @@ class PlayerActivity : AppCompatActivity() {
     }
     override fun onDestroy() {
         handler.removeCallbacks(ticker); sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
+        seekDebounceRunnable?.let { handler.removeCallbacks(it) }; pendingSeekMs = null
         fallbackJob?.cancel()
         runCatching { mediaSession?.release() }; mediaSession = null
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }

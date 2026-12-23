@@ -5,10 +5,13 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.app.ActivityManager
 import android.content.Context
-import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Rect
-import android.view.PixelCopy
+import android.graphics.LinearGradient
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -34,6 +37,9 @@ import java.io.ByteArrayInputStream
 import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
+import eightbitlab.com.blurview.BlurView
+import eightbitlab.com.blurview.RenderEffectBlur
+import eightbitlab.com.blurview.RenderScriptBlur
 
 data class DetectedVideo(
     val url: String, var title: String = "", var duration: Double = 0.0,
@@ -49,10 +55,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var home: ScrollView
     private lateinit var addressBar: LinearLayout
-    private var addressGlass: GlassBackdropView? = null
-    private var toolbarGlass: GlassBackdropView? = null
+    private var addressBlur: BlurView? = null
+    private var toolbarBlur: BlurView? = null
+    private var blurEnabledState: Boolean? = null
     private var cutoutInset = 0
-    private var lastBlurCapture = 0L
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarWrap: FrameLayout
     private lateinit var urlField: EditText
@@ -124,7 +130,7 @@ class MainActivity : AppCompatActivity() {
         webContainer.addView(webView, FrameLayout.LayoutParams(-1, -1))
         home = ScrollView(this).apply { visibility = View.VISIBLE; setOnScrollChangeListener { _, _, y, _, old -> onPageScroll(y - old) } }
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
-        buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay()
+        buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay(); refreshBlurState()
         setContentView(root)
         applyTheme(); layoutBars(); syncAddressChrome()
         home.visibility = View.VISIBLE; webView.visibility = View.GONE; addressBar.visibility = View.GONE
@@ -160,23 +166,54 @@ class MainActivity : AppCompatActivity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
     }
-    /** Blur thật: PixelCopy vùng nhỏ sau pill, throttle >=250ms, tắt khi video/lowRam/API<31 (FAST_SCRIM). */
-    private fun captureGlassBlur() {
-        if (Build.VERSION.SDK_INT < 31 || barsHidden || theater || customView != null) return
+    /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
+     *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12. */
+    private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
+            }
+        }
+        clipToOutline = true
+        elevation = dp(12).toFloat()
+        setOverlayColor(Color.argb(38, 20, 24, 34))
+        setupWith(webContainer,
+            if (Build.VERSION.SDK_INT >= 31) RenderEffectBlur() else RenderScriptBlur(this@MainActivity))
+        setBlurRadius(18f)
+        setOverlayColor(Color.argb(38, 20, 24, 34))
+    }
+    /** Viền sáng gradient mảnh 1dp chồng trên BlurView, dưới foreground, không chặn chạm. */
+    private inner class RimOverlayView(private val radiusDp: Int) : View(this@MainActivity) {
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = maxOf(1f, resources.displayMetrics.density)
+        }
+        init { isClickable = false; isFocusable = false }
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            rimPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
+                intArrayOf(Color.argb(210, 255, 255, 255), Color.argb(65, 255, 255, 255),
+                    Color.argb(140, 255, 255, 255)),
+                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+        }
+        override fun onDraw(canvas: Canvas) {
+            val inset = rimPaint.strokeWidth / 2f
+            val r = dp(radiusDp).toFloat()
+            canvas.drawRoundRect(RectF(inset, inset, width - inset, height - inset), r, r, rimPaint)
+        }
+    }
+    /** Tắt blur khi video đang phát/máy yếu để tránh rớt FPS/đen video; overlay giữ nguyên. */
+    private fun refreshBlurState() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val videoActive = videoDuration > 0 && floatingBtn.visibility == View.VISIBLE
-        if (am.isLowRamDevice || videoActive) { addressGlass?.fastScrim = true; toolbarGlass?.fastScrim = true; return }
-        val now = System.currentTimeMillis(); if (now - lastBlurCapture < 250) return; lastBlurCapture = now
-        listOfNotNull(addressGlass, toolbarGlass).forEach { glass ->
-            if (glass.width == 0 || glass.height == 0 || !glass.isShown) return@forEach
-            val loc = IntArray(2); glass.getLocationInWindow(loc)
-            val rect = Rect(loc[0], loc[1], loc[0] + glass.width, loc[1] + glass.height)
-            val bmp = Bitmap.createBitmap(maxOf(1, glass.width / 6), maxOf(1, glass.height / 6), Bitmap.Config.ARGB_8888)
-            glass.alpha = 0f
-            try { PixelCopy.request(window, rect, bmp, { result ->
-                glass.alpha = 1f
-                if (result == PixelCopy.SUCCESS) glass.setBlurBitmap(bmp)
-            }, Handler(Looper.getMainLooper())) } catch (e: Exception) { glass.alpha = 1f }
+        val videoActive = ::floatingBtn.isInitialized && videoDuration > 0 &&
+            floatingBtn.visibility == View.VISIBLE
+        val enabled = !am.isLowRamDevice && !videoActive
+        if (blurEnabledState == enabled) return
+        blurEnabledState = enabled
+        listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
+            blur.setBlurEnabled(enabled)
+            // Khi tắt blur, controller không vẽ overlay nữa nên giữ overlay bằng background.
+            blur.setBackgroundColor(if (enabled) Color.TRANSPARENT else Color.argb(38, 20, 24, 34))
         }
     }
     private fun onPageScroll(dy: Int) {
@@ -191,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         if (scrollAccum > dp(90) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
         else if (dy < -dp(12) && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
         else if ((dy > 0 && scrollAccum < 0) || (dy < 0 && scrollAccum > 0)) scrollAccum = dy
-        captureGlassBlur()
+        refreshBlurState()
     }
     private fun setBarsHidden(hidden: Boolean) {
         barsHidden = hidden
@@ -411,7 +448,8 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } }
         pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
         val pillWrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        addressGlass = glassBackdrop(22); pillWrap.addView(addressGlass, FrameLayout.LayoutParams(-1, -1))
+        addressBlur = realBlur(22); pillWrap.addView(addressBlur, FrameLayout.LayoutParams(-1, -1))
+        pillWrap.addView(RimOverlayView(22), FrameLayout.LayoutParams(-1, -1))
         pillWrap.addView(pill, FrameLayout.LayoutParams(-1, -1))
         addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(44)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -432,7 +470,8 @@ class MainActivity : AppCompatActivity() {
         toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val wrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false; translationZ = dp(12).toFloat() }
         toolbarWrap = wrap
-        toolbarGlass = glassBackdrop(27); wrap.addView(toolbarGlass, FrameLayout.LayoutParams(-1, -1))
+        toolbarBlur = realBlur(27); wrap.addView(toolbarBlur, FrameLayout.LayoutParams(-1, -1))
+        wrap.addView(RimOverlayView(27), FrameLayout.LayoutParams(-1, -1))
         toolbar.addView(navIconBtn(R.drawable.ic_nav_back, "Lùi") {
             if (webView.canGoBack()) { hideHome(); webView.goBack() } })
         toolbar.addView(navIconBtn(R.drawable.ic_nav_forward, "Tiến") {
@@ -675,7 +714,7 @@ class MainActivity : AppCompatActivity() {
         }
         val topPad = if (bottom) topSafe + dp(6) else topSafe + dp(56)
         val botPad = if (bottom) navSafe + dp(124) else navSafe + dp(70)
-        TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, botPad) }; home.setPadding(0, topPad, 0, botPad)
+        TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, 0) }; home.setPadding(0, topPad, 0, botPad)
         if (::floatingBtn.isInitialized)
             (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin =
                 navSafe + if (bottom) dp(138) else dp(78)

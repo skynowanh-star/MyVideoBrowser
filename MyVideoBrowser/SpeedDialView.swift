@@ -10,6 +10,8 @@ final class SpeedDialView: UIView {
     var onTapSearch: (() -> Void)?
 
     private let gradientLayer = CAGradientLayer()
+    private let topGlowLayer = CAGradientLayer()
+    private let bottomGlowLayer = CAGradientLayer()
     private let scrollView = UIScrollView()
     private let stack = UIStackView()
     private let titleLabel = UILabel()
@@ -32,6 +34,27 @@ final class SpeedDialView: UIView {
         super.init(frame: frame)
         backgroundColor = UIColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 1)
         layer.insertSublayer(gradientLayer, at: 0)
+        // Ambient glow: soft radial light behind the logo and the
+        // bottom bar so glass surfaces refract against colour.
+        for (glow, hex, alpha) in [
+            (topGlowLayer, (0x1E, 0x3A, 0x5F), 0.32),
+            (bottomGlowLayer, (0x1B, 0x28, 0x48), 0.28)
+        ] {
+            glow.type = .radial
+            glow.colors = [
+                UIColor(
+                    red: CGFloat(hex.0) / 255,
+                    green: CGFloat(hex.1) / 255,
+                    blue: CGFloat(hex.2) / 255,
+                    alpha: alpha
+                ).cgColor,
+                UIColor.clear.cgColor
+            ]
+            glow.locations = [NSNumber(value: 0), NSNumber(value: 1)]
+            glow.startPoint = CGPoint(x: 0.5, y: 0.5)
+            glow.endPoint = CGPoint(x: 1, y: 1)
+            layer.insertSublayer(glow, at: 1)
+        }
         setupSubviews()
         refresh()
     }
@@ -44,6 +67,16 @@ final class SpeedDialView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         gradientLayer.frame = bounds
+        let glowWidth = bounds.width * 1.3
+        topGlowLayer.frame = CGRect(
+            x: (bounds.width - glowWidth) / 2, y: -60,
+            width: glowWidth, height: 420
+        )
+        bottomGlowLayer.frame = CGRect(
+            x: (bounds.width - glowWidth) / 2,
+            y: bounds.height - 300,
+            width: glowWidth, height: 380
+        )
         updateGradientColors()
         updateCollectionHeight()
     }
@@ -107,9 +140,9 @@ final class SpeedDialView: UIView {
         titleLabel.textColor = .white
         titleLabel.font = .systemFont(ofSize: 42, weight: .bold)
         titleLabel.textAlignment = .center
-        titleLabel.layer.shadowColor = UIColor.white.withAlphaComponent(0.35).cgColor
+        titleLabel.layer.shadowColor = UIColor.white.withAlphaComponent(0.4).cgColor
         titleLabel.layer.shadowOpacity = 1
-        titleLabel.layer.shadowRadius = 12
+        titleLabel.layer.shadowRadius = 14
         titleLabel.layer.shadowOffset = .zero
         stack.addArrangedSubview(titleLabel)
 
@@ -384,48 +417,92 @@ final class SpeedDialView: UIView {
 
     private func makeContinueCard(_ item: WatchHistoryItem) -> UIView {
         let card = UIView()
-        card.backgroundColor = ThemeManager.cardSurface
-        card.layer.cornerRadius = 16
-        card.layer.borderWidth = 0.5
-        card.layer.borderColor = ThemeManager.cardBorder.cgColor
+        card.backgroundColor = UIColor(white: 1, alpha: 0.08)
+        card.layer.cornerRadius = 18
+        card.layer.borderWidth = 1
+        card.layer.borderColor = UIColor(white: 1, alpha: 0.16).cgColor
+        card.layer.shadowColor = UIColor.black.cgColor
+        card.layer.shadowOpacity = 0.3
+        card.layer.shadowRadius = 10
+        card.layer.shadowOffset = CGSize(width: 0, height: 5)
         card.translatesAutoresizingMaskIntoConstraints = false
 
         let title = UILabel()
         title.text = item.title
-        title.textColor = ThemeManager.primaryText
-        title.font = .systemFont(ofSize: 14, weight: .medium)
+        title.textColor = .white
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
         title.numberOfLines = 2
         title.translatesAutoresizingMaskIntoConstraints = false
 
         let time = UILabel()
         time.text = "\(Self.formatTime(item.currentTime)) / \(Self.formatTime(item.duration))"
-        time.textColor = ThemeManager.secondaryText
+        time.textColor = UIColor.white.withAlphaComponent(0.6)
         time.font = .systemFont(ofSize: 12)
         time.translatesAutoresizingMaskIntoConstraints = false
 
         let progress = UIProgressView(progressViewStyle: .bar)
-        progress.progressTintColor = ThemeManager.accent
-        progress.trackTintColor = ThemeManager.separator
+        progress.progressTintColor = UIColor(
+            red: 0xEF / 255, green: 0x44 / 255, blue: 0x44 / 255, alpha: 1
+        )
+        progress.trackTintColor = UIColor(white: 1, alpha: 0.18)
+        progress.layer.cornerRadius = 1.5
+        progress.clipsToBounds = true
         progress.progress = item.duration > 0
             ? Float(min(max(item.currentTime / item.duration, 0), 1))
             : 0
         progress.translatesAutoresizingMaskIntoConstraints = false
 
+        // Small glass play badge, top-right, signalling resume.
+        let playBadge = UIView()
+        playBadge.backgroundColor = UIColor(white: 1, alpha: 0.14)
+        playBadge.layer.cornerRadius = 15
+        playBadge.layer.borderWidth = 1
+        playBadge.layer.borderColor = UIColor(white: 1, alpha: 0.28).cgColor
+        playBadge.isUserInteractionEnabled = false
+        playBadge.translatesAutoresizingMaskIntoConstraints = false
+        let playIcon = UIImageView(image: UIImage(
+            systemName: "play.fill",
+            withConfiguration: UIImage.SymbolConfiguration(
+                pointSize: 11, weight: .semibold
+            )
+        ))
+        playIcon.tintColor = .white
+        playIcon.contentMode = .scaleAspectFit
+        playIcon.isUserInteractionEnabled = false
+        playIcon.translatesAutoresizingMaskIntoConstraints = false
+        playBadge.addSubview(playIcon)
+
         card.addSubview(title)
         card.addSubview(time)
         card.addSubview(progress)
+        card.addSubview(playBadge)
         NSLayoutConstraint.activate([
             card.widthAnchor.constraint(equalToConstant: 220),
-            title.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            card.heightAnchor.constraint(equalToConstant: 96),
+            title.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
             title.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            title.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            title.trailingAnchor.constraint(
+                equalTo: playBadge.leadingAnchor, constant: -10
+            ),
+            time.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
             time.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             time.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            time.bottomAnchor.constraint(equalTo: progress.topAnchor, constant: -8),
             progress.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             progress.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            progress.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
-            progress.heightAnchor.constraint(equalToConstant: 3)
+            progress.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+            progress.heightAnchor.constraint(equalToConstant: 3),
+            playBadge.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            playBadge.trailingAnchor.constraint(
+                equalTo: card.trailingAnchor, constant: -14
+            ),
+            playBadge.widthAnchor.constraint(equalToConstant: 30),
+            playBadge.heightAnchor.constraint(equalToConstant: 30),
+            playIcon.centerXAnchor.constraint(
+                equalTo: playBadge.centerXAnchor, constant: 1
+            ),
+            playIcon.centerYAnchor.constraint(equalTo: playBadge.centerYAnchor),
+            playIcon.widthAnchor.constraint(equalToConstant: 12),
+            playIcon.heightAnchor.constraint(equalToConstant: 12)
         ])
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(continueCardTapped(_:)))
@@ -622,18 +699,31 @@ private final class SpeedDialCell: UICollectionViewCell {
     private let imageView = UIImageView()
     private let titleLabel = UILabel()
     private let dashLayer = CAShapeLayer()
+    private let tileFillGradient = CAGradientLayer()
     private let tileBorderGradient = CAGradientLayer()
     private let tileBorderMask = CAShapeLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        tile.backgroundColor = UIColor.white.withAlphaComponent(0.10)
+        tile.backgroundColor = .clear
         tile.layer.cornerRadius = 18
         tile.layer.borderWidth = 0
+        // Vertical glass fill, clipped to the rounded tile by the
+        // layer's own corner radius; the tile itself stays
+        // unclipped so its shadow can render.
+        tileFillGradient.colors = [
+            UIColor.white.withAlphaComponent(0.14).cgColor,
+            UIColor.white.withAlphaComponent(0.05).cgColor
+        ]
+        tileFillGradient.startPoint = CGPoint(x: 0.5, y: 0)
+        tileFillGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        tileFillGradient.cornerRadius = 18
+        tileFillGradient.masksToBounds = true
+        tile.layer.addSublayer(tileFillGradient)
         tile.layer.addSublayer(tileBorderGradient)
         tileBorderGradient.colors = [
-            UIColor.white.withAlphaComponent(0.42).cgColor,
-            UIColor.white.withAlphaComponent(0.08).cgColor
+            UIColor.white.withAlphaComponent(0.35).cgColor,
+            UIColor.white.withAlphaComponent(0.06).cgColor
         ]
         tileBorderGradient.startPoint = CGPoint(x: 0.5, y: 0)
         tileBorderGradient.endPoint = CGPoint(x: 0.5, y: 1)
@@ -642,9 +732,9 @@ private final class SpeedDialCell: UICollectionViewCell {
         tileBorderMask.lineWidth = 1
         tileBorderGradient.mask = tileBorderMask
         tile.layer.shadowColor = UIColor.black.cgColor
-        tile.layer.shadowOpacity = 0.18
-        tile.layer.shadowRadius = 8
-        tile.layer.shadowOffset = CGSize(width: 0, height: 4)
+        tile.layer.shadowOpacity = 0.35
+        tile.layer.shadowRadius = 10
+        tile.layer.shadowOffset = CGSize(width: 0, height: 6)
         tile.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(tile)
         tile.layer.addSublayer(dashLayer)
@@ -711,6 +801,10 @@ private final class SpeedDialCell: UICollectionViewCell {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        tileFillGradient.frame = tile.bounds
+        tile.layer.shadowPath = UIBezierPath(
+            roundedRect: tile.bounds, cornerRadius: 18
+        ).cgPath
         tileBorderGradient.frame = tile.bounds
         tileBorderMask.frame = tile.bounds
         tileBorderMask.path = UIBezierPath(
@@ -737,7 +831,7 @@ private final class SpeedDialCell: UICollectionViewCell {
         tileBorderGradient.isHidden = false
         plusImage.isHidden = true
         letterLabel.text = String(item.title.prefix(1)).uppercased()
-        titleLabel.text = item.title
+        titleLabel.text = Self.shortName(item.title)
         if let favicon {
             setFavicon(favicon)
         } else {
@@ -745,6 +839,21 @@ private final class SpeedDialCell: UICollectionViewCell {
             imageView.isHidden = true
             letterLabel.isHidden = false
         }
+    }
+
+    /// Shortcut captions show only the short name: long titles
+    /// like "YanHH3D | H..." collapse to "YanHH3D". Display only;
+    /// the stored item title is untouched.
+    private static func shortName(_ title: String) -> String {
+        guard title.count > 14 else { return title }
+        for separator in [" | ", "|", " - "] {
+            if let range = title.range(of: separator) {
+                let head = String(title[..<range.lowerBound])
+                    .trimmingCharacters(in: .whitespaces)
+                if !head.isEmpty { return head }
+            }
+        }
+        return title
     }
 
     func configureAdd() {

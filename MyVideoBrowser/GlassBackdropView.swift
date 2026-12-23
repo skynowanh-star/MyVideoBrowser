@@ -61,9 +61,9 @@ final class GlassBackdropView: UIView {
         ])
 
         outerRimLayer.colors = [
-            UIColor.white.withAlphaComponent(0.72).cgColor,
-            UIColor.white.withAlphaComponent(0.18).cgColor,
-            UIColor.white.withAlphaComponent(0.50).cgColor
+            UIColor.white.withAlphaComponent(0.55).cgColor,
+            UIColor.white.withAlphaComponent(0.10).cgColor,
+            UIColor.white.withAlphaComponent(0.32).cgColor
         ]
         outerRimLayer.startPoint = CGPoint(x: 0, y: 0)
         outerRimLayer.endPoint = CGPoint(x: 1, y: 1)
@@ -108,20 +108,44 @@ final class GlassBackdropView: UIView {
     private func applyMode() {
         switch mode {
         case .liquidGlass:
-            blurView.effect = UIBlurEffect(
-                style: .systemUltraThinMaterialDark
-            )
-            tintOverlay.backgroundColor = UIColor(
-                red: 0.14, green: 0.16, blue: 0.22, alpha: 0.28
-            )
+            if let glassEffect = Self.makeSystemGlassEffect() {
+                // iOS 26 Liquid Glass: real refraction, no tint.
+                blurView.effect = glassEffect
+                tintOverlay.isHidden = true
+            } else {
+                blurView.effect = UIBlurEffect(
+                    style: .systemUltraThinMaterialDark
+                )
+                tintOverlay.isHidden = false
+                tintOverlay.backgroundColor = UIColor(
+                    red: 0.14, green: 0.16, blue: 0.22, alpha: 0.12
+                )
+            }
         case .lowPowerScrim:
             // No live blur while video is playing or the device is
             // thermally/power constrained; the rim and shadow keep
             // the floating-glass read without extra GPU work.
             blurView.effect = nil
+            tintOverlay.isHidden = false
             tintOverlay.backgroundColor = UIColor(
                 red: 0.06, green: 0.07, blue: 0.09, alpha: 0.90
             )
         }
+    }
+}
+
+private extension GlassBackdropView {
+    /// UIGlassEffect (iOS 26) resolved at runtime so this file
+    /// still compiles with pre-26 SDKs, where the symbol does not
+    /// exist at compile time. Returns nil below iOS 26 or if the
+    /// class is unavailable; callers fall back to ultra-thin blur.
+    static func makeSystemGlassEffect() -> UIVisualEffect? {
+        guard #available(iOS 26.0, *),
+              let effectClass = NSClassFromString("UIGlassEffect")
+                as? UIVisualEffect.Type
+        else { return nil }
+        let effect = effectClass.init()
+        effect.setValue(true, forKey: "isInteractive")
+        return effect
     }
 }

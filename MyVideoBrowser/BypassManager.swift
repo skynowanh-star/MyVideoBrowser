@@ -128,6 +128,53 @@ final class BypassManager {
         }
     }
 
+    /// Same proxy the web view uses, for URLSession traffic
+    /// (StreamResourceLoader) so AVPlayer can load through the
+    /// bypass tunnel instead of being locked out. Empty when the
+    /// mode is off, iOS < 17, or the endpoint is incomplete / the
+    /// DPI listener is not running yet (caller then tries direct
+    /// and the failure path offers turning bypass off).
+    @available(iOS 17.0, *)
+    func currentProxyConfigurations() -> [ProxyConfiguration] {
+        switch mode {
+        case .off:
+            return []
+        case .dpi:
+            guard dpiProxy.isRunning, dpiProxy.port != 0,
+                  let port = NWEndpoint.Port(rawValue: dpiProxy.port)
+            else { return [] }
+            return [ProxyConfiguration(httpCONNECTProxy:
+                .hostPort(host: "127.0.0.1", port: port))]
+        case .autoProxy:
+            guard !activeAutoProxyHost.isEmpty, activeAutoProxyPort > 0,
+                  let port = NWEndpoint.Port(
+                    rawValue: UInt16(clamping: activeAutoProxyPort))
+            else { return [] }
+            return [ProxyConfiguration(httpCONNECTProxy: .hostPort(
+                host: NWEndpoint.Host(activeAutoProxyHost), port: port))]
+        case .manualProxy:
+            guard !manualProxyHost.isEmpty, manualProxyPort > 0,
+                  let port = NWEndpoint.Port(
+                    rawValue: UInt16(clamping: manualProxyPort))
+            else { return [] }
+            let endpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host(manualProxyHost), port: port)
+            let configuration: ProxyConfiguration
+            switch manualProxyType {
+            case .socks5:
+                configuration = ProxyConfiguration(socksv5Proxy: endpoint)
+            case .http:
+                configuration = ProxyConfiguration(httpCONNECTProxy: endpoint)
+            }
+            if !manualProxyUsername.isEmpty {
+                configuration.applyCredential(
+                    username: manualProxyUsername,
+                    password: manualProxyPassword)
+            }
+            return [configuration]
+        }
+    }
+
     /// Foreground hook: a DPI listener killed in background is revived
     /// and re-applied so browsing does not silently lose the bypass.
     func restartDPIOnForeground(dataStore: WKWebsiteDataStore) {

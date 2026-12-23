@@ -27,6 +27,15 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         config.httpCookieAcceptPolicy = .never
         config.httpMaximumConnectionsPerHost = 6
         config.waitsForConnectivity = true
+        // Route manifest/segment fetches through the same bypass
+        // proxy as WKWebView (DPI local proxy / auto / manual), so
+        // Trình phát works while Vượt chặn is on. No proxy when
+        // bypass is off or unavailable (iOS < 17): direct fetch,
+        // and a real failure surfaces the one-tap alert upstream.
+        if #available(iOS 17.0, *) {
+            config.proxyConfigurations =
+                BypassManager.shared.currentProxyConfigurations()
+        }
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         return URLSession(configuration: config, delegate: self,

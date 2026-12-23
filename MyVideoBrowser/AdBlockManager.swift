@@ -434,11 +434,102 @@ final class AdBlockManager {
             }
             return el.tagName === 'VIDEO' && el.autoplay && el.muted && el.loop;
         }
+
+        // Self-hosted banner guards (viet69-style pages): never hide
+        // the film player, server pickers, site header/nav, or a
+        // login modal, even if they contain wide linked images.
+        function isServerControl(el) {
+            var text = (el.textContent || '').trim();
+            if (/server\s*#?\s*\d/i.test(text) && text.length <= 40) {
+                return true;
+            }
+            if (/(^|[-_\s])server([-_\s]|$)/i.test(elementName(el))) {
+                return true;
+            }
+            var nodes = el.querySelectorAll('a,button,li,span,div');
+            for (var i = 0; i < nodes.length && i < 40; i++) {
+                var t = (nodes[i].textContent || '').trim();
+                if (/^server\s*#?\s*\d/i.test(t) && t.length <= 40) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        function isSiteChrome(el) {
+            if (el.tagName === 'HEADER' || el.tagName === 'NAV') {
+                return true;
+            }
+            var role = el.getAttribute && el.getAttribute('role');
+            if (role === 'navigation' || role === 'banner' ||
+                role === 'dialog' || role === 'alertdialog') {
+                return true;
+            }
+            if (el.querySelector(
+                'header,nav,form,input,textarea,select,' +
+                '[role="navigation"],[role="dialog"]')) {
+                return true;
+            }
+            return false;
+        }
+        function isBannerImage(img) {
+            var r = img.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) { return false; }
+            var wide = r.width >= window.innerWidth * 0.6;
+            var bannerAspect = r.width >= window.innerWidth * 0.4 &&
+                r.width / r.height >= 2.5;
+            var gif = /\.gif($|\?)/i.test(img.src || '');
+            return (wide || bannerAspect) && r.height <= 320 &&
+                (wide || gif || bannerAspect);
+        }
+        function externalBannerLinks(el) {
+            var links = el.querySelectorAll('a[href]');
+            var out = [];
+            for (var i = 0; i < links.length; i++) {
+                var a = links[i];
+                if (!a.hostname || a.hostname === location.hostname) {
+                    continue;
+                }
+                var img = a.querySelector('img');
+                if (img && isBannerImage(img)) { out.push(a); }
+            }
+            if (el.tagName === 'A' && el.hostname &&
+                el.hostname !== location.hostname) {
+                var own = el.querySelector('img');
+                if (own && isBannerImage(own)) { out.push(el); }
+            }
+            return out;
+        }
+        function isSelfHostedBanner(el) {
+            if (isServerControl(el) || isSiteChrome(el)) { return false; }
+            if (el.querySelector('video,iframe')) { return false; }
+            var banners = externalBannerLinks(el);
+            if (!banners.length) { return false; }
+            var style = getComputedStyle(el);
+            var rect = el.getBoundingClientRect();
+            var fixed = style.position === 'fixed' ||
+                style.position === 'sticky';
+            var z = parseInt(style.zIndex || '0', 10);
+            // Floating wide banner pinned over the page.
+            if (fixed && z >= 10 &&
+                rect.width >= window.innerWidth * 0.6) {
+                return true;
+            }
+            // Static stack of >=2 external banner images (GIF/ads
+            // rows above/below the player on heavy-ad pages).
+            var blank = banners.filter(function (a) {
+                return a.target === '_blank';
+            }).length;
+            if (banners.length >= 2 && blank >= 2) { return true; }
+            return false;
+        }
+
         function shouldRemove(el) {
             if (!el || el === document.body ||
                 el === document.documentElement) { return false; }
             if (isProtectedMediaElement(el) ||
-                containsMainVideo(el) || isLegit(el)) { return false; }
+                containsMainVideo(el)) { return false; }
+            if (isSelfHostedBanner(el)) { return true; }
+            if (isLegit(el)) { return false; }
             var style = getComputedStyle(el);
             var rect = el.getBoundingClientRect();
             var name = ((el.id || '') + ' ' +
@@ -462,9 +553,18 @@ final class AdBlockManager {
                 !(el.textContent || '').trim();
             return emptyTransparent;
         }
+        var lastCleanupAt = 0;
         function cleanup() {
+            var now = Date.now();
+            var playing = document.querySelector('video:not([paused])');
+            // While film is playing, scan at most once a second;
+            // banners injected mid-play still get caught, without
+            // hammering layout on heavy pages.
+            if (playing && !playing.paused &&
+                now - lastCleanupAt < 1000) { return; }
+            lastCleanupAt = now;
             var nodes = document.querySelectorAll(
-                'div,a,section,aside,video,iframe');
+                'div,a,section,aside,center,footer,video,iframe');
             // Deepest first so a banner inside a player shell is
             // removed without taking the shell (and main video) out.
             Array.from(nodes).reverse().forEach(function (el) {

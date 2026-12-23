@@ -132,6 +132,7 @@ final class BrowserViewController: UIViewController {
     /// the player as soon as a valid stream/video reports back,
     /// instead of forcing a manual Play tap on the web page first.
     private var pendingPrimeOpen = false
+    private var didRetryAfterDisablingBypass = false
     private var pendingPrimePiP = false
     private var primeTimeoutTask: DispatchWorkItem?
     /// Stream hosts whose native playback already failed (e.g. -12642).
@@ -1934,10 +1935,9 @@ final class BrowserViewController: UIViewController {
     }
 
     private func launchNativePlayer(with stream: CachedStream, pip: Bool = false) {
-        if BypassManager.shared.mode != .off {
-            showToast("Tắt Vượt chặn để mở Trình phát", seconds: 2.5)
-            return
-        }
+        // Vượt chặn no longer locks Trình phát: StreamResourceLoader
+        // fetches through the same bypass proxy as the web view.
+        // Only a real load failure offers the one-tap alert below.
         // Do not pause web or commit candidate before validation:
         // a 403 must leave web playback untouched. onReadyToPlay
         // (first frame) pauses web.
@@ -2066,12 +2066,9 @@ final class BrowserViewController: UIViewController {
 
     private func openPlayer(autoPlay: Bool, pip: Bool = false) {
         _ = autoPlay
-        // Through a proxy/DPI tunnel AVPlayer would bypass the tunnel.
-        // Do not deform the web page into Theater automatically.
-        if BypassManager.shared.mode != .off {
-            showToast("Tắt Vượt chặn để mở Trình phát", seconds: 2.5)
-            return
-        }
+        // Bypass on: native loads via the bypass proxy in
+        // StreamResourceLoader; blob/web-only sources still fall
+        // through to Theater exactly as before.
         syncDetectedSelection()
         if let best = bestDetectedVideo() {
             if let frame = best.frame { activeVideoFrame = frame }
@@ -2224,8 +2221,21 @@ final class BrowserViewController: UIViewController {
             // Restore page insets first; Theater entry then zeroes
             // them again on purpose for full-screen video.
             self.restorePageInsetsAfterPlayer()
-            self.enterTheaterFallback(
-                message: message ?? "Nguồn này chỉ phát được trên web")
+            // Real load failure (after the player's own retries)
+            // while Vượt chặn is on: the stream may only be
+            // reachable direct, or the proxy could not carry it.
+            // Offer one tap to turn bypass off and reopen Trình
+            // phát with the same captured stream; Hủy keeps the
+            // normal Theater fallback.
+            if BypassManager.shared.mode != .off,
+               !self.didRetryAfterDisablingBypass {
+                self.offerDisableBypassAndReopen(
+                    streamURL: streamURL, autoStartPiP: autoStartPiP,
+                    fallbackMessage: message)
+            } else {
+                self.enterTheaterFallback(
+                    message: message ?? "Nguồn này chỉ phát được trên web")
+            }
         }
         player.modalPresentationStyle = .fullScreen
         player.view.backgroundColor = .black
@@ -2264,6 +2274,57 @@ final class BrowserViewController: UIViewController {
             return "\(scheme)://\(host):\(port)"
         }
         return "\(scheme)://\(host)"
+    }
+
+    /// One-tap recovery when Trình phát truly failed to load
+    /// while Vượt chặn was on: turn bypass off, re-apply to the
+    /// data store, then reopen the same stream. No manual steps.
+    private func offerDisableBypassAndReopen(
+        streamURL: URL, autoStartPiP: Bool, fallbackMessage: String?
+    ) {
+        let pageHost = webView.url?.host?.lowercased()
+        // Let the failed player finish dismissing before presenting.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.isNativePlayerPresented,
+                  !self.isTheaterActive,
+                  self.presentedViewController == nil,
+                  self.webView.url?.host?.lowercased() == pageHost
+            else { return }
+            let alert = UIAlertController(
+                title: "Không tải được nguồn phim",
+                message: "Trình phát không tải được khi đang bật "
+                    + "Vượt chặn. Tắt Vượt chặn và mở lại Trình phát?",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(
+                title: "Tắt Vượt chặn & Mở Trình phát",
+                style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.didRetryAfterDisablingBypass = true
+                BypassManager.shared.mode = .off
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = await BypassManager.shared.apply(
+                        to: self.webView.configuration.websiteDataStore)
+                    self.updateShieldButton()
+                    guard !self.isNativePlayerPresented,
+                          self.webView.url?.host?.lowercased() == pageHost
+                    else { return }
+                    // Same captured stream, fresh session inside
+                    // openNativePlayer; no page reload needed since
+                    // the stream URL/headers are already captured.
+                    self.openNativePlayer(
+                        streamURL: streamURL,
+                        autoStartPiP: autoStartPiP)
+                }
+            })
+            alert.addAction(UIAlertAction(
+                title: "Hủy", style: .cancel) { [weak self] _ in
+                self?.enterTheaterFallback(
+                    message: fallbackMessage
+                        ?? "Nguồn này chỉ phát được trên web")
+            })
+            present(alert, animated: true)
+        }
     }
 
     /// Native failed / blob source: play on the web video itself,
@@ -2429,6 +2490,7 @@ extension BrowserViewController: WKNavigationDelegate {
         primeTimeoutTask = nil
         pendingPrimeOpen = false
         pendingPrimePiP = false
+        didRetryAfterDisablingBypass = false
         resetVideoState()
         updateNavigationButtons()
         updatePillButtons()

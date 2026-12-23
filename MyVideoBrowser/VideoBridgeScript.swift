@@ -346,16 +346,19 @@ enum VideoBridgeScript {
         // inject atDocumentStart nhưng player iframe có thể đã tải playlist
         // qua cơ chế khác): quét performance resource entries mỗi 1 giây.
         // reportStream dedup theo URL nên không spam message trùng.
+        var lastPerfIdx = 0;
         function scanPerformanceEntries() {
             if (activeVideo && !activeVideo.paused) { return; }
             try {
                 var entries = performance.getEntriesByType('resource');
-                for (var i = 0; i < entries.length; i++) {
+                if (entries.length < lastPerfIdx) { lastPerfIdx = 0; }
+                for (var i = lastPerfIdx; i < entries.length; i++) {
                     var name = entries[i].name || '';
                     if (/\.(m3u8|mp4)(\?|#|$)/i.test(name)) {
                         reportStream(name, 3);
                     }
                 }
+                lastPerfIdx = entries.length;
             } catch (e) {}
         }
         scanPerformanceEntries();

@@ -513,7 +513,14 @@ final class AdBlockManager {
         "acscdn.com",
         "onclkds.com",
         "monetag.com",
-        "trafficjunky.net"
+        "trafficjunky.net",
+        "histats.com",
+        "whos.amung.us",
+        "clarity.ms",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "mc.yandex.ru",
+        "hotjar.com"
     ]
 
 

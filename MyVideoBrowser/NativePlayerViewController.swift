@@ -267,7 +267,7 @@ final class NativePlayerViewController: UIViewController {
         player = AVPlayer(playerItem: makePlayerItem(referer: referer, origin: origin))
         player.allowsExternalPlayback = true
         player.automaticallyWaitsToMinimizeStalling = true
-        player.currentItem?.preferredForwardBufferDuration = 8
+        player.currentItem?.preferredForwardBufferDuration = 30
 
         playerLayer = AVPlayerLayer(player: player)
         playerLayer.videoGravity = .resizeAspect
@@ -427,7 +427,7 @@ final class NativePlayerViewController: UIViewController {
             effectiveStartTime = resumeTime
             let retryReferer = retryStage == 1 ? referer : (fallbackReferer ?? referer)
             player.replaceCurrentItem(with: makePlayerItem(referer: retryReferer, origin: nil))
-            player.currentItem?.preferredForwardBufferDuration = 8
+            player.currentItem?.preferredForwardBufferDuration = 30
             observeCurrentItemStatus()
             showLoading()
             scheduleNoFrameFallback()

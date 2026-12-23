@@ -25,6 +25,8 @@ final class StreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         config.timeoutIntervalForResource = 3600
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
+        config.httpMaximumConnectionsPerHost = 6
+        config.waitsForConnectivity = true
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         return URLSession(configuration: config, delegate: self,

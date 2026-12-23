@@ -583,9 +583,26 @@ enum VideoBridgeScript {
             if (style) { style.remove(); }
         }
 
+        function isVisibleElement(el) {
+            if (!el) { return false; }
+            var rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        }
+
         window.__myBrowserEnterVideoTheater = function () {
             var v = currentVideo();
             if (!v || window.__myVideoTheater) { return; }
+            // Never hide siblings for a zero-size target (stale
+            // player after a server switch): that leaves a black
+            // screen. Prefer another visible valid video instead.
+            if (!isVisibleElement(v)) {
+                var visible = validVideos().filter(isVisibleElement);
+                if (!visible.length) { return; }
+                visible.sort(function (a, b) {
+                    return scoreVideo(b) - scoreVideo(a);
+                });
+                v = visible[0];
+            }
             activeVideo = v;
             window.__activeVideo = v;
             prepare(v);
@@ -690,7 +707,11 @@ enum VideoBridgeScript {
             var iframes = document.querySelectorAll('iframe');
             for (var i = 0; i < iframes.length; i++) {
                 var src = iframes[i].src || '';
-                if (src === expectedURL) { return iframes[i]; }
+                // A hidden match is the old server's iframe after a
+                // switch; stretching it gives a black screen.
+                if (src === expectedURL && isVisibleElement(iframes[i])) {
+                    return iframes[i];
+                }
             }
             // Loose match: same origin + path (query strings may differ
             // between the iframe src attribute and the frame request URL).
@@ -700,7 +721,8 @@ enum VideoBridgeScript {
                     try {
                         var candidate = new URL(iframes[j].src || '', window.location.href);
                         if (candidate.origin === expected.origin &&
-                            candidate.pathname === expected.pathname) {
+                            candidate.pathname === expected.pathname &&
+                            isVisibleElement(iframes[j])) {
                             return iframes[j];
                         }
                     } catch (e) {}
@@ -726,6 +748,11 @@ enum VideoBridgeScript {
         // Mẫu bắt buộc: state lưu trên window.__myBrowserTheaterState,
         // tuyệt đối không di chuyển iframe trong DOM.
         function enterIframeTheater(iframe) {
+            // Zero-size iframe = stale/hidden player (server
+            // switch). Bail WITHOUT cancelling the find listener
+            // or timer so the URL/largest-iframe fallback can
+            // still pick the iframe that is actually showing.
+            if (!isVisibleElement(iframe)) { return; }
             cancelIframeFind();
             if (iframeTheaterEnabled || window.__myBrowserTheaterState) { return; }
             iframeTheaterEnabled = true;

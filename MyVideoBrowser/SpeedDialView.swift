@@ -14,6 +14,7 @@ final class SpeedDialView: UIView {
     private let stack = UIStackView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
+    private var searchPill: UIControl?
     private let collectionView: UICollectionView
     private var collectionHeight: NSLayoutConstraint?
     private let lastVisitedCard = UIControl()
@@ -56,13 +57,32 @@ final class SpeedDialView: UIView {
     }
 
     private func updateGradientColors() {
-        // Deep edge-to-edge backdrop: #131824 top-center -> #080A0F.
+        // Deep backdrop with a blue tint through the middle/lower
+        // area so the floating glass bars refract against colour
+        // instead of flat black: #141B29 -> #0B0E16 -> #111724.
         gradientLayer.colors = [
-            UIColor(red: 0x13/255, green: 0x18/255, blue: 0x24/255, alpha: 1).cgColor,
-            UIColor(red: 0x08/255, green: 0x0A/255, blue: 0x0F/255, alpha: 1).cgColor
+            UIColor(red: 0x14/255, green: 0x1B/255, blue: 0x29/255, alpha: 1).cgColor,
+            UIColor(red: 0x0B/255, green: 0x0E/255, blue: 0x16/255, alpha: 1).cgColor,
+            UIColor(red: 0x11/255, green: 0x17/255, blue: 0x24/255, alpha: 1).cgColor
+        ]
+        gradientLayer.locations = [
+            NSNumber(value: 0), NSNumber(value: 0.55), NSNumber(value: 1)
         ]
         gradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
         gradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
+    }
+
+    /// While the real address field is being edited on Home, hide
+    /// the brand cluster and the fake search pill so there are not
+    /// two search bars and the address pill never overlaps the
+    /// KinoX logo. Restored when editing ends.
+    func setSearchActive(_ active: Bool) {
+        searchPill?.isUserInteractionEnabled = !active
+        UIView.animate(withDuration: 0.2) {
+            self.titleLabel.alpha = active ? 0 : 1
+            self.subtitleLabel.alpha = active ? 0 : 1
+            self.searchPill?.alpha = active ? 0 : 1
+        }
     }
 
     func refresh() {
@@ -102,6 +122,7 @@ final class SpeedDialView: UIView {
         stack.setCustomSpacing(24, after: subtitleLabel)
 
         let searchPill = makeSearchPill()
+        self.searchPill = searchPill
         stack.addArrangedSubview(searchPill)
         stack.setCustomSpacing(28, after: searchPill)
 

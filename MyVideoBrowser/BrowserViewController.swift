@@ -1129,6 +1129,7 @@ final class BrowserViewController: UIViewController {
     private func showSpeedDial() {
         barsController?.isAutoHideEnabled = false
         addressContainer.isHidden = true
+        speedDialView.setSearchActive(false)
         speedDialView.refresh()
         speedDialView.isHidden = false
         urlTextField.text = ""
@@ -2166,6 +2167,7 @@ final class BrowserViewController: UIViewController {
                 self.lastCurrentTime = position
             }
             self.nextPlaybackSession()
+            self.restorePageInsetsAfterPlayer()
         }
         player.onReadyToPlay = { [weak self] in
             guard let self, self.playbackSessionId == session else { return }
@@ -2181,6 +2183,9 @@ final class BrowserViewController: UIViewController {
             NSLog("KinoX session=%llu native fallback code=%ld",
                   session, code ?? 0)
             self.nextPlaybackSession()
+            // Restore page insets first; Theater entry then zeroes
+            // them again on purpose for full-screen video.
+            self.restorePageInsetsAfterPlayer()
             self.enterTheaterFallback(
                 message: message ?? "Nguồn này chỉ phát được trên web")
         }
@@ -2285,10 +2290,23 @@ final class BrowserViewController: UIViewController {
         navToolbar.isHidden = false
         NSLayoutConstraint.deactivate(theaterConstraints)
         applyAddressBarPosition(AddressBarPosition.current, animated: false)
-        barsController?.updateContentInsets()
+        restorePageInsetsAfterPlayer()
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
         applyForceDark()
+    }
+
+    /// After leaving the player, re-apply the floating-bar content
+    /// insets and, if the page was near the top, snap it back under
+    /// the URL pill instead of leaving the web header tucked under
+    /// the status bar (Theater zeroed the insets/offset on entry).
+    private func restorePageInsetsAfterPlayer() {
+        view.layoutIfNeeded()
+        barsController?.updateContentInsets()
+        if webView.scrollView.contentOffset.y < 20 {
+            webView.scrollView.contentOffset.y =
+                -webView.scrollView.contentInset.top
+        }
     }
 }
 
@@ -2297,6 +2315,9 @@ final class BrowserViewController: UIViewController {
 extension BrowserViewController: UITextFieldDelegate {
     func textFieldDidBeginEditing(_ textField: UITextField) {
         barsController?.isAutoHideEnabled = false
+        if !speedDialView.isHidden {
+            speedDialView.setSearchActive(true)
+        }
         updatePillButtons()
         updateSuggestions()
         if AddressBarPosition.current == .bottom {
@@ -2308,6 +2329,7 @@ extension BrowserViewController: UITextFieldDelegate {
         barsController?.isAutoHideEnabled =
             speedDialView.isHidden && !isTheaterActive
         if !speedDialView.isHidden {
+            speedDialView.setSearchActive(false)
             addressContainer.isHidden = true
         }
         suggestionPanel.isHidden = true
@@ -2503,6 +2525,30 @@ extension BrowserViewController: WKScriptMessageHandler {
         // in a cross-origin iframe; without this, control commands land in
         // the main frame (which has no <video>) and do nothing.
         let isValidVideo = (body["isValidVideo"] as? NSNumber)?.boolValue ?? false
+
+        // Server switch on the same page: a valid video now reports
+        // from a different frame than the one that owns the cached
+        // stream. Drop the old server's stream/candidates before
+        // anything below merges into them, and adopt the new frame
+        // immediately so Theater fallback targets the visible
+        // player instead of the stale (often hidden) old iframe.
+        // Identity is scheme/host/path only: query strings differ
+        // between the iframe request URL and location.href and must
+        // not reset on every event from the same frame.
+        if (event == "videoDetected" || event == "play"), isValidVideo,
+           let frameURL = message.frameInfo.request.url,
+           let currentFrameURL = streamFrameURL, !currentFrameURL.isEmpty,
+           Self.frameIdentity(frameURL.absoluteString)
+               != Self.frameIdentity(currentFrameURL) {
+            TabManager.shared.activeTab?.lastValidStream = nil
+            detectedVideos = []
+            manualSelectedVideoURL = nil
+            detectedStreamURL = nil
+            detectedStreamPriority = Int.max
+            activeVideoFrame = message.frameInfo
+            streamFrameURL = frameURL.absoluteString
+        }
+
         let videoEvents: Set<String> = [
             "videoDetected", "play", "pause", "timeupdate",
             "loadedmetadata", "seeked", "ratechange", "ended",
@@ -2642,6 +2688,18 @@ extension BrowserViewController: WKScriptMessageHandler {
         }
         scheduleAutoOpenFromHistory(event: event, duration: duration)
         updateFloatingButtonVisibility()
+    }
+
+    /// Scheme/host/port/path identity of a frame URL, ignoring
+    /// query and fragment, for server-switch detection.
+    static func frameIdentity(_ urlString: String) -> String {
+        guard let components = URLComponents(string: urlString),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased() else {
+            return urlString
+        }
+        let port = components.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(port)\(components.path)"
     }
 
     static func isCleanStreamURL(_ url: URL) -> Bool {

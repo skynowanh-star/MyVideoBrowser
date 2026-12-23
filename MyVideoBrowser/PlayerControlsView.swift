@@ -83,6 +83,7 @@ final class PlayerControlsView: UIView {
     private let longPressMenuButton = UIButton(type: .system)
     private let seekIntervalMenuButton = UIButton(type: .system)
     private let downloadMenuButton = UIButton(type: .system)
+    private var menuButtonHeightConstraints: [NSLayoutConstraint] = []
     private let nextEpisodeButton = UIButton(type: .system)
     private var nextEpisodeGlass: LiquidGlassView?
     private let hudLabel = UILabel()
@@ -157,6 +158,13 @@ final class PlayerControlsView: UIView {
         titleLabel.isHidden = bounds.width < 420
             || (titleLabel.text?.isEmpty ?? true)
         bottomRightStack?.isHidden = bounds.width < 520
+        // Side-menu rows: 40pt portrait, 38pt landscape; the menu
+        // scrolls internally instead of overflowing the seek bar.
+        let rowHeight: CGFloat = bounds.width > bounds.height ? 38 : 40
+        for constraint in menuButtonHeightConstraints
+        where constraint.constant != rowHeight {
+            constraint.constant = rowHeight
+        }
     }
 
     // MARK: - Public API
@@ -495,7 +503,51 @@ final class PlayerControlsView: UIView {
         menuStack.axis = .vertical
         menuStack.spacing = 2
         menuStack.translatesAutoresizingMaskIntoConstraints = false
-        sideMenuView.contentView.addSubview(menuStack)
+        // Scrollable menu card: in landscape the full row list is
+        // taller than the space between the top capsule and the
+        // seek bar, so the rows scroll inside the glass card.
+        let menuScrollView = UIScrollView()
+        menuScrollView.showsVerticalScrollIndicator = false
+        menuScrollView.alwaysBounceVertical = false
+        menuScrollView.translatesAutoresizingMaskIntoConstraints = false
+        sideMenuView.contentView.addSubview(menuScrollView)
+        menuScrollView.addSubview(menuStack)
+        // Preferred height = full menu; the required bottom cap
+        // below wins in landscape and the scroll view takes over.
+        let preferredMenuHeight = menuScrollView.heightAnchor
+            .constraint(equalTo: menuStack.heightAnchor, constant: 24)
+        preferredMenuHeight.priority = .defaultHigh
+        menuButtonHeightConstraints = [
+            lockMenuButton, sleepMenuButton, rateMenuButton,
+            gesturesMenuButton, longPressMenuButton,
+            seekIntervalMenuButton, downloadMenuButton
+        ].map { $0.heightAnchor.constraint(equalToConstant: 40) }
+        NSLayoutConstraint.activate([
+            menuScrollView.topAnchor.constraint(
+                equalTo: sideMenuView.contentView.topAnchor),
+            menuScrollView.leadingAnchor.constraint(
+                equalTo: sideMenuView.contentView.leadingAnchor),
+            menuScrollView.trailingAnchor.constraint(
+                equalTo: sideMenuView.contentView.trailingAnchor),
+            menuScrollView.bottomAnchor.constraint(
+                equalTo: sideMenuView.contentView.bottomAnchor),
+            menuStack.topAnchor.constraint(
+                equalTo: menuScrollView.contentLayoutGuide.topAnchor,
+                constant: 12),
+            menuStack.bottomAnchor.constraint(
+                equalTo: menuScrollView.contentLayoutGuide.bottomAnchor,
+                constant: -12),
+            menuStack.leadingAnchor.constraint(
+                equalTo: menuScrollView.contentLayoutGuide.leadingAnchor,
+                constant: 12),
+            menuStack.trailingAnchor.constraint(
+                equalTo: menuScrollView.contentLayoutGuide.trailingAnchor,
+                constant: -12),
+            menuStack.widthAnchor.constraint(
+                equalTo: menuScrollView.frameLayoutGuide.widthAnchor,
+                constant: -24),
+            preferredMenuHeight
+        ] + menuButtonHeightConstraints)
         updateMenuTitles()
 
         // Center cluster: glass circles 48 | 64 | 48
@@ -707,17 +759,10 @@ final class PlayerControlsView: UIView {
             sideMenuView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
             sideMenuView.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             sideMenuView.widthAnchor.constraint(equalToConstant: 240),
-            menuStack.topAnchor.constraint(equalTo: sideMenuView.contentView.topAnchor, constant: 12),
-            menuStack.bottomAnchor.constraint(equalTo: sideMenuView.contentView.bottomAnchor, constant: -12),
-            menuStack.leadingAnchor.constraint(equalTo: sideMenuView.contentView.leadingAnchor, constant: 12),
-            menuStack.trailingAnchor.constraint(equalTo: sideMenuView.contentView.trailingAnchor, constant: -12),
-            lockMenuButton.heightAnchor.constraint(equalToConstant: 44),
-            sleepMenuButton.heightAnchor.constraint(equalToConstant: 44),
-            rateMenuButton.heightAnchor.constraint(equalToConstant: 44),
-            gesturesMenuButton.heightAnchor.constraint(equalToConstant: 44),
-            longPressMenuButton.heightAnchor.constraint(equalToConstant: 44),
-            seekIntervalMenuButton.heightAnchor.constraint(equalToConstant: 44),
-            downloadMenuButton.heightAnchor.constraint(equalToConstant: 44),
+            // Never overlap the +90s pill / seek capsule, even in
+            // landscape: the card is capped and scrolls internally.
+            sideMenuView.bottomAnchor.constraint(
+                lessThanOrEqualTo: bottomBar.topAnchor, constant: -10),
 
             unlock.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             unlock.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 8),

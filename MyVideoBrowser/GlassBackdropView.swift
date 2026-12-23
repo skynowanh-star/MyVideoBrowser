@@ -61,9 +61,9 @@ final class GlassBackdropView: UIView {
         ])
 
         outerRimLayer.colors = [
-            UIColor.white.withAlphaComponent(0.75).cgColor,
+            UIColor.white.withAlphaComponent(0.72).cgColor,
             UIColor.white.withAlphaComponent(0.18).cgColor,
-            UIColor.white.withAlphaComponent(0.55).cgColor
+            UIColor.white.withAlphaComponent(0.50).cgColor
         ]
         outerRimLayer.startPoint = CGPoint(x: 0, y: 0)
         outerRimLayer.endPoint = CGPoint(x: 1, y: 1)
@@ -112,7 +112,7 @@ final class GlassBackdropView: UIView {
                 style: .systemUltraThinMaterialDark
             )
             tintOverlay.backgroundColor = UIColor(
-                red: 0.07, green: 0.09, blue: 0.12, alpha: 0.58
+                red: 0.14, green: 0.16, blue: 0.22, alpha: 0.28
             )
         case .lowPowerScrim:
             // No live blur while video is playing or the device is

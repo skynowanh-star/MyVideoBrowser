@@ -108,6 +108,27 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
         reload.addTarget(self, action: #selector(reloadTapped), for: .touchUpInside)
         // More keeps its UIMenu as primary action; refresh it on touch.
         more.addTarget(self, action: #selector(moreTouched), for: .touchDown)
+        // All bar foreground is in the hierarchy by now; give
+        // icons/text a soft shadow so they stay readable over
+        // the clearer glass core.
+        if let addressContainer { applyForegroundShadow(addressContainer) }
+        if let bottomBar { applyForegroundShadow(bottomBar) }
+    }
+
+    private func applyForegroundShadow(_ view: UIView) {
+        if view is UIButton || view is UILabel
+            || view is UITextField || view is UIImageView {
+            view.clipsToBounds = false
+            view.layer.shadowColor = UIColor.black.cgColor
+            view.layer.shadowOpacity = 0.45
+            view.layer.shadowRadius = 4
+            view.layer.shadowOffset = CGSize(width: 0, height: 1)
+        }
+        // Button/text-field layers already shadow their whole
+        // content; recursing into their internal image/label
+        // subviews would double the shadow.
+        guard !(view is UIButton), !(view is UITextField) else { return }
+        view.subviews.forEach { applyForegroundShadow($0) }
     }
 
     func attach(webView: WKWebView) {

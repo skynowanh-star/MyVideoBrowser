@@ -22,9 +22,12 @@ final class GlassBackdropView: UIView {
 
     private let blurView = UIVisualEffectView(effect: nil)
     private let tintOverlay = UIView()
+    private let refractionSheenLayer = CAGradientLayer()
     private let outerRimLayer = CAGradientLayer()
+    private let verticalRimLayer = CAGradientLayer()
     private let innerHairlineLayer = CAShapeLayer()
     private let outerMaskLayer = CAShapeLayer()
+    private let verticalMaskLayer = CAShapeLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -62,18 +65,58 @@ final class GlassBackdropView: UIView {
             tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
-        outerRimLayer.colors = [
-            UIColor.white.withAlphaComponent(0.75).cgColor,
-            UIColor.white.withAlphaComponent(0.15).cgColor,
-            UIColor.white.withAlphaComponent(0.45).cgColor
+        // Lens-like refraction wash: clear through the core, a
+        // soft catch-light at each end of the pill.
+        refractionSheenLayer.colors = [
+            UIColor.white.withAlphaComponent(0.20).cgColor,
+            UIColor.white.withAlphaComponent(0.0).cgColor,
+            UIColor.white.withAlphaComponent(0.0).cgColor,
+            UIColor.white.withAlphaComponent(0.20).cgColor
         ]
-        outerRimLayer.startPoint = CGPoint(x: 0.5, y: 0)
-        outerRimLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        refractionSheenLayer.locations = [0, 0.28, 0.72, 1]
+        refractionSheenLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        refractionSheenLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        refractionSheenLayer.masksToBounds = true
+        layer.addSublayer(refractionSheenLayer)
+
+        // Horizontal rim: bright refraction at both ends, a faint
+        // violet/pink cast on the left and warm amber on the
+        // right, quiet through the middle so poster colours are
+        // not overwhelmed.
+        outerRimLayer.colors = [
+            UIColor(red: 0.78, green: 0.62, blue: 1.0, alpha: 0.32).cgColor,
+            UIColor.white.withAlphaComponent(0.95).cgColor,
+            UIColor.white.withAlphaComponent(0.18).cgColor,
+            UIColor.white.withAlphaComponent(0.10).cgColor,
+            UIColor.white.withAlphaComponent(0.18).cgColor,
+            UIColor.white.withAlphaComponent(0.95).cgColor,
+            UIColor(red: 1.0, green: 0.72, blue: 0.48, alpha: 0.30).cgColor
+        ]
+        outerRimLayer.locations = [0, 0.07, 0.28, 0.5, 0.72, 0.93, 1]
+        outerRimLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        outerRimLayer.endPoint = CGPoint(x: 1, y: 0.5)
         outerMaskLayer.fillColor = UIColor.clear.cgColor
         outerMaskLayer.strokeColor = UIColor.black.cgColor
-        outerMaskLayer.lineWidth = 1.0
+        outerMaskLayer.lineWidth = 1.2
         outerRimLayer.mask = outerMaskLayer
         layer.addSublayer(outerRimLayer)
+
+        // Vertical rim so the top and bottom edges catch light
+        // too: bright on top, quiet in the middle, a softer
+        // bounce along the bottom.
+        verticalRimLayer.colors = [
+            UIColor.white.withAlphaComponent(0.85).cgColor,
+            UIColor.white.withAlphaComponent(0.12).cgColor,
+            UIColor.white.withAlphaComponent(0.45).cgColor
+        ]
+        verticalRimLayer.locations = [0, 0.5, 1]
+        verticalRimLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        verticalRimLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        verticalMaskLayer.fillColor = UIColor.clear.cgColor
+        verticalMaskLayer.strokeColor = UIColor.black.cgColor
+        verticalMaskLayer.lineWidth = 1.0
+        verticalRimLayer.mask = verticalMaskLayer
+        layer.addSublayer(verticalRimLayer)
 
         innerHairlineLayer.fillColor = UIColor.clear.cgColor
         innerHairlineLayer.strokeColor =
@@ -91,12 +134,23 @@ final class GlassBackdropView: UIView {
         blurView.layer.cornerRadius = radius
         blurView.layer.masksToBounds = true
 
+        refractionSheenLayer.frame = bounds
+        refractionSheenLayer.cornerRadius = radius
+
         outerRimLayer.frame = bounds
         outerMaskLayer.frame = bounds
-        let outerRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let outerRect = bounds.insetBy(dx: 0.6, dy: 0.6)
         outerMaskLayer.path = UIBezierPath(
             roundedRect: outerRect,
-            cornerRadius: max(0, radius - 0.5)
+            cornerRadius: max(0, radius - 0.6)
+        ).cgPath
+
+        verticalRimLayer.frame = bounds
+        verticalMaskLayer.frame = bounds
+        let verticalRect = bounds.insetBy(dx: 1.4, dy: 1.4)
+        verticalMaskLayer.path = UIBezierPath(
+            roundedRect: verticalRect,
+            cornerRadius: max(0, verticalRect.height / 2)
         ).cgPath
 
         let innerRect = bounds.insetBy(dx: 1.8, dy: 1.8)
@@ -122,10 +176,12 @@ final class GlassBackdropView: UIView {
             // Reduce the material's default frost so the bars read
             // clearer, while the rim + parent shadow keep the pill
             // boundary visible on white pages.
-            blurView.alpha = 0.75
+            blurView.alpha = 0.40
+            // Clear core: no grey frost over the blurred page.
             tintOverlay.isHidden = false
-            tintOverlay.backgroundColor =
-                UIColor.white.withAlphaComponent(0.04)
+            tintOverlay.alpha = 0.0
+            tintOverlay.backgroundColor = .clear
+            refractionSheenLayer.opacity = 1.0
         case .lowPowerScrim:
             // No live blur while video is playing or the device is
             // thermally/power constrained; the rim and shadow keep
@@ -133,6 +189,8 @@ final class GlassBackdropView: UIView {
             blurView.effect = nil
             blurView.alpha = 1.0
             tintOverlay.isHidden = false
+            tintOverlay.alpha = 1.0
+            refractionSheenLayer.opacity = 0.35
             tintOverlay.backgroundColor = UIColor(
                 red: 0.06, green: 0.07, blue: 0.09, alpha: 0.90
             )

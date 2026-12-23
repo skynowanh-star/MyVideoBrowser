@@ -43,6 +43,8 @@ final class GlassBackdropView: UIView {
 
         blurView.translatesAutoresizingMaskIntoConstraints = false
         blurView.isUserInteractionEnabled = false
+        blurView.backgroundColor = .clear
+        blurView.contentView.backgroundColor = .clear
         addSubview(blurView)
 
         tintOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -61,15 +63,15 @@ final class GlassBackdropView: UIView {
         ])
 
         outerRimLayer.colors = [
-            UIColor.white.withAlphaComponent(0.55).cgColor,
-            UIColor.white.withAlphaComponent(0.10).cgColor,
-            UIColor.white.withAlphaComponent(0.32).cgColor
+            UIColor.white.withAlphaComponent(0.75).cgColor,
+            UIColor.white.withAlphaComponent(0.15).cgColor,
+            UIColor.white.withAlphaComponent(0.45).cgColor
         ]
-        outerRimLayer.startPoint = CGPoint(x: 0, y: 0)
-        outerRimLayer.endPoint = CGPoint(x: 1, y: 1)
+        outerRimLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        outerRimLayer.endPoint = CGPoint(x: 0.5, y: 1)
         outerMaskLayer.fillColor = UIColor.clear.cgColor
         outerMaskLayer.strokeColor = UIColor.black.cgColor
-        outerMaskLayer.lineWidth = 1.2
+        outerMaskLayer.lineWidth = 1.0
         outerRimLayer.mask = outerMaskLayer
         layer.addSublayer(outerRimLayer)
 
@@ -91,10 +93,10 @@ final class GlassBackdropView: UIView {
 
         outerRimLayer.frame = bounds
         outerMaskLayer.frame = bounds
-        let outerRect = bounds.insetBy(dx: 0.6, dy: 0.6)
+        let outerRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         outerMaskLayer.path = UIBezierPath(
             roundedRect: outerRect,
-            cornerRadius: max(0, radius - 0.6)
+            cornerRadius: max(0, radius - 0.5)
         ).cgPath
 
         let innerRect = bounds.insetBy(dx: 1.8, dy: 1.8)
@@ -108,19 +110,18 @@ final class GlassBackdropView: UIView {
     private func applyMode() {
         switch mode {
         case .liquidGlass:
-            if let glassEffect = Self.makeSystemGlassEffect() {
-                // iOS 26 Liquid Glass: real refraction, no tint.
-                blurView.effect = glassEffect
-                tintOverlay.isHidden = true
-            } else {
-                blurView.effect = UIBlurEffect(
-                    style: .systemUltraThinMaterialDark
-                )
-                tintOverlay.isHidden = false
-                tintOverlay.backgroundColor = UIColor(
-                    red: 0.14, green: 0.16, blue: 0.22, alpha: 0.12
-                )
-            }
+            // Adaptive ultra-thin material: light over light pages,
+            // dark over dark pages, so web content scrolls visibly
+            // blurred under the bars instead of solid black. The
+            // dynamic iOS 26 glass class is deliberately not used:
+            // resolved at runtime without the iOS 26 SDK it renders
+            // opaque black on device.
+            blurView.effect = UIBlurEffect(
+                style: .systemUltraThinMaterial
+            )
+            tintOverlay.isHidden = false
+            tintOverlay.backgroundColor =
+                UIColor.white.withAlphaComponent(0.08)
         case .lowPowerScrim:
             // No live blur while video is playing or the device is
             // thermally/power constrained; the rim and shadow keep
@@ -134,24 +135,3 @@ final class GlassBackdropView: UIView {
     }
 }
 
-private extension GlassBackdropView {
-    /// UIGlassEffect (iOS 26) resolved at runtime so this file
-    /// still compiles with pre-26 SDKs, where the symbol does not
-    /// exist at compile time. Returns nil below iOS 26 or if the
-    /// class is unavailable; callers fall back to ultra-thin blur.
-    static func makeSystemGlassEffect() -> UIVisualEffect? {
-        guard #available(iOS 26.0, *),
-              let effectClass = NSClassFromString("UIGlassEffect")
-                as? UIVisualEffect.Type
-        else { return nil }
-        let effect = effectClass.init()
-        // Never set isInteractive via KVC: UIGlassEffect is not
-        // KVC-compliant for that key on device and setValue throws
-        // an uncatchable NSException, crashing at launch. Only
-        // enable interaction when the setter actually exists.
-        if effect.responds(to: NSSelectorFromString("setInteractive:")) {
-            effect.setValue(true, forKey: "interactive")
-        }
-        return effect
-    }
-}

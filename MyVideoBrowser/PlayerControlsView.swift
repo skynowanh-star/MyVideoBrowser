@@ -652,15 +652,15 @@ final class PlayerControlsView: UIView {
         ])
         bottomBar.addSubview(bottomCapsule)
 
-        hudLabel.textColor = .white
-        hudLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        // Prompt text only: no background box, small faded white text
+        // with a shadow so it stays readable on bright scenes.
+        hudLabel.textColor = UIColor.white.withAlphaComponent(0.78)
+        hudLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         hudLabel.textAlignment = .center
-        hudLabel.numberOfLines = 2
+        hudLabel.numberOfLines = 1
         hudLabel.adjustsFontSizeToFitWidth = true
         hudLabel.minimumScaleFactor = 0.7
-        hudLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        hudLabel.layer.cornerRadius = 10
-        hudLabel.layer.masksToBounds = true
+        hudLabel.backgroundColor = .clear
         hudLabel.applyGlassContentShadow()
         hudLabel.alpha = 0
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -781,13 +781,15 @@ final class PlayerControlsView: UIView {
             centerControlsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
 
-            // HUD sits ABOVE the center cluster, never over Play.
+            // HUD prompt sits near the top edge, just below the top
+            // glass capsule (8pt margin + 48pt tall), never over Play.
             hudLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            hudLabel.bottomAnchor.constraint(equalTo: centerControlsStack.topAnchor, constant: -24),
-            hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            hudLabel.topAnchor.constraint(
+                equalTo: safeAreaLayoutGuide.topAnchor, constant: 64),
+            hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             hudLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
             hudLabel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            hudLabel.heightAnchor.constraint(equalToConstant: 44),
+            hudLabel.heightAnchor.constraint(equalToConstant: 24),
 
             introGlass.trailingAnchor.constraint(
                 equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12
@@ -944,11 +946,11 @@ final class PlayerControlsView: UIView {
             setSideMenuOpen(false, animated: false)
             hideControls()
             unlockGlass?.isHidden = false
-            showHUD("🔒 Đã khóa")
+            showHUD("Đã khóa")
         } else {
             unlockGlass?.isHidden = true
             showControls()
-            showHUD("🔓 Đã mở khóa")
+            showHUD("Đã mở khóa")
         }
     }
 
@@ -1149,7 +1151,7 @@ final class PlayerControlsView: UIView {
     @objc private func loopTapped() {
         isLooping.toggle()
         updateLoopButton()
-        showHUD(isLooping ? "🔁 Lặp lại: Bật" : "🔁 Lặp lại: Tắt")
+        showHUD(isLooping ? "Lặp lại: Bật" : "Lặp lại: Tắt")
         delegate?.playerControls(self, didToggleLoop: isLooping)
         scheduleAutoHide()
     }
@@ -1238,7 +1240,7 @@ final class PlayerControlsView: UIView {
             : nil
         updateMenuTitles()
         if minutes > 0 {
-            showHUD("🌙 Tắt sau \(minutes) phút")
+            showHUD("Tắt sau \(minutes) phút")
             sleepTimer = Timer.scheduledTimer(
                 withTimeInterval: TimeInterval(minutes * 60),
                 repeats: false
@@ -1247,11 +1249,11 @@ final class PlayerControlsView: UIView {
                 self.sleepMinutes = 0
                 self.sleepEndDate = nil
                 self.updateMenuTitles()
-                self.showHUD("🌙 Đã hẹn giờ tắt")
+                self.showHUD("Đã hẹn giờ tắt")
                 self.delegate?.playerControlsSleepTimerDidFire(self)
             }
         } else {
-            showHUD("🌙 Đã tắt hẹn giờ")
+            showHUD("Đã tắt hẹn giờ")
         }
         scheduleAutoHide()
     }
@@ -1328,7 +1330,7 @@ final class PlayerControlsView: UIView {
             setSideMenuOpen(false, animated: true)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             let speed = Double(PlayerPreferences.shared.longPressSpeed)
-            showHUD("⏩ \(Self.formatRate(speed))", duration: 60)
+            showHUD("\(Self.formatRate(speed))", duration: 60)
             delegate?.playerControls(self, didSetTemporaryRate: speed)
         case .ended, .cancelled, .failed:
             guard isBoosting else { return }
@@ -1387,11 +1389,11 @@ final class PlayerControlsView: UIView {
                 if panStartLocation.x < bounds.width / 2 {
                     let brightness = min(max(panStartBrightness + delta, 0), 1)
                     UIScreen.main.brightness = brightness
-                    showHUD("☀ \(Int((brightness * 100).rounded()))%")
+                    showHUD("Độ sáng \(Int((brightness * 100).rounded()))%")
                 } else {
                     let volume = min(max(panStartVolume + Float(delta), 0), 1)
                     setSystemVolume(volume)
-                    showHUD("🔊 \(Int((volume * 100).rounded()))%")
+                    showHUD("Âm lượng \(Int((volume * 100).rounded()))%")
                 }
             case .horizontal:
                 if abs(translation.x) > 40 {

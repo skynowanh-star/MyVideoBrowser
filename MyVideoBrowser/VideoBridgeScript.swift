@@ -1149,9 +1149,14 @@ enum VideoBridgeScript {
     })();
     """#
 
-    /// Pause receiver in EVERY frame (document end). Opening the
-    /// native player only pauses web videos; it never synthetic-clicks
-    /// Play, mutates currentTime, or deforms the web player DOM/CSS.
+    /// Pause/prime receiver in EVERY frame (document end).
+    /// KINOX_PAUSE_ALL pauses web videos when the native player
+    /// opens. KINOX_PRIME_PLAY ("phát mồi") kick-starts source
+    /// loading when the user taps Trình phát before anything was
+    /// captured: play() a valid paused <video>, otherwise click
+    /// the web player's big-play button once. Both relay into
+    /// child iframes. Neither mutates currentTime nor deforms
+    /// the web player DOM/CSS.
     static let frameKickerSource: String = #"""
     (function() {
       if (window.__kinoxFramePauseReceiver) return;
@@ -1161,12 +1166,73 @@ enum VideoBridgeScript {
           try { f.contentWindow.postMessage(msg, '*'); } catch(e) {}
         });
       }
-      window.addEventListener('message', e => {
-        if (!e.data || e.data.type !== 'KINOX_PAUSE_ALL') return;
-        document.querySelectorAll('video').forEach(v => {
-          try { v.pause(); } catch(err) {}
+      function isVisible(el) {
+        try {
+          var r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          var s = window.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden';
+        } catch(err) { return false; }
+      }
+      function primePlay() {
+        var videos = Array.prototype.slice.call(
+          document.querySelectorAll('video'));
+        var valid = videos.filter(function(v) {
+          try {
+            return typeof window.__kinoxIsAdBannerVideo !== 'function'
+              || !window.__kinoxIsAdBannerVideo(v);
+          } catch(err) { return true; }
         });
-        broadcast({type:'KINOX_PAUSE_ALL'});
+        if (valid.some(function(v) { return !v.paused; })) return;
+        var playable = valid.filter(function(v) {
+          return v.paused && (v.currentSrc || v.src);
+        });
+        playable.sort(function(a, b) {
+          var ra = a.getBoundingClientRect();
+          var rb = b.getBoundingClientRect();
+          return (rb.width * rb.height) - (ra.width * ra.height);
+        });
+        if (playable.length) {
+          try {
+            var p = playable[0].play();
+            if (p && p.catch) p.catch(function(){});
+          } catch(err) {}
+          return;
+        }
+        // No loaded <video> yet: one click on the big-play button.
+        // Guard against repeat primes toggling pause within 4s.
+        var now = Date.now();
+        if (window.__kinoxPrimeClickedAt
+            && now - window.__kinoxPrimeClickedAt < 4000) return;
+        var selectors = [
+          '.jw-display-icon-container', '.vjs-big-play-button',
+          '.plyr__control--overlaid', '.art-state',
+          '.dplayer-play-icon', '[class*="big-play"]',
+          '[class*="play-btn"]'
+        ];
+        for (var i = 0; i < selectors.length; i++) {
+          var els = document.querySelectorAll(selectors[i]);
+          for (var j = 0; j < els.length; j++) {
+            if (isVisible(els[j])) {
+              window.__kinoxPrimeClickedAt = now;
+              try { els[j].click(); } catch(err) {}
+              return;
+            }
+          }
+        }
+      }
+      window.addEventListener('message', e => {
+        if (!e.data) return;
+        if (e.data.type === 'KINOX_PAUSE_ALL') {
+          document.querySelectorAll('video').forEach(v => {
+            try { v.pause(); } catch(err) {}
+          });
+          broadcast({type:'KINOX_PAUSE_ALL'});
+          return;
+        }
+        if (e.data.type !== 'KINOX_PRIME_PLAY') return;
+        primePlay();
+        broadcast({type:'KINOX_PRIME_PLAY'});
       });
     })();
     """#

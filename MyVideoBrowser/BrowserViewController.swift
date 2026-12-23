@@ -127,6 +127,13 @@ final class BrowserViewController: UIViewController {
         }
     }
     private var lastAutoOpenAt: Date?
+    /// "Phát mồi": user tapped Trình phát/PiP before any source was
+    /// captured. We prime web playback (KINOX_PRIME_PLAY) and open
+    /// the player as soon as a valid stream/video reports back,
+    /// instead of forcing a manual Play tap on the web page first.
+    private var pendingPrimeOpen = false
+    private var pendingPrimePiP = false
+    private var primeTimeoutTask: DispatchWorkItem?
     /// Stream hosts whose native playback already failed (e.g. -12642).
     /// Reopening one only toasts instead of flashing a black player or
     /// automatically deforming the page into Theater.
@@ -1666,6 +1673,10 @@ final class BrowserViewController: UIViewController {
     }
 
     private func resetVideoState() {
+        primeTimeoutTask?.cancel()
+        primeTimeoutTask = nil
+        pendingPrimeOpen = false
+        pendingPrimePiP = false
         activeVideoFrame = nil
         detectedVideos = []
         manualSelectedVideoURL = nil
@@ -1851,8 +1862,8 @@ final class BrowserViewController: UIViewController {
 
     /// Sticky-pill launch request. Direct clean src wins; blob:/empty
     /// (typical while paused) reuses the tab cache; with no captured
-    /// source yet we only toast — never synthetic-click Play and never
-    /// open an empty/black player.
+    /// source yet we prime web playback ("phát mồi") and open as soon
+    /// as a valid source reports back — never an empty/black player.
     private var isSocialFeed: Bool {
         let host = (webView?.url?.host ?? "").lowercased()
         return ["facebook.com", "tiktok.com", "instagram.com",
@@ -1892,7 +1903,34 @@ final class BrowserViewController: UIViewController {
             openPlayer(autoPlay: false, pip: pip)
             return
         }
-        showToast("Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5)
+        primeAndOpenPlayer(pip: pip)
+    }
+
+    /// No direct URL, no cached stream, no detected video yet:
+    /// ask every frame to start loading its source (play() the
+    /// <video> or click the web player's big-play button), then
+    /// open the KinoX player from userContentController as soon
+    /// as a clean stream / valid video reports back. Times out
+    /// after 4s back to the manual-Play toast.
+    private func primeAndOpenPlayer(pip: Bool) {
+        primeTimeoutTask?.cancel()
+        pendingPrimeOpen = true
+        pendingPrimePiP = pip
+        showToast("Đang nạp nguồn phim...", seconds: 4)
+        broadcastToFrames("KINOX_PRIME_PLAY")
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingPrimeOpen else { return }
+            self.pendingPrimeOpen = false
+            self.pendingPrimePiP = false
+            self.primeTimeoutTask = nil
+            self.showToast(
+                "Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5
+            )
+        }
+        primeTimeoutTask = task
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 4, execute: task
+        )
     }
 
     private func launchNativePlayer(with stream: CachedStream, pip: Bool = false) {
@@ -2384,6 +2422,13 @@ extension BrowserViewController: WKNavigationDelegate {
             }
             tab.currentPageBaseURL = newURL.absoluteString
         }
+        // Navigating away cancels any pending prime-open so a late
+        // report from the old page cannot open the player here.
+        // (resetVideoState below also clears it; explicit per spec.)
+        primeTimeoutTask?.cancel()
+        primeTimeoutTask = nil
+        pendingPrimeOpen = false
+        pendingPrimePiP = false
         resetVideoState()
         updateNavigationButtons()
         updatePillButtons()
@@ -2685,6 +2730,30 @@ extension BrowserViewController: WKScriptMessageHandler {
         }
         if event == "ended" {
             isVideoPlaying = false
+        }
+        // "Phát mồi" payoff: the primed web playback just reported
+        // a clean stream or a valid video. State above (candidates,
+        // activeVideoFrame, streamFrameURL) is already merged, so
+        // openPlayer reads the fresh source. Clear pending first
+        // so this opens exactly once and never re-primes on failure.
+        if pendingPrimeOpen {
+            let cleanStream = ((body["url"] as? String)
+                ?? (body["streamURL"] as? String))
+                .flatMap(URL.init(string:))
+                .map(Self.isCleanStreamURL) ?? false
+            let primeEvidence = (event == "streamDetected" && cleanStream)
+                || ((event == "videoDetected" || event == "play")
+                    && isValidVideo)
+            if primeEvidence {
+                primeTimeoutTask?.cancel()
+                primeTimeoutTask = nil
+                pendingPrimeOpen = false
+                let pip = pendingPrimePiP
+                pendingPrimePiP = false
+                if !isNativePlayerPresented, !isTheaterActive {
+                    openPlayer(autoPlay: true, pip: pip)
+                }
+            }
         }
         scheduleAutoOpenFromHistory(event: event, duration: duration)
         updateFloatingButtonVisibility()

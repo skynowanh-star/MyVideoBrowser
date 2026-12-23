@@ -119,14 +119,19 @@ final class GlassBackdropView: UIView {
             blurView.effect = UIBlurEffect(
                 style: .systemUltraThinMaterial
             )
+            // Reduce the material's default frost so the bars read
+            // clearer, while the rim + parent shadow keep the pill
+            // boundary visible on white pages.
+            blurView.alpha = 0.75
             tintOverlay.isHidden = false
             tintOverlay.backgroundColor =
-                UIColor.white.withAlphaComponent(0.08)
+                UIColor.white.withAlphaComponent(0.04)
         case .lowPowerScrim:
             // No live blur while video is playing or the device is
             // thermally/power constrained; the rim and shadow keep
             // the floating-glass read without extra GPU work.
             blurView.effect = nil
+            blurView.alpha = 1.0
             tintOverlay.isHidden = false
             tintOverlay.backgroundColor = UIColor(
                 red: 0.06, green: 0.07, blue: 0.09, alpha: 0.90

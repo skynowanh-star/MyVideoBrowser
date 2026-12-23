@@ -145,7 +145,13 @@ private extension GlassBackdropView {
                 as? UIVisualEffect.Type
         else { return nil }
         let effect = effectClass.init()
-        effect.setValue(true, forKey: "isInteractive")
+        // Never set isInteractive via KVC: UIGlassEffect is not
+        // KVC-compliant for that key on device and setValue throws
+        // an uncatchable NSException, crashing at launch. Only
+        // enable interaction when the setter actually exists.
+        if effect.responds(to: NSSelectorFromString("setInteractive:")) {
+            effect.setValue(true, forKey: "interactive")
+        }
         return effect
     }
 }

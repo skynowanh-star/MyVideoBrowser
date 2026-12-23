@@ -170,7 +170,7 @@ final class BrowserViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = ThemeManager.background
+        view.backgroundColor = UIColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
         configureAudioSession()
         setupWebView()
         setupGlassBrowserUI()
@@ -1239,10 +1239,12 @@ final class BrowserViewController: UIViewController {
             ),
             floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
 
-            speedDialView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            speedDialView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            speedDialView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            speedDialView.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -8),
+            // Start Page is edge-to-edge (bars float above it), so
+            // no white strip can show at the status bar or bottom.
+            speedDialView.topAnchor.constraint(equalTo: view.topAnchor),
+            speedDialView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            speedDialView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            speedDialView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             overlayView.topAnchor.constraint(equalTo: view.topAnchor),
             overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -2229,6 +2231,11 @@ final class BrowserViewController: UIViewController {
             return
         }
         isTheaterActive = true
+        // Floating-bar insets must not push the video down and cut
+        // subtitles in landscape Theater.
+        webView.scrollView.contentInset = .zero
+        webView.scrollView.verticalScrollIndicatorInsets = .zero
+        webView.scrollView.contentOffset = .zero
         barsController?.isAutoHideEnabled = false
         barsController?.setVideoPlayingMode(true)
         view.backgroundColor = .black
@@ -2268,7 +2275,7 @@ final class BrowserViewController: UIViewController {
         isTheaterActive = false
         barsController?.isAutoHideEnabled = speedDialView.isHidden
         barsController?.setVideoPlayingMode(isVideoPlaying)
-        view.backgroundColor = ThemeManager.background
+        view.backgroundColor = UIColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
         OrientationManager.force(.portrait, on: self)
         evaluateInVideoFrame("window.__playerControl && window.__playerControl.enterTheaterMode(false);")
         evaluateInMainFrame("window.__playerControl && window.__playerControl.enterIframeTheater(false);")
@@ -2278,6 +2285,7 @@ final class BrowserViewController: UIViewController {
         navToolbar.isHidden = false
         NSLayoutConstraint.deactivate(theaterConstraints)
         applyAddressBarPosition(AddressBarPosition.current, animated: false)
+        barsController?.updateContentInsets()
         setNeedsStatusBarAppearanceUpdate()
         updateFloatingButtonVisibility()
         applyForceDark()

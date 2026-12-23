@@ -171,6 +171,24 @@ final class NativePlayerViewController: UIViewController {
         }
     }
 
+    override func viewWillTransition(
+        to size: CGSize,
+        with coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self, let playerLayer = self.playerLayer else { return }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            playerLayer.frame = self.view.bounds
+            CATransaction.commit()
+        }, completion: { [weak self] _ in
+            guard let self, let playerLayer = self.playerLayer else { return }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            playerLayer.frame = self.view.bounds
+            CATransaction.commit()
+        })
+    }
+
     deinit {
         controlsView.cancelSleepTimer()
         if let timeObserver, let player {

@@ -29,6 +29,7 @@ final class SpeedDialView: UIView {
         layout.minimumLineSpacing = 20
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 1)
         layer.insertSublayer(gradientLayer, at: 0)
         setupSubviews()
         refresh()
@@ -55,9 +56,10 @@ final class SpeedDialView: UIView {
     }
 
     private func updateGradientColors() {
+        // Deep edge-to-edge backdrop: #131824 top-center -> #080A0F.
         gradientLayer.colors = [
-            ThemeManager.homeGradientTop.resolvedColor(with: traitCollection).cgColor,
-            ThemeManager.homeGradientBottom.resolvedColor(with: traitCollection).cgColor
+            UIColor(red: 0x13/255, green: 0x18/255, blue: 0x24/255, alpha: 1).cgColor,
+            UIColor(red: 0x08/255, green: 0x0A/255, blue: 0x0F/255, alpha: 1).cgColor
         ]
         gradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
         gradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
@@ -83,11 +85,11 @@ final class SpeedDialView: UIView {
 
         titleLabel.text = "KinoX"
         titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 36, weight: .bold)
+        titleLabel.font = .systemFont(ofSize: 42, weight: .bold)
         titleLabel.textAlignment = .center
-        titleLabel.layer.shadowColor = UIColor.white.withAlphaComponent(0.25).cgColor
+        titleLabel.layer.shadowColor = UIColor.white.withAlphaComponent(0.35).cgColor
         titleLabel.layer.shadowOpacity = 1
-        titleLabel.layer.shadowRadius = 10
+        titleLabel.layer.shadowRadius = 12
         titleLabel.layer.shadowOffset = .zero
         stack.addArrangedSubview(titleLabel)
 
@@ -142,7 +144,7 @@ final class SpeedDialView: UIView {
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             stack.topAnchor.constraint(
-                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 44
+                equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 56
             ),
             stack.leadingAnchor.constraint(
                 equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 16
@@ -265,13 +267,13 @@ final class SpeedDialView: UIView {
     private func cellSize() -> CGSize {
         let width = max(bounds.width - 32, 240)
         let side = floor((width - 42) / 4)
-        return CGSize(width: side, height: 60 + 5 + 15)
+        return CGSize(width: side, height: 64 + 5 + 15)
     }
 
     private func makeSearchPill() -> UIControl {
         let pill = UIControl()
         pill.backgroundColor = .clear
-        pill.layer.cornerRadius = 23
+        pill.layer.cornerRadius = 24
         pill.layer.shadowColor = UIColor.black.cgColor
         pill.layer.shadowOpacity = 0.24
         pill.layer.shadowRadius = 12
@@ -312,7 +314,7 @@ final class SpeedDialView: UIView {
         pill.addSubview(micIcon)
 
         NSLayoutConstraint.activate([
-            pill.heightAnchor.constraint(equalToConstant: 46),
+            pill.heightAnchor.constraint(equalToConstant: 48),
             glass.topAnchor.constraint(equalTo: pill.topAnchor),
             glass.leadingAnchor.constraint(equalTo: pill.leadingAnchor),
             glass.trailingAnchor.constraint(equalTo: pill.trailingAnchor),
@@ -599,13 +601,25 @@ private final class SpeedDialCell: UICollectionViewCell {
     private let imageView = UIImageView()
     private let titleLabel = UILabel()
     private let dashLayer = CAShapeLayer()
+    private let tileBorderGradient = CAGradientLayer()
+    private let tileBorderMask = CAShapeLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        tile.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-        tile.layer.cornerRadius = 16
-        tile.layer.borderWidth = 0.8
-        tile.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        tile.backgroundColor = UIColor.white.withAlphaComponent(0.10)
+        tile.layer.cornerRadius = 18
+        tile.layer.borderWidth = 0
+        tile.layer.addSublayer(tileBorderGradient)
+        tileBorderGradient.colors = [
+            UIColor.white.withAlphaComponent(0.42).cgColor,
+            UIColor.white.withAlphaComponent(0.08).cgColor
+        ]
+        tileBorderGradient.startPoint = CGPoint(x: 0.5, y: 0)
+        tileBorderGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        tileBorderMask.fillColor = UIColor.clear.cgColor
+        tileBorderMask.strokeColor = UIColor.black.cgColor
+        tileBorderMask.lineWidth = 1
+        tileBorderGradient.mask = tileBorderMask
         tile.layer.shadowColor = UIColor.black.cgColor
         tile.layer.shadowOpacity = 0.18
         tile.layer.shadowRadius = 8
@@ -652,16 +666,16 @@ private final class SpeedDialCell: UICollectionViewCell {
         NSLayoutConstraint.activate([
             tile.topAnchor.constraint(equalTo: contentView.topAnchor),
             tile.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            tile.widthAnchor.constraint(equalToConstant: 60),
-            tile.heightAnchor.constraint(equalToConstant: 60),
+            tile.widthAnchor.constraint(equalToConstant: 64),
+            tile.heightAnchor.constraint(equalToConstant: 64),
             letterLabel.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
             letterLabel.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
             plusImage.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
             plusImage.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
             imageView.centerXAnchor.constraint(equalTo: tile.centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
-            imageView.widthAnchor.constraint(equalToConstant: 30),
-            imageView.heightAnchor.constraint(equalToConstant: 30),
+            imageView.widthAnchor.constraint(equalToConstant: 34),
+            imageView.heightAnchor.constraint(equalToConstant: 34),
             titleLabel.topAnchor.constraint(equalTo: tile.bottomAnchor, constant: 5),
             titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
@@ -676,10 +690,16 @@ private final class SpeedDialCell: UICollectionViewCell {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        tileBorderGradient.frame = tile.bounds
+        tileBorderMask.frame = tile.bounds
+        tileBorderMask.path = UIBezierPath(
+            roundedRect: tile.bounds.insetBy(dx: 0.5, dy: 0.5),
+            cornerRadius: 17.5
+        ).cgPath
         dashLayer.frame = tile.bounds
         dashLayer.path = UIBezierPath(
             roundedRect: tile.bounds.insetBy(dx: 0.5, dy: 0.5),
-            cornerRadius: 16
+            cornerRadius: 18
         ).cgPath
         dashLayer.strokeColor = ThemeManager.secondaryText
             .resolvedColor(with: traitCollection).cgColor
@@ -687,14 +707,13 @@ private final class SpeedDialCell: UICollectionViewCell {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        tile.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
         setNeedsLayout()
     }
 
     func configure(item: SpeedDialItem, favicon: UIImage?) {
         representedURL = item.url
         dashLayer.isHidden = true
-        tile.layer.borderWidth = 0.8
+        tileBorderGradient.isHidden = false
         plusImage.isHidden = true
         letterLabel.text = String(item.title.prefix(1)).uppercased()
         titleLabel.text = item.title
@@ -710,7 +729,7 @@ private final class SpeedDialCell: UICollectionViewCell {
     func configureAdd() {
         representedURL = nil
         dashLayer.isHidden = false
-        tile.layer.borderWidth = 0
+        tileBorderGradient.isHidden = true
         letterLabel.isHidden = true
         plusImage.isHidden = false
         titleLabel.text = "Thêm"

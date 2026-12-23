@@ -52,8 +52,10 @@ final class PlayerControlsView: UIView {
     private let closeButton = UIButton(type: .system)
     private let moreButton = UIButton(type: .system)
     private let rotateButton = UIButton(type: .system)
+    private let bottomRotateButton = UIButton(type: .system)
+    private var bottomRightStack: UIStackView?
     private let titleLabel = UILabel()
-    private var titleGlass: LiquidGlassView?
+    private var pipGlass: LiquidGlassView?
     private let pipButton = UIButton(type: .system)
     private let aspectRatioButton = UIButton(type: .system)
     private let rateButton = UIButton(type: .system)
@@ -70,7 +72,7 @@ final class PlayerControlsView: UIView {
     // Menu keeps a denser blur + dark tint so its rows stay
     // readable over subtitles; everything else is ultra-clear.
     private let sideMenuView = LiquidGlassView(
-        cornerRadius: 18,
+        cornerRadius: 20,
         blurAlpha: 0.68,
         tintColor: UIColor.black.withAlphaComponent(0.15)
     )
@@ -120,7 +122,6 @@ final class PlayerControlsView: UIView {
     /// Near-end (<30s left) auto-show already fired for this pass;
     /// reset when playback moves back out of the last 30 seconds.
     private var didPromptNextEpisode = false
-    private var capsuleTitlesHidden: Bool?
     private var hideWorkItem: DispatchWorkItem?
     private var hudHideWorkItem: DispatchWorkItem?
 
@@ -149,34 +150,25 @@ final class PlayerControlsView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // Narrow (portrait) screens: capsule keeps icons only.
-        let hideTitles = bounds.width < 520
-        let isLandscape = bounds.width > bounds.height
-        titleGlass?.isHidden = bounds.width < 420
+        // Portrait: title hidden inside the unified top capsule
+        // (no empty glass left behind), bottom-right pills collapse
+        // so the seek bar keeps the full width. Landscape >= 520
+        // shows Xoay / rate / aspect pills.
+        titleLabel.isHidden = bounds.width < 420
             || (titleLabel.text?.isEmpty ?? true)
-        if capsuleTitlesHidden != hideTitles || isLandscape {
-            capsuleTitlesHidden = hideTitles
-            pipButton.setTitle(hideTitles ? nil : "Ghim", for: .normal)
-            rotateButton.setTitle(
-                (isLandscape || !hideTitles) ? "Xoay" : nil,
-                for: .normal
-            )
-            aspectRatioButton.setTitle(hideTitles ? nil : "Tỷ lệ", for: .normal)
-            // Portrait: icons only + tighter spacing so the pill
-            // always fits between X and ⋯; landscape: full titles.
-            capsuleStack?.spacing = hideTitles ? 12 : 18
-        }
+        bottomRightStack?.isHidden = bounds.width < 520
     }
 
     // MARK: - Public API
 
     func setTitle(_ title: String?) {
         titleLabel.text = title
-        titleGlass?.isHidden = bounds.width < 420
+        titleLabel.isHidden = bounds.width < 420
             || (title?.isEmpty ?? true)
     }
 
     func setPiPButtonVisible(_ visible: Bool) {
+        pipGlass?.isHidden = !visible
         pipButton.isHidden = !visible
     }
 
@@ -300,7 +292,10 @@ final class PlayerControlsView: UIView {
             rateIndex = index
             selectedRate = rates[index]
         }
-        rateButton.setTitle(Self.formatRate(selectedRate), for: .normal)
+        rateButton.setTitle(
+            selectedRate == 1 ? "1.0x" : Self.formatRate(selectedRate),
+            for: .normal
+        )
         updateMenuTitles()
         updateNextEpisodePrompt()
     }
@@ -330,11 +325,13 @@ final class PlayerControlsView: UIView {
 
     private func makeGlassView(
         cornerRadius: CGFloat,
-        blurAlpha: CGFloat = 0.30
+        blurAlpha: CGFloat = 0.30,
+        tintColor: UIColor = UIColor.white.withAlphaComponent(0.03)
     ) -> LiquidGlassView {
         let view = LiquidGlassView(
             cornerRadius: cornerRadius,
-            blurAlpha: blurAlpha
+            blurAlpha: blurAlpha,
+            tintColor: tintColor
         )
         view.translatesAutoresizingMaskIntoConstraints = false
         return view
@@ -345,10 +342,19 @@ final class PlayerControlsView: UIView {
         diameter: CGFloat,
         button: UIButton,
         blurAlpha: CGFloat = 0.30,
-        highlightedRim: Bool = false
+        highlightedRim: Bool = false,
+        tintColor: UIColor = UIColor.white.withAlphaComponent(0.03),
+        rimWidth: CGFloat = 0
     ) -> LiquidGlassView {
-        let glass = makeGlassView(cornerRadius: diameter / 2, blurAlpha: blurAlpha)
+        let glass = makeGlassView(
+            cornerRadius: diameter / 2, blurAlpha: blurAlpha, tintColor: tintColor
+        )
         glass.isRimHighlighted = highlightedRim
+        if rimWidth > 0 {
+            glass.layer.borderWidth = rimWidth
+            glass.layer.borderColor =
+                UIColor.white.withAlphaComponent(0.38).cgColor
+        }
         button.translatesAutoresizingMaskIntoConstraints = false
         glass.contentView.addSubview(button)
         NSLayoutConstraint.activate([
@@ -377,50 +383,56 @@ final class PlayerControlsView: UIView {
 
         configureIconButton(closeButton, symbol: "xmark", action: #selector(closeTapped))
         configureIconButton(moreButton, symbol: "ellipsis", action: #selector(moreTapped))
-        configureCapsuleButton(pipButton, symbol: "pip.enter", title: "Ghim", action: #selector(pipTapped))
+        configureIconButton(pipButton, symbol: "pip.enter", action: #selector(pipTapped))
+        configureIconButton(rotateButton, symbol: "rotate.right", action: #selector(rotateTapped))
         configureCapsuleButton(
-            rotateButton,
-            symbol: "arrow.triangle.2.circlepath",
-            title: "Xoay",
+            bottomRotateButton,
+            symbol: "rotate.right",
+            title: "Xoay dọc/ngang",
             action: #selector(rotateTapped)
         )
-        configureCapsuleButton(
+        configureIconButton(
             aspectRatioButton,
             symbol: "arrow.up.left.and.arrow.down.right",
-            title: "Tỷ lệ",
             action: #selector(aspectRatioTapped)
         )
         configureCapsuleButton(
             rateButton,
             symbol: "speedometer",
-            title: "1x",
+            title: "1.0x",
             action: #selector(rateTapped(_:))
         )
+        rateButton.setImage(nil, for: .normal)
         configureIconButton(unlockButton, symbol: "lock.fill", action: #selector(unlockTapped))
         configureIconButton(loopButton, symbol: "repeat", action: #selector(loopTapped))
 
-        let closeGlass = makeGlassCircle(diameter: 40, button: closeButton)
-        let moreGlass = makeGlassCircle(diameter: 40, button: moreButton)
+        let closeGlass = makeGlassCircle(diameter: 36, button: closeButton)
+        let moreGlass = makeGlassCircle(diameter: 36, button: moreButton)
+        let pipGlass = makeGlassCircle(diameter: 36, button: pipButton)
+        self.pipGlass = pipGlass
+        let rotateGlass = makeGlassCircle(diameter: 36, button: rotateButton)
         let unlock = makeGlassCircle(diameter: 40, button: unlockButton)
         unlock.isHidden = true
         unlockGlass = unlock
 
-        // Top capsule: Ghim | Xoay | Tỷ lệ | Tốc độ
-        let topCapsule = makeGlassView(cornerRadius: 20)
-        topCapsule.isHidden = false
-        topCapsule.alpha = 1
-        topControlPill = topCapsule
-        let capsuleStack = UIStackView(
-            arrangedSubviews: [pipButton, rotateButton, aspectRatioButton, rateButton]
-        )
-        capsuleStack.axis = .horizontal
-        capsuleStack.alignment = .center
-        capsuleStack.spacing = 18
-        capsuleStack.translatesAutoresizingMaskIntoConstraints = false
-        self.capsuleStack = capsuleStack
-        topCapsule.contentView.addSubview(capsuleStack)
+        // AirPlay lives in the unified top capsule now.
+        routePickerView.tintColor = .white
+        routePickerView.activeTintColor = .systemBlue
+        routePickerView.backgroundColor = .clear
+        routePickerView.translatesAutoresizingMaskIntoConstraints = false
+        routePickerView.applyGlassContentShadow()
+        let routeGlass = makeGlassView(cornerRadius: 18)
+        routeGlass.contentView.addSubview(routePickerView)
+        NSLayoutConstraint.activate([
+            routeGlass.widthAnchor.constraint(equalToConstant: 36),
+            routeGlass.heightAnchor.constraint(equalToConstant: 36),
+            routePickerView.topAnchor.constraint(equalTo: routeGlass.contentView.topAnchor),
+            routePickerView.leadingAnchor.constraint(equalTo: routeGlass.contentView.leadingAnchor),
+            routePickerView.trailingAnchor.constraint(equalTo: routeGlass.contentView.trailingAnchor),
+            routePickerView.bottomAnchor.constraint(equalTo: routeGlass.contentView.bottomAnchor)
+        ])
 
-        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleLabel.textColor = .white
         titleLabel.numberOfLines = 1
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -428,20 +440,44 @@ final class PlayerControlsView: UIView {
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.applyGlassContentShadow()
-        let titleGlass = makeGlassView(cornerRadius: 20)
-        titleGlass.isHidden = true
-        titleGlass.contentView.addSubview(titleLabel)
-        self.titleGlass = titleGlass
 
-        topBar.addSubview(closeGlass)
-        topBar.addSubview(titleGlass)
+        // One unified long glass capsule: X + title | PiP AirPlay Xoay ...
+        let topCapsule = makeGlassView(cornerRadius: 24)
+        topCapsule.isHidden = false
+        topCapsule.alpha = 1
+        topControlPill = topCapsule
+        let rightStack = UIStackView(
+            arrangedSubviews: [pipGlass, routeGlass, rotateGlass, moreGlass]
+        )
+        rightStack.axis = .horizontal
+        rightStack.alignment = .center
+        rightStack.spacing = 8
+        rightStack.translatesAutoresizingMaskIntoConstraints = false
+        capsuleStack = rightStack
+        let topRow = UIStackView(
+            arrangedSubviews: [closeGlass, titleLabel, rightStack]
+        )
+        topRow.axis = .horizontal
+        topRow.alignment = .center
+        topRow.spacing = 10
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+        topCapsule.contentView.addSubview(topRow)
+        NSLayoutConstraint.activate([
+            topRow.topAnchor.constraint(equalTo: topCapsule.contentView.topAnchor),
+            topRow.bottomAnchor.constraint(equalTo: topCapsule.contentView.bottomAnchor),
+            topRow.leadingAnchor.constraint(
+                equalTo: topCapsule.contentView.leadingAnchor, constant: 6
+            ),
+            topRow.trailingAnchor.constraint(
+                equalTo: topCapsule.contentView.trailingAnchor, constant: -6
+            )
+        ])
         topBar.addSubview(topCapsule)
-        topBar.addSubview(moreGlass)
 
         // Side menu card
         sideMenuView.isHidden = true
         sideMenuView.alpha = 0
-        sideMenuView.layer.borderWidth = 0.8
+        sideMenuView.layer.borderWidth = 1
         sideMenuView.layer.borderColor =
             UIColor.white.withAlphaComponent(0.28).cgColor
         sideMenuView.translatesAutoresizingMaskIntoConstraints = false
@@ -463,27 +499,20 @@ final class PlayerControlsView: UIView {
         updateMenuTitles()
 
         // Center cluster: glass circles 48 | 64 | 48
-        configureCenterButton(centerBackButton, symbol: "gobackward.10", pointSize: 22, action: #selector(centerBackTapped))
-        configureCenterButton(centerPlayPauseButton, symbol: "pause.fill", pointSize: 30, action: #selector(playPauseTapped))
-        configureCenterButton(centerForwardButton, symbol: "goforward.10", pointSize: 22, action: #selector(centerForwardTapped))
+        configureCenterButton(centerBackButton, symbol: "gobackward.10", pointSize: 26, action: #selector(centerBackTapped))
+        configureCenterButton(centerPlayPauseButton, symbol: "pause.fill", pointSize: 36, action: #selector(playPauseTapped))
+        configureCenterButton(centerForwardButton, symbol: "goforward.10", pointSize: 26, action: #selector(centerForwardTapped))
         updateCenterSeekButtons()
         centerControlsStack.axis = .horizontal
         centerControlsStack.alignment = .center
-        centerControlsStack.spacing = 28
+        centerControlsStack.spacing = 36
         centerControlsStack.translatesAutoresizingMaskIntoConstraints = false
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerBackButton, blurAlpha: 0.25, highlightedRim: true))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 64, button: centerPlayPauseButton, blurAlpha: 0.25, highlightedRim: true))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 48, button: centerForwardButton, blurAlpha: 0.25, highlightedRim: true))
+        let centerTint = UIColor.white.withAlphaComponent(0.14)
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 56, button: centerBackButton, blurAlpha: 0.45, highlightedRim: true, tintColor: centerTint, rimWidth: 1.2))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 76, button: centerPlayPauseButton, blurAlpha: 0.45, highlightedRim: true, tintColor: centerTint, rimWidth: 1.2))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 56, button: centerForwardButton, blurAlpha: 0.45, highlightedRim: true, tintColor: centerTint, rimWidth: 1.2))
 
-        // Bottom: AirPlay glass | seek capsule | loop glass
-        routePickerView.tintColor = .white
-        routePickerView.activeTintColor = .systemBlue
-        routePickerView.backgroundColor = .clear
-        routePickerView.translatesAutoresizingMaskIntoConstraints = false
-        routePickerView.applyGlassContentShadow()
-        let routeGlass = makeGlassView(cornerRadius: 20)
-        routeGlass.contentView.addSubview(routePickerView)
-
+        // Bottom: one unified long glass capsule.
         [currentTimeLabel, durationLabel].forEach { label in
             label.text = "0:00"
             label.textColor = .white
@@ -499,7 +528,7 @@ final class PlayerControlsView: UIView {
         timeSlider.minimumTrackTintColor = UIColor(
             red: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1
         )
-        timeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
+        timeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.25)
         timeSlider.setThumbImage(Self.seekThumbImage(), for: .normal)
         timeSlider.setThumbImage(Self.seekThumbImage(), for: .highlighted)
         timeSlider.translatesAutoresizingMaskIntoConstraints = false
@@ -512,7 +541,7 @@ final class PlayerControlsView: UIView {
             for: [.touchUpInside, .touchUpOutside, .touchCancel]
         )
 
-        let bottomCapsule = makeGlassView(cornerRadius: 20)
+        let bottomCapsule = makeGlassView(cornerRadius: 24)
         let seekStack = UIStackView(
             arrangedSubviews: [currentTimeLabel, timeSlider, durationLabel]
         )
@@ -520,14 +549,56 @@ final class PlayerControlsView: UIView {
         seekStack.alignment = .center
         seekStack.spacing = 10
         seekStack.translatesAutoresizingMaskIntoConstraints = false
-        bottomCapsule.contentView.addSubview(seekStack)
 
-        let loop = makeGlassCircle(diameter: 40, button: loopButton)
+        // Landscape pills: Xoay dọc/ngang | 1.0x | Tỷ lệ | Loop.
+        func makeBottomPill(_ button: UIButton) -> LiquidGlassView {
+            let pill = makeGlassView(cornerRadius: 18)
+            pill.contentView.addSubview(button)
+            NSLayoutConstraint.activate([
+                pill.heightAnchor.constraint(equalToConstant: 36),
+                button.topAnchor.constraint(equalTo: pill.contentView.topAnchor),
+                button.leadingAnchor.constraint(
+                    equalTo: pill.contentView.leadingAnchor, constant: 6
+                ),
+                button.trailingAnchor.constraint(
+                    equalTo: pill.contentView.trailingAnchor, constant: -6
+                ),
+                button.bottomAnchor.constraint(equalTo: pill.contentView.bottomAnchor)
+            ])
+            return pill
+        }
+        let loop = makeGlassCircle(diameter: 36, button: loopButton)
         loopGlass = loop
+        let aspectGlass = makeGlassCircle(diameter: 36, button: aspectRatioButton)
+        let bottomRight = UIStackView(arrangedSubviews: [
+            makeBottomPill(bottomRotateButton),
+            makeBottomPill(rateButton),
+            aspectGlass,
+            loop
+        ])
+        bottomRight.axis = .horizontal
+        bottomRight.alignment = .center
+        bottomRight.spacing = 8
+        bottomRight.translatesAutoresizingMaskIntoConstraints = false
+        bottomRightStack = bottomRight
 
-        bottomBar.addSubview(routeGlass)
+        let bottomRow = UIStackView(arrangedSubviews: [seekStack, bottomRight])
+        bottomRow.axis = .horizontal
+        bottomRow.alignment = .center
+        bottomRow.spacing = 10
+        bottomRow.translatesAutoresizingMaskIntoConstraints = false
+        bottomCapsule.contentView.addSubview(bottomRow)
+        NSLayoutConstraint.activate([
+            bottomRow.topAnchor.constraint(equalTo: bottomCapsule.contentView.topAnchor),
+            bottomRow.bottomAnchor.constraint(equalTo: bottomCapsule.contentView.bottomAnchor),
+            bottomRow.leadingAnchor.constraint(
+                equalTo: bottomCapsule.contentView.leadingAnchor, constant: 14
+            ),
+            bottomRow.trailingAnchor.constraint(
+                equalTo: bottomCapsule.contentView.trailingAnchor, constant: -8
+            )
+        ])
         bottomBar.addSubview(bottomCapsule)
-        bottomBar.addSubview(loop)
 
         hudLabel.textColor = .white
         hudLabel.font = .systemFont(ofSize: 17, weight: .semibold)
@@ -626,41 +697,16 @@ final class PlayerControlsView: UIView {
             topBar.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 8),
             topBar.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
             topBar.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            topBar.heightAnchor.constraint(equalToConstant: 40),
+            topBar.heightAnchor.constraint(equalToConstant: 48),
 
-            closeGlass.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
-            closeGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            titleGlass.leadingAnchor.constraint(equalTo: closeGlass.trailingAnchor, constant: 8),
-            titleGlass.trailingAnchor.constraint(
-                lessThanOrEqualTo: topCapsule.leadingAnchor, constant: -8
-            ),
-            titleGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            titleGlass.heightAnchor.constraint(equalToConstant: 40),
-            titleLabel.leadingAnchor.constraint(
-                equalTo: titleGlass.contentView.leadingAnchor, constant: 14
-            ),
-            titleLabel.trailingAnchor.constraint(
-                equalTo: titleGlass.contentView.trailingAnchor, constant: -14
-            ),
-            titleLabel.centerYAnchor.constraint(
-                equalTo: titleGlass.contentView.centerYAnchor
-            ),
-            moreGlass.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
-            moreGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-
-            topCapsule.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
-            topCapsule.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            topCapsule.heightAnchor.constraint(equalToConstant: 40),
-            topCapsule.leadingAnchor.constraint(greaterThanOrEqualTo: closeGlass.trailingAnchor, constant: 8),
-            topCapsule.trailingAnchor.constraint(lessThanOrEqualTo: moreGlass.leadingAnchor, constant: -8),
-            capsuleStack.topAnchor.constraint(equalTo: topCapsule.contentView.topAnchor),
-            capsuleStack.bottomAnchor.constraint(equalTo: topCapsule.contentView.bottomAnchor),
-            capsuleStack.leadingAnchor.constraint(equalTo: topCapsule.contentView.leadingAnchor, constant: 12),
-            capsuleStack.trailingAnchor.constraint(equalTo: topCapsule.contentView.trailingAnchor, constant: -12),
+            topCapsule.topAnchor.constraint(equalTo: topBar.topAnchor),
+            topCapsule.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
+            topCapsule.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
+            topCapsule.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
 
             sideMenuView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
             sideMenuView.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            sideMenuView.widthAnchor.constraint(equalToConstant: 248),
+            sideMenuView.widthAnchor.constraint(equalToConstant: 240),
             menuStack.topAnchor.constraint(equalTo: sideMenuView.contentView.topAnchor, constant: 12),
             menuStack.bottomAnchor.constraint(equalTo: sideMenuView.contentView.bottomAnchor, constant: -12),
             menuStack.leadingAnchor.constraint(equalTo: sideMenuView.contentView.leadingAnchor, constant: 12),
@@ -679,28 +725,12 @@ final class PlayerControlsView: UIView {
             bottomBar.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
             bottomBar.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             bottomBar.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -8),
-            bottomBar.heightAnchor.constraint(equalToConstant: 40),
+            bottomBar.heightAnchor.constraint(equalToConstant: 48),
 
-            routeGlass.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
-            routeGlass.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            routeGlass.widthAnchor.constraint(equalToConstant: 40),
-            routeGlass.heightAnchor.constraint(equalToConstant: 40),
-            routePickerView.topAnchor.constraint(equalTo: routeGlass.contentView.topAnchor),
-            routePickerView.leadingAnchor.constraint(equalTo: routeGlass.contentView.leadingAnchor),
-            routePickerView.trailingAnchor.constraint(equalTo: routeGlass.contentView.trailingAnchor),
-            routePickerView.bottomAnchor.constraint(equalTo: routeGlass.contentView.bottomAnchor),
-
-            loop.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
-            loop.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-
-            bottomCapsule.leadingAnchor.constraint(equalTo: routeGlass.trailingAnchor, constant: 10),
-            bottomCapsule.trailingAnchor.constraint(equalTo: loop.leadingAnchor, constant: -10),
-            bottomCapsule.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            bottomCapsule.heightAnchor.constraint(equalToConstant: 40),
-            seekStack.topAnchor.constraint(equalTo: bottomCapsule.contentView.topAnchor),
-            seekStack.bottomAnchor.constraint(equalTo: bottomCapsule.contentView.bottomAnchor),
-            seekStack.leadingAnchor.constraint(equalTo: bottomCapsule.contentView.leadingAnchor, constant: 14),
-            seekStack.trailingAnchor.constraint(equalTo: bottomCapsule.contentView.trailingAnchor, constant: -14),
+            bottomCapsule.topAnchor.constraint(equalTo: bottomBar.topAnchor),
+            bottomCapsule.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
+            bottomCapsule.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
+            bottomCapsule.bottomAnchor.constraint(equalTo: bottomBar.bottomAnchor),
 
             centerControlsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
             centerControlsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -1374,10 +1404,10 @@ final class PlayerControlsView: UIView {
     /// White 12pt seek thumb with a soft shadow; the transparent
     /// padding keeps the shadow from being clipped.
     private static func seekThumbImage() -> UIImage? {
-        let size = CGSize(width: 20, height: 20)
+        let size = CGSize(width: 22, height: 22)
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { context in
-            let rect = CGRect(x: 4, y: 4, width: 12, height: 12)
+            let rect = CGRect(x: 4, y: 4, width: 14, height: 14)
             context.cgContext.setShadow(
                 offset: CGSize(width: 0, height: 1),
                 blur: 3,

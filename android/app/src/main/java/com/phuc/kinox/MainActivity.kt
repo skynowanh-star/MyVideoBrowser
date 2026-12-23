@@ -5,11 +5,13 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.app.ActivityManager
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
@@ -54,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var webView: WebView
     private lateinit var home: ScrollView
+    private var homeGlow: View? = null
     private lateinit var addressBar: LinearLayout
     private var addressBlur: BlurView? = null
     private var toolbarBlur: BlurView? = null
@@ -168,6 +171,8 @@ class MainActivity : AppCompatActivity() {
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
      *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12. */
+    private fun blurOverlayColor(): Int =
+        if (Theme.dark(this)) Color.argb(18, 18, 24, 38) else Color.argb(24, 255, 255, 255)
     private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -176,11 +181,29 @@ class MainActivity : AppCompatActivity() {
         }
         clipToOutline = true
         elevation = dp(12).toFloat()
-        setOverlayColor(Color.argb(38, 20, 24, 34))
         setupWith(webContainer,
             if (Build.VERSION.SDK_INT >= 31) RenderEffectBlur() else RenderScriptBlur(this@MainActivity))
-        setBlurRadius(18f)
-        setOverlayColor(Color.argb(38, 20, 24, 34))
+        setBlurRadius(14f)
+        setOverlayColor(blurOverlayColor())
+    }
+    /** Hai vầng sáng radial dịu sau Home (trên sau logo + sát đáy), không chặn chạm. */
+    private inner class AmbientGlowView : View(this@MainActivity) {
+        private val topPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val bottomPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        init { isClickable = false; isFocusable = false }
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w == 0 || h == 0) return
+            val dark = Theme.dark(this@MainActivity)
+            topPaint.shader = RadialGradient(w * 0.5f, h * 0.16f, w * 0.72f,
+                Color.argb(if (dark) 74 else 30, 30, 58, 95), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+            bottomPaint.shader = RadialGradient(w * 0.5f, h * 1.02f, w * 0.78f,
+                Color.argb(if (dark) 66 else 26, 27, 40, 72), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        }
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), topPaint)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bottomPaint)
+        }
     }
     /** Viền sáng gradient mảnh 1dp chồng trên BlurView, dưới foreground, không chặn chạm. */
     private inner class RimOverlayView(private val radiusDp: Int) : View(this@MainActivity) {
@@ -213,7 +236,7 @@ class MainActivity : AppCompatActivity() {
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
             blur.setBlurEnabled(enabled)
             // Khi tắt blur, controller không vẽ overlay nữa nên giữ overlay bằng background.
-            blur.setBackgroundColor(if (enabled) Color.TRANSPARENT else Color.argb(38, 20, 24, 34))
+            blur.setBackgroundColor(if (enabled) Color.TRANSPARENT else blurOverlayColor())
         }
     }
     private fun onPageScroll(dy: Int) {
@@ -800,19 +823,23 @@ class MainActivity : AppCompatActivity() {
         addressBar.visibility = View.GONE
         toolbarWrap.animate().cancel(); toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f
         toolbarWrap.visibility = View.VISIBLE
-        home.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
+        home.visibility = View.VISIBLE; homeGlow?.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
         activeTab()?.homeVisible = true
         if (webView.url.isNullOrBlank()) webView.visibility = View.GONE
         buildHome(); syncAddressChrome()
     }
     private fun hideHome() {
-        home.visibility = View.GONE; webView.visibility = View.VISIBLE
+        home.visibility = View.GONE; homeGlow?.visibility = View.GONE; webView.visibility = View.VISIBLE
         addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
         addressBar.visibility = View.VISIBLE
         activeTab()?.homeVisible = false
         syncAddressChrome()
     }
     private fun buildHome() {
+        // Ambient glow nằm dưới Home (trên webContainer), phủ toàn màn hình.
+        homeGlow?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        homeGlow = AmbientGlowView().apply { visibility = home.visibility }
+        root.addView(homeGlow, root.indexOfChild(home), FrameLayout.LayoutParams(-1, -1))
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(32), dp(20), dp(24)); gravity = Gravity.CENTER_HORIZONTAL }
         // Cụm header Start Page: logo chữ + subtitle + search giả kính.
@@ -880,14 +907,21 @@ class MainActivity : AppCompatActivity() {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (h in recent) {
                 val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
-                    background = glass(dp(16).toFloat(), Theme.card(this@MainActivity)); setPadding(dp(14), dp(12), dp(14), dp(12))
+                    background = GradientDrawable().apply { cornerRadius = dp(18).toFloat()
+                        setColor(if (Theme.dark(this@MainActivity)) Color.argb(26, 255, 255, 255)
+                            else Color.argb(235, 255, 255, 255))
+                        setStroke(1, if (Theme.dark(this@MainActivity)) Color.argb(46, 255, 255, 255)
+                            else Color.argb(28, 15, 23, 42)) }
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
                     setOnClickListener { openHistoryUrl(h.url) } }
                 card.addView(label(h.title, 14f, Theme.text(this), true).apply { maxLines = 2 })
                 card.addView(label("${fmtTime(h.currentTime)} / ${fmtTime(h.duration)}", 12f, Theme.sub(this)))
                 card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100; progress = if (h.duration > 0) (h.currentTime * 100 / h.duration).toInt() else 0 },
+                    max = 100; progress = if (h.duration > 0) (h.currentTime * 100 / h.duration).toInt().coerceIn(0, 100) else 0
+                    progressTintList = ColorStateList.valueOf(Color.parseColor("#EF4444"))
+                    progressBackgroundTintList = ColorStateList.valueOf(Color.argb(46, 255, 255, 255)) },
                     LinearLayout.LayoutParams(-1, dp(3)).apply { topMargin = dp(8) })
-                row.addView(card, LinearLayout.LayoutParams(dp(190), -2).apply { rightMargin = dp(12) })
+                row.addView(card, LinearLayout.LayoutParams(dp(220), dp(96)).apply { rightMargin = dp(12) })
             }
             col.addView(HorizontalScrollView(this).apply { addView(row); isHorizontalScrollBarEnabled = false })
         }

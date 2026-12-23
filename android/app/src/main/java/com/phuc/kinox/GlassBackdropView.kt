@@ -65,13 +65,13 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
         fillPaint.shader = LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             if (dark) intArrayOf(
-                Color.argb(68, 42, 52, 74),
-                Color.argb(56, 22, 28, 42),
-                Color.argb(82, 14, 18, 28)
+                Color.argb(42, 42, 52, 74),
+                Color.argb(34, 22, 28, 42),
+                Color.argb(52, 14, 18, 28)
             ) else intArrayOf(
-                Color.argb(112, 255, 255, 255),
-                Color.argb(84, 235, 242, 250),
-                Color.argb(118, 205, 218, 235)
+                Color.argb(72, 255, 255, 255),
+                Color.argb(54, 235, 242, 250),
+                Color.argb(76, 205, 218, 235)
             ),
             floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP
         )
@@ -79,10 +79,10 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
         sheenPaint.shader = LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
             intArrayOf(
-                Color.argb(42, 255, 255, 255),
-                Color.argb(18, 255, 255, 255),
+                Color.argb(34, 255, 255, 255),
+                Color.argb(14, 255, 255, 255),
                 Color.TRANSPARENT,
-                Color.argb(24, 255, 255, 255)
+                Color.argb(18, 255, 255, 255)
             ),
             floatArrayOf(0f, 0.32f, 0.62f, 1f), Shader.TileMode.CLAMP
         )
@@ -107,7 +107,7 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
             canvas.drawBitmap(bmp, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), bitmapPaint)
             canvas.restoreToCount(save)
         }
-        fillPaint.alpha = if (fastScrim) 235 else 150; canvas.drawPath(path, fillPaint)
+        fillPaint.alpha = if (fastScrim) 235 else 120; canvas.drawPath(path, fillPaint)
         canvas.drawPath(path, sheenPaint)
         canvas.drawPath(path, rimPaint)
         val innerInset = 2.2f * density

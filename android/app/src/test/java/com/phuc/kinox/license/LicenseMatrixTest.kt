@@ -394,7 +394,7 @@ class LicenseMatrixTest {
 
         // Verify Free basic fallback policy values
         assertEquals(BypassMode.OFF, KinoXVipGate.effectiveBypassMode(BypassMode.MANUAL_PROXY, false))
-        assertEquals(BypassMode.DPI, KinoXVipGate.effectiveBypassMode(BypassMode.DPI, false))
+        assertEquals(BypassMode.OFF, KinoXVipGate.effectiveBypassMode(BypassMode.DPI, false))
         assertFalse(KinoXVipGate.allowPlayerProxyRelay(false))
         assertEquals(68, KinoXVipGate.effectiveGlassTransparency(95, false))
         assertEquals(AdBlockLevel.LIGHT, KinoXVipGate.effectiveAdBlockLevel(AdBlockLevel.STRICT, false))

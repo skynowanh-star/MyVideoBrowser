@@ -71,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     // v1.2.2: đang cuộn thì đóng băng BlurView realtime (gốc bóng ma/trùng khung),
     // dừng cuộn ~300ms mới bật lại; overlay tĩnh giữ thanh đọc được lúc cuộn.
     private var isScrolling = false
+    private var menuOpenFreeze = false
     private var scrollStopRunnable: Runnable? = null
     private val glassBackdrops = mutableListOf<GlassBackdropView>()
     private var cutoutInset = 0
@@ -284,7 +285,8 @@ class MainActivity : AppCompatActivity() {
      *  Không RenderEffect blur tự thân (cắt/mờ mép pill, không blur được nền sau). */
     private fun glassBackdrop(radiusDp: Int): GlassBackdropView = GlassBackdropView(this, Theme.dark(this)).apply {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
+        fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice ||
+            !(::licenseManager.isInitialized && licenseManager.hasGlassTransparency())
         transparency = effectiveGlassTransparency() / 100f
         agslEnabled = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         glassBackdrops.add(this)
@@ -307,6 +309,12 @@ class MainActivity : AppCompatActivity() {
             blur.setBlurRadius(blurRadiusFor())
         }
         rimOverlays.forEach { it.transparency = t }
+        val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
+        val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        glassBackdrops.forEach {
+            it.agslEnabled = glassVip
+            it.fastScrim = !glassVip || Build.VERSION.SDK_INT < 31 || am2.isLowRamDevice
+        }
         blurEnabledState = null; refreshBlurState()
     }
     private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
@@ -389,7 +397,9 @@ class MainActivity : AppCompatActivity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val videoActive = ::floatingBtn.isInitialized && videoDuration > 0 &&
             floatingBtn.visibility == View.VISIBLE
-        val enabled = !am.isLowRamDevice && !videoActive && !isScrolling
+        // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
+        val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
+        val enabled = glassVip && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze
         if (blurEnabledState == enabled) return
         blurEnabledState = enabled
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
@@ -719,7 +729,8 @@ class MainActivity : AppCompatActivity() {
         updateShield()
     }
     private fun showUtilityMenu() {
-        markScrolling() // dong bang kinh khi mo menu, refresh sau 300ms
+        menuOpenFreeze = true; blurEnabledState = null; refreshBlurState()
+        glassBackdrops.forEach { it.scrollingFreeze = true }
         // PopupWindow kính mờ chuẩn iOS: neo ngay trên góc phải nút •••, dùng cả ở Home lẫn WebView.
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
@@ -795,6 +806,11 @@ class MainActivity : AppCompatActivity() {
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
         val xOff = btnMoreMenu.width - menuWidth + dp(24)
         val yOff = -(col.measuredHeight + btnMoreMenu.height + dp(8))
+        popup.setOnDismissListener {
+            menuOpenFreeze = false
+            handler.postDelayed({ glassBackdrops.forEach { it.scrollingFreeze = false; it.invalidate() }
+                blurEnabledState = null; refreshBlurState() }, 300)
+        }
         popup.showAsDropDown(btnMoreMenu, xOff, yOff)
     }
     private fun showAdBlockLevelDialog(page: String) {
@@ -1886,7 +1902,7 @@ class MainActivity : AppCompatActivity() {
         var of=window.fetch;
         window.fetch=function(u){try{var s=typeof u==='string'?u:u.url;report(s,String(s).indexOf('.m3u8')>=0?100:40);}catch(e){}return of.apply(this,arguments);};
         function scan(force){
-          if(!force&&Date.now()-lastScrollAt<350)return;
+          if(!force&&(document.hidden||Date.now()-lastScrollAt<900))return;
           try{
             var all=Array.from(document.querySelectorAll('video'));
             var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
@@ -1924,7 +1940,7 @@ class MainActivity : AppCompatActivity() {
           history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
           history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
         }catch(e){}
-        scan(true);setInterval(function(){scan(false);},2500);})();"""
+        scan(true);setInterval(function(){scan(false);},4000);})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {
@@ -2027,7 +2043,7 @@ class MainActivity : AppCompatActivity() {
         try{
           new MutationObserver(function(){
             if(timer)clearTimeout(timer);
-            timer=setTimeout(function(){cleanup();cleanupStacked();},300);
+            timer=setTimeout(function(){if(!document.hidden){cleanup();cleanupStacked();}},700);
           }).observe(document.documentElement,{childList:true,subtree:true});
         }catch(e){}
         })();"""
@@ -2502,7 +2518,9 @@ class MainActivity : AppCompatActivity() {
     }
     private fun showSettings() {
         val dialog = BottomSheetDialog(this)
-        val scroll = ScrollView(this)
+        val scroll = ScrollView(this).apply {
+            setOnScrollChangeListener { _, _, y, _, old -> if (y != old) markScrolling() }
+        }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
         col.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER })
@@ -2587,9 +2605,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { huntProxy() } }
         col.addView(card("VƯỢT CHẶN MẠNG",
             segmentRow("Chế độ",
-                if (hasBypassVip) listOf("Tắt", "DPI", "Proxy", "Tay") else listOf("Tắt", "DPI", "Proxy🔒", "Tay🔒"),
+                if (hasBypassVip) listOf("Tắt", "DPI", "Proxy", "Tay") else listOf("Tắt", "DPI🔒", "Proxy🔒", "Tay🔒"),
                 effBypass.ordinal) { i ->
-                if (i >= 2 && !licenseManager.hasBypassProxyRelay()) {
+                if (i >= 1 && !licenseManager.hasBypassProxyRelay()) {
                     dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY); return@segmentRow
                 }
                 BypassManager.mode = BypassMode.values()[i]

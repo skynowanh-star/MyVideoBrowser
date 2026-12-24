@@ -47,8 +47,8 @@ enum class KinoXFeature(
         bitMask = LicenseConstants.BIT_BYPASS_PROXY_RELAY,
         bitIndex = 12,
         title = "Vượt chặn mạng / Proxy / Relay Trình phát",
-        freeSummary = "Free: chế độ DPI cơ bản trên trình duyệt",
-        vipSummary = "VIP: Auto Proxy, Proxy tay HTTP/SOCKS5, hồ sơ theo trang & relay Trình phát"
+        freeSummary = "Free: tắt vượt chặn mạng, kết nối trực tiếp",
+        vipSummary = "VIP: DPI, Auto Proxy, Proxy tay HTTP/SOCKS5, hồ sơ theo trang & relay Trình phát"
     ),
     GLASS_TRANSPARENCY(
         bitMask = LicenseConstants.BIT_GLASS_TRANSPARENCY,
@@ -79,11 +79,8 @@ enum class KinoXFeature(
  */
 object KinoXVipGate {
     fun effectiveBypassMode(requested: BypassMode, canBypassVip: Boolean): BypassMode {
-        if (canBypassVip) return requested
-        return when (requested) {
-            BypassMode.OFF, BypassMode.DPI -> requested
-            BypassMode.AUTO_PROXY, BypassMode.MANUAL_PROXY -> BypassMode.OFF
-        }
+        // Phúc chốt 24/12: Free tắt hẳn vượt chặn (kể cả DPI), mọi chế độ chỉ VIP bit12.
+        return if (canBypassVip) requested else BypassMode.OFF
     }
 
     fun allowPlayerProxyRelay(canBypassVip: Boolean): Boolean = canBypassVip

@@ -365,7 +365,7 @@ object BypassManager {
     var manualUser: String get() = Prefs.sp.getString("bypass_manual_user", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_user", v).apply()
     var manualPass: String get() = Prefs.sp.getString("bypass_manual_pass", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_pass", v).apply()
 
-    /** Mode hiệu lực sau VIP gate bit12: Free chỉ dùng OFF/DPI cơ bản, VIP mở Auto/Manual Proxy. */
+    /** Mode hiệu lực sau VIP gate bit12: Free luôn OFF, VIP mở DPI/Auto/Manual Proxy. */
     fun effectiveMode(): BypassMode {
         val canVip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true
         return com.phuc.kinox.license.KinoXVipGate.effectiveBypassMode(mode, canVip)

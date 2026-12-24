@@ -1035,6 +1035,7 @@ enum VideoBridgeScript {
       const AD_REGEX = /(ads?|banner|vast|doubleclick|googlesyndication|popunder|promo)/i;
       const SOCIAL = /(facebook\.com|tiktok\.com|instagram\.com|(^|\.)x\.com|youtube\.com)/i.test(location.hostname);
       let host = null, currentTarget = null, rafId = null;
+      let lastBestAt = 0, lastRect = null, candidateSince = 0, pillShown = false;
       const IS_YT = /(^|\.)youtube\.com$/i.test(location.hostname);
       let lastScrollAt = 0, lastLogAt = 0;
       if (window.__kinoxPillDebug === undefined) window.__kinoxPillDebug = IS_YT;
@@ -1074,6 +1075,8 @@ enum VideoBridgeScript {
       }
       function isValid(el) {
         const r = el.getBoundingClientRect();
+        if (el.tagName !== 'VIDEO' && el.tagName !== 'IFRAME' &&
+            !el.querySelector('video, iframe')) return false;
         if (r.width < 220 || r.height < 140) return false;
         // YouTube/social watch pages: masthead/overlay che một phần
         // khung nên nới visibleRatio, vẫn giữ ngưỡng kích thước.
@@ -1156,7 +1159,7 @@ enum VideoBridgeScript {
         function walk(root, depth) {
           if (!root || depth > 4 || out.length > 60) return;
           try {
-            root.querySelectorAll('video, iframe').forEach(el => {
+            root.querySelectorAll('video, iframe, [class*="player" i], [id*="player" i]').forEach(el => {
               if (!seen.has(el)) { seen.add(el); out.push(el); }
             });
             // Quét shadowRoot tốn kém trên DOM lớn (YouTube): chỉ khi
@@ -1188,26 +1191,13 @@ enum VideoBridgeScript {
             window.innerWidth - pillW - 12, r.right - pillW - 8)) + 'px';
           return;
         }
-        const absTop = tallVertical
-          ? r.bottom + window.scrollY - 46
-          : r.bottom + window.scrollY + 6;
-        const absLeft = Math.max(8, Math.min(
-          window.innerWidth + window.scrollX - pillW - 8,
-          r.right + window.scrollX - pillW - (tallVertical ? 8 : 0)));
-        host.style.position = 'absolute';
-        host.style.top = absTop + 'px';
-        host.style.left = absLeft + 'px';
-        // Neo absolute bị clip/dưới fold (YouTube container overflow):
-        // fallback fixed trong vùng hiển thị, sát mép dưới khung video.
-        const hr = host.getBoundingClientRect();
-        if (hr.bottom < 0 || hr.top > window.innerHeight - 8 ||
-            hr.right < 0 || hr.left > window.innerWidth) {
-          host.style.position = 'fixed';
-          host.style.top = Math.max(8, Math.min(
-            r.bottom - pillH - 8, window.innerHeight - pillH - 96)) + 'px';
-          host.style.left = Math.max(8, Math.min(
-            window.innerWidth - pillW - 12, r.right - pillW - 8)) + 'px';
-        }
+        // Trang phim: neo fixed góc trên-phải trong khung player,
+        // né hẳn hàng Tập Trước/Tiếp + nút Server dưới khung.
+        host.style.position = 'fixed';
+        host.style.top = Math.max(8, Math.min(
+          r.top + 8, window.innerHeight - pillH - 96)) + 'px';
+        host.style.left = Math.max(8, Math.min(
+          window.innerWidth - pillW - 12, r.right - pillW - 8)) + 'px';
       }
       function update() {
         ensureHost();
@@ -1225,10 +1215,29 @@ enum VideoBridgeScript {
         const light = collectTargets(false);
         light.forEach(consider);
         if (!best && IS_YT) collectTargets(true).forEach(consider);
-        currentTarget = best;
         debugLog(best, light.length);
-        if (!best) { host.style.display = 'none'; return; }
-        const r = best.getBoundingClientRect();
+        const now = Date.now();
+        if (!best) {
+          // Grace 4s khi đổi server/iframe reload: giữ pill ở vị
+          // trí cũ thay vì nhấp nháy mất/hiện.
+          if (pillShown && lastRect && now - lastBestAt < 4000 &&
+              visibleRatio(lastRect) >= 0.15) {
+            placePill(lastRect, false); return;
+          }
+          pillShown = false; candidateSince = 0; currentTarget = null;
+          host.style.display = 'none'; return;
+        }
+        currentTarget = best;
+        lastBestAt = now;
+        lastRect = best.getBoundingClientRect();
+        // Show debounce 400ms: chỉ hiện khi target ổn định,
+        // trừ khi pill đang hiện (grace/đổi server).
+        if (!pillShown) {
+          if (!candidateSince) { candidateSince = now; return; }
+          if (now - candidateSince < 400) return;
+        }
+        pillShown = true;
+        const r = lastRect;
         placePill(r, r.height > r.width * 1.2);
       }
       function schedule() {

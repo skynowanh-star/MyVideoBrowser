@@ -2067,9 +2067,10 @@ final class BrowserViewController: UIViewController {
             self.pendingPrimeOpen = false
             self.pendingPrimePiP = false
             self.primeTimeoutTask = nil
-            self.showToast(
-                "Chạm Play trên web 1 lần để nạp nguồn", seconds: 2.5
-            )
+            // Chưa bắt được stream: fallback Theater giữ trang
+            // xem, không văng về listing/toast cụt.
+            self.enterTheaterFallback(
+                message: "Nguồn này chỉ phát được trên web")
         }
         primeTimeoutTask = task
         DispatchQueue.main.asyncAfter(

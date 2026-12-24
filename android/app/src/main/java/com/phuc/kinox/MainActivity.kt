@@ -1791,6 +1791,62 @@ class MainActivity : AppCompatActivity() {
           };
         })();
     """.trimIndent()
+
+    /** v1.3.0: thoát Trình phát/Theater dọn sạch PiP/miniplayer dính trên feed,
+        ẩn nút khi về feed, bars relayout không chồng chéo. */
+    private fun cleanupAfterPlayerExit() {
+        floatingHideRunnable?.let { handler.removeCallbacks(it) }; floatingHideRunnable = null
+        if (isYouTubeNonWatchPage()) {
+            resetDetectedVideos(); videoTime = 0.0; videoDuration = 0.0
+            floatingCandidateSince = 0L; lastVideoSignalAt = 0L
+            if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
+        }
+        runCatching { webView.evaluateJavascript(playerExitCleanupJs(), null) }
+        // Bars về trạng thái chuẩn, không Island/alpha/translation sót chồng nhau.
+        barsHidden = false; scrollAccum = 0; lastIslandToggleAt = 0
+        islandSavedUrl?.let { if (::urlField.isInitialized) urlField.setText(it); islandSavedUrl = null }
+        if (::addressBar.isInitialized) { addressBar.animate().cancel()
+            addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f
+            addressBar.visibility = if (::home.isInitialized && home.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        if (::toolbarWrap.isInitialized) { toolbarWrap.animate().cancel()
+            toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f; toolbarWrap.visibility = View.VISIBLE }
+        if (::pinBtn.isInitialized) pinBtn.visibility = View.VISIBLE
+        if (::reloadBtn.isInitialized) reloadBtn.visibility = View.VISIBLE
+        layoutBars(); syncAddressChrome()
+    }
+    private fun playerExitCleanupJs(): String = """
+        (function(){
+          try{if(document.pictureInPictureElement&&document.exitPictureInPicture)document.exitPictureInPicture();}catch(e){}
+          try{if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}}catch(e){}
+          try{var st=document.getElementById('kinox-theater-style');if(st)st.remove();
+            document.documentElement.style.removeProperty('--kinox-fit');
+            document.documentElement.style.overflow='';document.body.style.overflow='';
+            var el=window.__kinoxTheaterEl;
+            if(el){el.style.cssText=el.dataset.kinoxOldCss||'';delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}
+          }catch(e){}
+          // Đóng miniplayer/PiP web dính trên feed (YouTube ytd/ytm-miniplayer).
+          try{
+            var feed=!location.pathname.startsWith('/watch')&&!location.pathname.startsWith('/shorts')&&
+              !location.pathname.startsWith('/live')&&!location.pathname.startsWith('/embed');
+            document.querySelectorAll('.ytp-miniplayer-close-button,[aria-label="Close miniplayer"],[aria-label="Đóng trình phát thu nhỏ"]')
+              .forEach(function(b){try{b.click();}catch(e){}});
+            document.querySelectorAll('ytd-miniplayer,ytm-miniplayer,.ytp-miniplayer-ui,.miniplayer')
+              .forEach(function(m){
+                m.querySelectorAll('video').forEach(function(v){try{v.pause();v.removeAttribute('src');v.load();}catch(e){}});
+                m.style.display='none';m.remove();
+              });
+            if(feed)document.querySelectorAll('video').forEach(function(v){
+              v.style.position='';v.style.inset='';v.style.width='';v.style.height='';
+              v.style.zIndex='';v.style.maxWidth='';v.style.maxHeight='';
+            });
+          }catch(e){}
+        })();
+    """.trimIndent()
+    override fun onResume() {
+        super.onResume()
+        // Quay lại từ PlayerActivity: dọn PiP/miniplayer + nút/bars như thoát Theater.
+        if (!theater && ::webView.isInitialized) cleanupAfterPlayerExit()
+    }
     private fun exitTheater() {
         val hadTheaterWebView = theaterWebView != null
         theater = false
@@ -1799,18 +1855,11 @@ class MainActivity : AppCompatActivity() {
         theaterContainer.visibility = View.GONE
         if (customView != null) chrome.onHideCustomView()
         if (hadTheaterWebView) runCatching { webView.onResume() }
-        addressBar.visibility = View.VISIBLE; toolbarWrap.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         exitFullscreen()
-        layoutBars()
-        if (!hadTheaterWebView) webView.evaluateJavascript(
-            "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);window.__kinoxCmd('loop',0);" +
-            "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}" +
-            "var st=document.getElementById('kinox-theater-style');if(st)st.remove();" +
-            "document.documentElement.style.removeProperty('--kinox-fit');" +
-            "var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';" +
-            "delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
-        if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
+        cleanupAfterPlayerExit()
+        if (home.visibility != View.VISIBLE && !isYouTubeNonWatchPage() &&
+            (detectedVideoUrl != null || videoDuration > 0))
             showFloatingBtn() // qua gate feed YouTube
         applyForceDarkAll()
         if (!theaterPlaying) PlaybackControl.stop(this)
@@ -2361,8 +2410,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 if (!url.isNullOrBlank() && url.startsWith("http")) {
                     currentPageUrl = url
                     scheduleAntiAdblockHint(url)
-                    if (isYouTubeNonWatchPage() && ::floatingBtn.isInitialized)
-                        floatingBtn.visibility = View.GONE
+                    if (isYouTubeNonWatchPage()) cleanupAfterPlayerExit()
                 }
             }
         }

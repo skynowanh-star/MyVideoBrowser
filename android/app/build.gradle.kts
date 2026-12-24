@@ -1,3 +1,5 @@
+import java.util.Locale
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,7 +14,7 @@ android {
             ?: System.getenv("KINOX_EXPECTED_CERT_SHA256")
             ?: (project.findProperty("kinox.expectedCertSha256") as String?)
             ?: ""
-    ).replace(":", "").replace(Regex("\\s+"), "").lowercase(java.util.Locale.ROOT)
+    ).replace(":", "").replace(Regex("\\s+"), "").lowercase(Locale.ROOT)
 
     require(Regex("^[0-9a-f]{64}$").matches(expectedCertSha256)) {
         "Invalid kinox.expectedCertSha256 (must be 64 lowercase hex chars from apksigner; got len=${expectedCertSha256.length})"

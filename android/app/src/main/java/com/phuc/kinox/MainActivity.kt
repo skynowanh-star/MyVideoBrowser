@@ -105,6 +105,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var blobOnlySource = false
     private var barsHidden = false
     private var islandSavedUrl: String? = null // v1.2.7 Dynamic Island: giữ URL đầy đủ khi thu gọn
+    private var lastIslandToggleAt = 0L
     private var scrollAccum = 0
     private var statusInset = 0
     private var navInset = 0
@@ -442,10 +443,10 @@ class MainActivity : AppCompatActivity() {
         }
         // v1.2.7: cuộn xuống thanh URL thu gọn Dynamic Island (không ẩn hẳn),
         // hiện lại khi cuộn lên hoặc về đầu trang.
-        if (scrollY in 0..dp(4) && barsHidden) { scrollAccum = 0; setBarsHidden(false); return }
+        if (scrollY in 0..24 && barsHidden) { scrollAccum = 0; setBarsHidden(false); return }
         scrollAccum += dy
-        if (scrollAccum > dp(48) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
-        else if (dy < -dp(8) && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
+        if (scrollAccum > dp(48) && (scrollY < 0 || scrollY > 120) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
+        else if (dy < -32 && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
         else if ((dy > 0 && scrollAccum < 0) || (dy < 0 && scrollAccum > 0)) scrollAccum = dy
         refreshBlurState()
     }
@@ -454,8 +455,13 @@ class MainActivity : AppCompatActivity() {
     // cuộn lên đầu trang tự bung lại. Chỉ animate scale/alpha 220ms, không layout
     // lại liên tục nên không giật/nóng.
     private fun setBarsHidden(hidden: Boolean) {
-        if (barsHidden == hidden && addressBar.scaleX == if (hidden) 0.45f else 1f) return
+        if (barsHidden == hidden) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastIslandToggleAt < 300) return // debounce chống nhấp nháy thu/bung
+        lastIslandToggleAt = now
         barsHidden = hidden
+        glassBackdrops.forEach { it.scrollingFreeze = true } // kính tĩnh khi chuyển trạng thái
+        handler.postDelayed({ if (!isScrolling) { glassBackdrops.forEach { it.scrollingFreeze = false; it.invalidate() }; refreshBlurState() } }, 300)
         if (hidden) {
             if (::urlField.isInitialized && islandSavedUrl == null) {
                 islandSavedUrl = urlField.text?.toString().orEmpty()
@@ -477,10 +483,10 @@ class MainActivity : AppCompatActivity() {
         addressBar.pivotX = addressBar.width / 2f
         addressBar.pivotY = if (Prefs.addressBottom) addressBar.height.toFloat() else 0f
         addressBar.animate()
-            .scaleX(if (hidden) 0.45f else 1f)
-            .scaleY(if (hidden) 0.8f else 1f)
+            .scaleX(if (hidden) 0.55f else 1f)
+            .scaleY(if (hidden) 0.95f else 1f)
             .translationY(0f).alpha(1f)
-            .setDuration(220).start()
+            .setDuration(180).start()
         // Thanh đáy luôn hiện.
         if (::toolbarWrap.isInitialized) toolbarWrap.animate()
             .translationY(0f).alpha(1f).setDuration(220).start()
@@ -493,12 +499,12 @@ class MainActivity : AppCompatActivity() {
     // Chạm viên thuốc thu gọn -> bung full + focus nhập URL.
     private fun expandIslandForEdit() {
         if (!barsHidden) return
-        scrollAccum = 0; setBarsHidden(false)
-        urlField.post {
+        scrollAccum = 0; lastIslandToggleAt = 0; setBarsHidden(false)
+        urlField.postDelayed({
             urlField.requestFocus(); urlField.selectAll()
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
                 .showSoftInput(urlField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-        }
+        }, 190) // bung xong mới focus+IME
     }
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(incognito: Boolean = false): WebView = WebView(this).apply {
@@ -2286,7 +2292,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             val code = error?.errorCode ?: return
             if (code == ERROR_CONNECT || code == ERROR_TIMEOUT || code == ERROR_HOST_LOOKUP || code == ERROR_FAILED_SSL_HANDSHAKE) {
                 val url = request.url.toString()
-                if (BypassManager.mode == BypassMode.DPI && lastFallbackUrl != url) {
+                if (BypassManager.effectiveMode() == BypassMode.DPI && licenseManager.hasBypassProxyRelay() && lastFallbackUrl != url) {
                     lastFallbackUrl = url
                     if (BypassManager.autoFallback && licenseManager.hasBypassProxyRelay()) huntProxy()
                     else AlertDialog.Builder(this@MainActivity).setTitle("Trang bị chặn sâu?")

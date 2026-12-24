@@ -14,6 +14,34 @@ enum ManualProxyType: String, CaseIterable {
     case http
 }
 
+/// Plain-value copy of the proxy settings StreamResourceLoader needs.
+/// BypassManager itself is @MainActor, but the resource loader builds
+/// its URLSession synchronously off the main actor, so it reads this
+/// snapshot through an NSLock instead of touching isolated state.
+private struct ProxySnapshot: Sendable {
+    var mode: BypassMode = .off
+    var dpiPort: UInt16 = 0
+    var autoHost = ""
+    var autoPort = 0
+    var manualType: ManualProxyType = .socks5
+    var manualHost = ""
+    var manualPort = 0
+    var manualUsername = ""
+    var manualPassword = ""
+}
+
+private final class ProxySnapshotStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ProxySnapshot()
+    func update(_ snapshot: ProxySnapshot) {
+        lock.lock(); value = snapshot; lock.unlock()
+    }
+    func read() -> ProxySnapshot {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+}
+
 /// Anti-blocking settings + application to the web view data store.
 /// Proxy configurations on WKWebsiteDataStore require iOS 17; on older
 /// systems the mode is stored but applying is a no-op (Settings shows a
@@ -24,12 +52,13 @@ final class BypassManager {
 
     private let defaults = UserDefaults.standard
     private let dpiProxy = LocalDPIProxy()
+    private nonisolated let proxySnapshotStore = ProxySnapshotStore()
 
-    private init() {}
+    private init() { refreshProxySnapshot() }
 
     var mode: BypassMode {
         get { BypassMode(rawValue: defaults.string(forKey: "pref_bypass_mode") ?? "") ?? .off }
-        set { defaults.set(newValue.rawValue, forKey: "pref_bypass_mode") }
+        set { defaults.set(newValue.rawValue, forKey: "pref_bypass_mode"); refreshProxySnapshot() }
     }
 
     var autoFallbackToProxy: Bool {
@@ -39,37 +68,37 @@ final class BypassManager {
 
     var activeAutoProxyHost: String {
         get { defaults.string(forKey: "pref_bypass_auto_host") ?? "" }
-        set { defaults.set(newValue, forKey: "pref_bypass_auto_host") }
+        set { defaults.set(newValue, forKey: "pref_bypass_auto_host"); refreshProxySnapshot() }
     }
 
     var activeAutoProxyPort: Int {
         get { defaults.integer(forKey: "pref_bypass_auto_port") }
-        set { defaults.set(newValue, forKey: "pref_bypass_auto_port") }
+        set { defaults.set(newValue, forKey: "pref_bypass_auto_port"); refreshProxySnapshot() }
     }
 
     var manualProxyType: ManualProxyType {
         get { ManualProxyType(rawValue: defaults.string(forKey: "pref_bypass_manual_type") ?? "") ?? .socks5 }
-        set { defaults.set(newValue.rawValue, forKey: "pref_bypass_manual_type") }
+        set { defaults.set(newValue.rawValue, forKey: "pref_bypass_manual_type"); refreshProxySnapshot() }
     }
 
     var manualProxyHost: String {
         get { defaults.string(forKey: "pref_bypass_manual_host") ?? "" }
-        set { defaults.set(newValue, forKey: "pref_bypass_manual_host") }
+        set { defaults.set(newValue, forKey: "pref_bypass_manual_host"); refreshProxySnapshot() }
     }
 
     var manualProxyPort: Int {
         get { defaults.integer(forKey: "pref_bypass_manual_port") }
-        set { defaults.set(newValue, forKey: "pref_bypass_manual_port") }
+        set { defaults.set(newValue, forKey: "pref_bypass_manual_port"); refreshProxySnapshot() }
     }
 
     var manualProxyUsername: String {
         get { defaults.string(forKey: "pref_bypass_manual_user") ?? "" }
-        set { defaults.set(newValue, forKey: "pref_bypass_manual_user") }
+        set { defaults.set(newValue, forKey: "pref_bypass_manual_user"); refreshProxySnapshot() }
     }
 
     var manualProxyPassword: String {
         get { defaults.string(forKey: "pref_bypass_manual_pass") ?? "" }
-        set { defaults.set(newValue, forKey: "pref_bypass_manual_pass") }
+        set { defaults.set(newValue, forKey: "pref_bypass_manual_pass"); refreshProxySnapshot() }
     }
 
     var isDPIListenerRunning: Bool { dpiProxy.isRunning }
@@ -79,6 +108,7 @@ final class BypassManager {
     /// the local DPI listener failed to start).
     @discardableResult
     func apply(to dataStore: WKWebsiteDataStore) async -> Bool {
+        defer { refreshProxySnapshot() }
         guard #available(iOS 17.0, *) else { return mode == .off }
         switch mode {
         case .off:
@@ -128,48 +158,68 @@ final class BypassManager {
         }
     }
 
+    /// Copies the current settings into the thread-safe snapshot.
+    /// Called on every mode/host/port/credential change and at the
+    /// end of apply(to:) (after the DPI listener has its port).
+    private func refreshProxySnapshot() {
+        proxySnapshotStore.update(ProxySnapshot(
+            mode: mode,
+            dpiPort: dpiProxy.isRunning ? dpiProxy.port : 0,
+            autoHost: activeAutoProxyHost,
+            autoPort: activeAutoProxyPort,
+            manualType: manualProxyType,
+            manualHost: manualProxyHost,
+            manualPort: manualProxyPort,
+            manualUsername: manualProxyUsername,
+            manualPassword: manualProxyPassword
+        ))
+    }
+
     /// Same proxy the web view uses, for URLSession traffic
     /// (StreamResourceLoader) so AVPlayer can load through the
     /// bypass tunnel instead of being locked out. Empty when the
     /// mode is off, iOS < 17, or the endpoint is incomplete / the
     /// DPI listener is not running yet (caller then tries direct
     /// and the failure path offers turning bypass off).
+    /// Nonisolated: reads only the NSLock-protected snapshot, so the
+    /// loader can call it synchronously from any queue.
     @available(iOS 17.0, *)
-    func currentProxyConfigurations() -> [ProxyConfiguration] {
-        switch mode {
+    nonisolated func currentProxyConfigurations() -> [ProxyConfiguration] {
+        let snapshot = proxySnapshotStore.read()
+        switch snapshot.mode {
         case .off:
             return []
         case .dpi:
-            guard dpiProxy.isRunning, dpiProxy.port != 0,
-                  let port = NWEndpoint.Port(rawValue: dpiProxy.port)
+            guard snapshot.dpiPort != 0,
+                  let port = NWEndpoint.Port(rawValue: snapshot.dpiPort)
             else { return [] }
             return [ProxyConfiguration(httpCONNECTProxy:
                 .hostPort(host: "127.0.0.1", port: port))]
         case .autoProxy:
-            guard !activeAutoProxyHost.isEmpty, activeAutoProxyPort > 0,
+            guard !snapshot.autoHost.isEmpty, snapshot.autoPort > 0,
                   let port = NWEndpoint.Port(
-                    rawValue: UInt16(clamping: activeAutoProxyPort))
+                    rawValue: UInt16(clamping: snapshot.autoPort))
             else { return [] }
             return [ProxyConfiguration(httpCONNECTProxy: .hostPort(
-                host: NWEndpoint.Host(activeAutoProxyHost), port: port))]
+                host: NWEndpoint.Host(snapshot.autoHost), port: port))]
         case .manualProxy:
-            guard !manualProxyHost.isEmpty, manualProxyPort > 0,
+            guard !snapshot.manualHost.isEmpty, snapshot.manualPort > 0,
                   let port = NWEndpoint.Port(
-                    rawValue: UInt16(clamping: manualProxyPort))
+                    rawValue: UInt16(clamping: snapshot.manualPort))
             else { return [] }
             let endpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host(manualProxyHost), port: port)
+                host: NWEndpoint.Host(snapshot.manualHost), port: port)
             let configuration: ProxyConfiguration
-            switch manualProxyType {
+            switch snapshot.manualType {
             case .socks5:
                 configuration = ProxyConfiguration(socksv5Proxy: endpoint)
             case .http:
                 configuration = ProxyConfiguration(httpCONNECTProxy: endpoint)
             }
-            if !manualProxyUsername.isEmpty {
+            if !snapshot.manualUsername.isEmpty {
                 configuration.applyCredential(
-                    username: manualProxyUsername,
-                    password: manualProxyPassword)
+                    username: snapshot.manualUsername,
+                    password: snapshot.manualPassword)
             }
             return [configuration]
         }

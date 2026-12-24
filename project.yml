@@ -49,7 +49,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.phuc.myvideobrowser
         MARKETING_VERSION: "1.1.7"
-        CURRENT_PROJECT_VERSION: "425"
+        CURRENT_PROJECT_VERSION: "426"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

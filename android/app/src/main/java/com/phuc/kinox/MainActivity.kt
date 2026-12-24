@@ -2014,8 +2014,8 @@ class MainActivity : AppCompatActivity() {
             }
             syncAddressChrome(); saveSession()
         }
-        override fun onUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-            super.onUpdateVisitedHistory(view, url, isReload)
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+            super.doUpdateVisitedHistory(view, url, isReload)
             // SPA (YouTube) đổi trang không qua onPageFinished: inject lại
             // bridgeJs, guard trong JS biến lần inject này thành re-scan.
             if (view === webView) {

@@ -588,9 +588,9 @@ final class PlayerControlsView: UIView {
         centerControlsStack.spacing = 28
         centerControlsStack.translatesAutoresizingMaskIntoConstraints = false
         let centerTint = UIColor.white.withAlphaComponent(0.08)
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 56, button: centerBackButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0, touchInset: 4))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 72, button: centerPlayPauseButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 56, button: centerForwardButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0, touchInset: 4))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 38, button: centerBackButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0, touchInset: 4))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 54, button: centerPlayPauseButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 38, button: centerForwardButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0, touchInset: 4))
 
         // Bottom: one unified long glass capsule.
         [currentTimeLabel, durationLabel].forEach { label in
@@ -802,7 +802,7 @@ timeSlider.minimumTrackTintColor = .white
             bottomBar.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
             bottomBar.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             bottomBar.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -8),
-            bottomBar.heightAnchor.constraint(equalToConstant: 44),
+            bottomBar.heightAnchor.constraint(equalToConstant: 52),
 
             bottomCapsule.topAnchor.constraint(equalTo: bottomBar.topAnchor),
             bottomCapsule.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 56),

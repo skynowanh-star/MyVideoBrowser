@@ -92,6 +92,8 @@ class MainActivity : AppCompatActivity() {
     private var lastVideoSignalAt = 0L
     private var floatingCandidateSince = 0L
     private var floatingHideRunnable: Runnable? = null
+    private var floatingCollapseRunnable: Runnable? = null
+    private var floatingCompact = false
     private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
     private var homeHeaderGroup: LinearLayout? = null
@@ -1015,13 +1017,42 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         if (floatingCandidateSince == 0L) floatingCandidateSince = now
         val wait = 400L - (now - floatingCandidateSince)
-        if (wait <= 0) { floatingBtn.visibility = View.VISIBLE; return }
+        if (wait <= 0) { expandFloatingBtn(); return }
         handler.postDelayed({
             if (System.currentTimeMillis() - lastVideoSignalAt < 4000 &&
                 !isYouTubeNonWatchPage() &&
                 home.visibility != View.VISIBLE && !theater && customView == null)
-                floatingBtn.visibility = View.VISIBLE
+                expandFloatingBtn()
         }, wait)
+    }
+    /** v1.3.1: nút nhỏ gọn góc phải, mờ nhẹ; sau 3.5s tự thu thành icon tròn
+     *  không che video, chạm icon mở thẳng Trình phát. */
+    private fun expandFloatingBtn() {
+        if (!::floatingBtn.isInitialized) return
+        floatingCompact = false
+        floatingBtn.animate().cancel()
+        floatingBtn.text = "Trình phát"; floatingBtn.textSize = 13f
+        floatingBtn.setPadding(dp(12), 0, dp(12), 0)
+        floatingBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
+        floatingBtn.compoundDrawablePadding = dp(5)
+        floatingBtn.alpha = 0.92f; floatingBtn.scaleX = 1f; floatingBtn.scaleY = 1f
+        (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
+            width = FrameLayout.LayoutParams.WRAP_CONTENT; height = dp(40) }
+        floatingBtn.visibility = View.VISIBLE; floatingBtn.requestLayout()
+        floatingCollapseRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable { collapseFloatingBtn() }
+        floatingCollapseRunnable = r; handler.postDelayed(r, 3500)
+    }
+    private fun collapseFloatingBtn() {
+        if (!::floatingBtn.isInitialized || floatingBtn.visibility != View.VISIBLE) return
+        floatingCompact = true
+        floatingBtn.text = "\u25B6"; floatingBtn.textSize = 15f
+        floatingBtn.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0)
+        floatingBtn.setPadding(0, 0, 0, 0)
+        (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
+            width = dp(40); height = dp(40) }
+        floatingBtn.requestLayout()
+        floatingBtn.animate().alpha(0.55f).setDuration(250).start()
     }
     private fun hideFloatingBtnGrace() {
         if (!::floatingBtn.isInitialized) return
@@ -1037,19 +1068,19 @@ class MainActivity : AppCompatActivity() {
     }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
-            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 14f
+            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 13f; alpha = 0.92f
             isAllCaps = false; isSingleLine = true; includeFontPadding = false
             minWidth = 0; minimumWidth = 0
-            setPadding(dp(18), 0, dp(18), 0)
+            setPadding(dp(12), 0, dp(12), 0)
             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
-            compoundDrawablePadding = dp(6)
+            compoundDrawablePadding = dp(5)
             background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(160, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
+                setColor(Color.argb(140, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
             visibility = View.GONE; setOnClickListener { openPlayer() }
             setOnLongClickListener { showVideoPicker(); true }
         }
-        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.TOP or Gravity.END).apply {
-            rightMargin = dp(20); topMargin = dp(118) })
+        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(40), Gravity.TOP or Gravity.END).apply {
+            rightMargin = dp(12); topMargin = dp(118) })
         floatingBtn.elevation = dp(8).toFloat(); floatingBtn.maxWidth = dp(180)
     }
     private fun buildTheaterOverlay() {
@@ -1212,7 +1243,7 @@ class MainActivity : AppCompatActivity() {
         if (::floatingBtn.isInitialized)
             (floatingBtn.layoutParams as FrameLayout.LayoutParams).apply {
                 gravity = Gravity.TOP or Gravity.END
-                rightMargin = dp(20) + cutoutInset // vùng an toàn, đủ chữ không cắt mép
+                rightMargin = dp(12) + cutoutInset // vùng an toàn, đủ chữ không cắt mép
                 topMargin = topSafe + dp(94); bottomMargin = 0 }
     }
     private fun applyTheme() {

@@ -89,6 +89,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webContainer: FrameLayout
     private var nextEpisodeUrl: String? = null
     private var theaterPlaying = false
+    private var lastVideoSignalAt = 0L
+    private var floatingCandidateSince = 0L
+    private var floatingHideRunnable: Runnable? = null
     private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
     private var homeHeaderGroup: LinearLayout? = null
@@ -902,6 +905,35 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels) { _, i -> openPlayer(videos[i]) }
             .setNegativeButton("Hủy", null).show()
     }
+    /** Debounce hiện 400ms + grace giữ nút 4s khi đổi server/iframe reload. */
+    private fun showFloatingBtn() {
+        lastVideoSignalAt = System.currentTimeMillis()
+        floatingHideRunnable?.let { handler.removeCallbacks(it) }
+        floatingHideRunnable = null
+        if (!::floatingBtn.isInitialized) return
+        if (floatingBtn.visibility == View.VISIBLE) return
+        val now = System.currentTimeMillis()
+        if (floatingCandidateSince == 0L) floatingCandidateSince = now
+        val wait = 400L - (now - floatingCandidateSince)
+        if (wait <= 0) { floatingBtn.visibility = View.VISIBLE; return }
+        handler.postDelayed({
+            if (System.currentTimeMillis() - lastVideoSignalAt < 4000 &&
+                home.visibility != View.VISIBLE && !theater && customView == null)
+                floatingBtn.visibility = View.VISIBLE
+        }, wait)
+    }
+    private fun hideFloatingBtnGrace() {
+        if (!::floatingBtn.isInitialized) return
+        floatingHideRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            if (System.currentTimeMillis() - lastVideoSignalAt >= 4000 &&
+                detectedVideos.isEmpty()) {
+                floatingBtn.visibility = View.GONE; floatingCandidateSince = 0L
+            }
+        }
+        floatingHideRunnable = r
+        handler.postDelayed(r, 4000)
+    }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
             text = "Trình phát"; setTextColor(Color.WHITE); textSize = 14f
@@ -912,8 +944,8 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE; setOnClickListener { openPlayer() }
             setOnLongClickListener { showVideoPicker(); true }
         }
-        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(14); bottomMargin = dp(130) })
+        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.TOP or Gravity.END).apply {
+            rightMargin = dp(14); topMargin = dp(118) })
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
@@ -1338,7 +1370,7 @@ class MainActivity : AppCompatActivity() {
             !page.contains("youtube.com") && !page.contains("facebook.com")) {
             toast("Nguồn này chỉ phát được trên web"); enterTheater(startAt); return
         }
-        if (streamUrl == null && videoDuration <= 0) { toast("Chạm Play trên web 1 lần để nạp nguồn"); return }
+        if (streamUrl == null && videoDuration <= 0) { toast("Nguồn này chỉ phát được trên web"); enterTheater(startAt); return }
         val session = ++playbackSessionId
         // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
         val useTheater = streamUrl == null ||
@@ -1747,7 +1779,7 @@ class MainActivity : AppCompatActivity() {
                     floatingBtn.visibility = View.GONE; return@runOnUiThread
                 }
                 videoTime = time; if (duration > 0) videoDuration = duration
-                if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
+                if (home.visibility != View.VISIBLE && !theater && customView == null) showFloatingBtn()
                 val now = System.currentTimeMillis()
                 if (now - lastSave >= 5000 && !isIncognitoActive()) { lastSave = now
                     webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
@@ -1759,7 +1791,7 @@ class MainActivity : AppCompatActivity() {
             val changed = upsertDetectedVideo(DetectedVideo(url = url, score = score))
             runOnUiThread {
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                    detectedVideos.isNotEmpty()) showFloatingBtn()
                 if (changed) maybeAutoPlay()
             }
         }
@@ -1775,7 +1807,7 @@ class MainActivity : AppCompatActivity() {
                 sessionId = playbackSessionId))
             runOnUiThread {
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                    detectedVideos.isNotEmpty()) showFloatingBtn()
                 if (changed) maybeAutoPlay()
             }
         }
@@ -1785,7 +1817,7 @@ class MainActivity : AppCompatActivity() {
             // ẩn nút, trừ khi đã bắt được stream thật (player iframe web phim).
             runOnUiThread {
                 if (detectedVideos.isEmpty() && !theater && customView == null)
-                    floatingBtn.visibility = View.GONE
+                    hideFloatingBtnGrace()
             }
         }
         @JavascriptInterface fun videoCandidates(json: String) {
@@ -1807,7 +1839,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) { }
             runOnUiThread {
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                    detectedVideos.isNotEmpty()) showFloatingBtn()
             }
         }
     }
@@ -1926,6 +1958,8 @@ class MainActivity : AppCompatActivity() {
             valid.forEach(function(v){var sc=scoreVideo(v);if(sc>bs){bs=sc;best=v;}});
             if(best&&ytWatchPage()){window.__activeVideo=best;window.__kinoxBestVideo=best;window.__kinoxEmptyScans=0;
               try{KinoXBridge.videoDetected(best.currentTime||0,best.duration||0);}catch(e){}}
+            else if(ytWatchPage()&&document.querySelector('iframe[src], [class*="player" i] iframe, [id*="player" i] iframe, [class*="player" i] video')){window.__kinoxEmptyScans=0;
+              try{KinoXBridge.videoDetected(0,0);}catch(e){}}
             else{window.__kinoxEmptyScans=(window.__kinoxEmptyScans||0)+1;
               if(window.__kinoxEmptyScans>=2){try{KinoXBridge.noVideoDetected();}catch(e){}}}
             var perf=performance.getEntriesByType('resource');

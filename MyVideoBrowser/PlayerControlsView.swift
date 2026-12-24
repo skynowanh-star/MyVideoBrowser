@@ -409,7 +409,7 @@ final class PlayerControlsView: UIView {
 
         configureIconButton(closeButton, symbol: "xmark", action: #selector(closeTapped))
         configureIconButton(moreButton, symbol: "ellipsis", action: #selector(moreTapped))
-        configureCapsuleButton(pipButton, symbol: "pip.enter", title: "Ghim", action: #selector(pipTapped))
+        configureCapsuleButton(pipButton, symbol: "pip.enter", title: "PiP", action: #selector(pipTapped))
         configureCapsuleButton(rotateButton, symbol: "rotate.right", title: "Xoay", action: #selector(rotateTapped))
         configureCapsuleButton(
             bottomRotateButton,
@@ -432,8 +432,8 @@ final class PlayerControlsView: UIView {
         configureIconButton(unlockButton, symbol: "lock.fill", action: #selector(unlockTapped))
         configureIconButton(loopButton, symbol: "repeat", action: #selector(loopTapped))
 
-        let closeGlass = makeGlassCircle(diameter: 44, button: closeButton, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
-        let moreGlass = makeGlassCircle(diameter: 44, button: moreButton, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
+        let closeGlass = makeGlassCircle(diameter: 38, button: closeButton, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12), touchInset: 3)
+        let moreGlass = makeGlassCircle(diameter: 38, button: moreButton, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12), touchInset: 3)
         let unlock = makeGlassCircle(diameter: 40, button: unlockButton)
         unlock.isHidden = true
         unlockGlass = unlock
@@ -444,11 +444,11 @@ final class PlayerControlsView: UIView {
         routePickerView.backgroundColor = .clear
         routePickerView.translatesAutoresizingMaskIntoConstraints = false
         routePickerView.applyGlassContentShadow()
-        let routeGlass = makeGlassView(cornerRadius: 18)
+        let routeGlass = makeGlassView(cornerRadius: 19)
         routeGlass.contentView.addSubview(routePickerView)
         NSLayoutConstraint.activate([
-            routeGlass.widthAnchor.constraint(equalToConstant: 44),
-            routeGlass.heightAnchor.constraint(equalToConstant: 44),
+            routeGlass.widthAnchor.constraint(equalToConstant: 38),
+            routeGlass.heightAnchor.constraint(equalToConstant: 38),
             routePickerView.topAnchor.constraint(equalTo: routeGlass.contentView.topAnchor),
             routePickerView.leadingAnchor.constraint(equalTo: routeGlass.contentView.leadingAnchor),
             routePickerView.trailingAnchor.constraint(equalTo: routeGlass.contentView.trailingAnchor),
@@ -465,7 +465,7 @@ final class PlayerControlsView: UIView {
         titleLabel.applyGlassContentShadow()
 
         // One unified long glass capsule: X + title | PiP AirPlay Xoay ...
-        let topCapsule = makeGlassView(cornerRadius: 22, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
+        let topCapsule = makeGlassView(cornerRadius: 18, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
         topCapsule.isRimHighlighted = true
         topCapsule.isHidden = false
         topCapsule.alpha = 1
@@ -475,7 +475,7 @@ final class PlayerControlsView: UIView {
         )
         rightStack.axis = .horizontal
         rightStack.alignment = .center
-        rightStack.spacing = 2
+        rightStack.spacing = 0
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         capsuleStack = rightStack
         titleLabel.isHidden = true
@@ -489,10 +489,10 @@ final class PlayerControlsView: UIView {
             topRow.topAnchor.constraint(equalTo: topCapsule.contentView.topAnchor),
             topRow.bottomAnchor.constraint(equalTo: topCapsule.contentView.bottomAnchor),
             topRow.leadingAnchor.constraint(
-                equalTo: topCapsule.contentView.leadingAnchor, constant: 10
+                equalTo: topCapsule.contentView.leadingAnchor, constant: 8
             ),
             topRow.trailingAnchor.constraint(
-                equalTo: topCapsule.contentView.trailingAnchor, constant: -10
+                equalTo: topCapsule.contentView.trailingAnchor, constant: -8
             )
         ])
         topBar.addSubview(closeGlass)
@@ -505,7 +505,7 @@ final class PlayerControlsView: UIView {
             moreGlass.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
             topCapsule.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
             topCapsule.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            topCapsule.heightAnchor.constraint(equalToConstant: 44),
+            topCapsule.heightAnchor.constraint(equalToConstant: 36),
             topCapsule.leadingAnchor.constraint(greaterThanOrEqualTo: closeGlass.trailingAnchor, constant: 8),
             topCapsule.trailingAnchor.constraint(lessThanOrEqualTo: moreGlass.leadingAnchor, constant: -8)
         ])
@@ -578,25 +578,28 @@ final class PlayerControlsView: UIView {
         ] + menuButtonHeightConstraints)
         updateMenuTitles()
 
-        // Center cluster: glass circles 48 | 64 | 48
-        configureCenterButton(centerBackButton, symbol: "gobackward.10", pointSize: 22, action: #selector(centerBackTapped))
-        configureCenterButton(centerPlayPauseButton, symbol: "pause.fill", pointSize: 30, action: #selector(playPauseTapped))
-        configureCenterButton(centerForwardButton, symbol: "goforward.10", pointSize: 22, action: #selector(centerForwardTapped))
+        // Center cluster: refined clear-glass circles 46 | 62 | 46.
+        // No hard border (the LiquidGlass specular rim alone reads
+        // as the lens edge); dark whisper tint keeps white icons
+        // legible without turning the circles milky.
+        configureCenterButton(centerBackButton, symbol: "gobackward.10", pointSize: 20, action: #selector(centerBackTapped))
+        configureCenterButton(centerPlayPauseButton, symbol: "pause.fill", pointSize: 26, action: #selector(playPauseTapped))
+        configureCenterButton(centerForwardButton, symbol: "goforward.10", pointSize: 20, action: #selector(centerForwardTapped))
         updateCenterSeekButtons()
         centerControlsStack.axis = .horizontal
         centerControlsStack.alignment = .center
-        centerControlsStack.spacing = 28
+        centerControlsStack.spacing = 34
         centerControlsStack.translatesAutoresizingMaskIntoConstraints = false
-        let centerTint = UIColor.white.withAlphaComponent(0.08)
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 38, button: centerBackButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0, touchInset: 4))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 54, button: centerPlayPauseButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0))
-        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 38, button: centerForwardButton, blurAlpha: 0.42, highlightedRim: true, tintColor: centerTint, rimWidth: 1.0, touchInset: 4))
+        let centerTint = UIColor.black.withAlphaComponent(0.16)
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 46, button: centerBackButton, blurAlpha: 0.28, tintColor: centerTint))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 62, button: centerPlayPauseButton, blurAlpha: 0.28, tintColor: centerTint))
+        centerControlsStack.addArrangedSubview(makeGlassCircle(diameter: 46, button: centerForwardButton, blurAlpha: 0.28, tintColor: centerTint))
 
         // Bottom: one unified long glass capsule.
         [currentTimeLabel, durationLabel].forEach { label in
             label.text = "0:00"
             label.textColor = .white
-            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             label.translatesAutoresizingMaskIntoConstraints = false
             label.setContentHuggingPriority(.required, for: .horizontal)
             label.applyGlassContentShadow()
@@ -619,14 +622,14 @@ timeSlider.minimumTrackTintColor = .white
             for: [.touchUpInside, .touchUpOutside, .touchCancel]
         )
 
-        let bottomCapsule = makeGlassView(cornerRadius: 22, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
+        let bottomCapsule = makeGlassView(cornerRadius: 21, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
         bottomCapsule.isRimHighlighted = true
         let seekStack = UIStackView(
             arrangedSubviews: [currentTimeLabel, timeSlider, durationLabel]
         )
         seekStack.axis = .horizontal
         seekStack.alignment = .center
-        seekStack.spacing = 8
+        seekStack.spacing = 6
         seekStack.translatesAutoresizingMaskIntoConstraints = false
 
         // Landscape pills: Xoay dọc/ngang | 1.0x | Tỷ lệ | Loop.
@@ -646,7 +649,7 @@ timeSlider.minimumTrackTintColor = .white
             ])
             return pill
         }
-        let loop = makeGlassCircle(diameter: 34, button: loopButton, touchInset: 5)
+        let loop = makeGlassCircle(diameter: 30, button: loopButton, touchInset: 7)
         loopGlass = loop
         let bottomRight = UIStackView(arrangedSubviews: [loop])
         bottomRight.axis = .horizontal
@@ -658,22 +661,22 @@ timeSlider.minimumTrackTintColor = .white
         let bottomRow = UIStackView(arrangedSubviews: [seekStack, bottomRight])
         bottomRow.axis = .horizontal
         bottomRow.alignment = .center
-        bottomRow.spacing = 8
+        bottomRow.spacing = 6
         bottomRow.translatesAutoresizingMaskIntoConstraints = false
         bottomCapsule.contentView.addSubview(bottomRow)
         NSLayoutConstraint.activate([
             bottomRow.topAnchor.constraint(equalTo: bottomCapsule.contentView.topAnchor),
             bottomRow.bottomAnchor.constraint(equalTo: bottomCapsule.contentView.bottomAnchor),
             bottomRow.leadingAnchor.constraint(
-                equalTo: bottomCapsule.contentView.leadingAnchor, constant: 12
+                equalTo: bottomCapsule.contentView.leadingAnchor, constant: 10
             ),
             bottomRow.trailingAnchor.constraint(
-                equalTo: bottomCapsule.contentView.trailingAnchor, constant: -12
+                equalTo: bottomCapsule.contentView.trailingAnchor, constant: -10
             )
         ])
         bottomBar.addSubview(routeGlass)
         bottomBar.addSubview(bottomCapsule)
-        let bottomRotateGlass = makeGlassCircle(diameter: 44, button: bottomRotateButton, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12))
+        let bottomRotateGlass = makeGlassCircle(diameter: 38, button: bottomRotateButton, blurAlpha: 0.42, tintColor: UIColor.black.withAlphaComponent(0.12), touchInset: 3)
         bottomRotateButton.setTitle(nil, for: .normal)
         bottomBar.addSubview(bottomRotateGlass)
         NSLayoutConstraint.activate([
@@ -731,18 +734,19 @@ timeSlider.minimumTrackTintColor = .white
         introConfig.image = UIImage(systemName: "forward.end.fill")
         introConfig.title = "+90s"
         introConfig.baseForegroundColor = .white
-        introConfig.imagePadding = 5
+        introConfig.imagePadding = 4
+        introConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         introConfig.contentInsets = NSDirectionalEdgeInsets(
-            top: 8, leading: 14, bottom: 8, trailing: 14
+            top: 5, leading: 10, bottom: 5, trailing: 10
         )
         introSkipButton.configuration = introConfig
-        introSkipButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        introSkipButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
         introSkipButton.applyGlassContentShadow()
         introSkipButton.translatesAutoresizingMaskIntoConstraints = false
         introSkipButton.addTarget(
             self, action: #selector(introSkipTapped), for: .touchUpInside
         )
-        let introGlass = makeGlassView(cornerRadius: 18)
+        let introGlass = makeGlassView(cornerRadius: 15)
         introGlass.contentView.addSubview(introSkipButton)
         introSkipGlass = introGlass
         updateIntroSkipButton()
@@ -752,18 +756,19 @@ timeSlider.minimumTrackTintColor = .white
         nextConfig.image = UIImage(systemName: "forward.end.fill")
         nextConfig.title = "Tập sau"
         nextConfig.baseForegroundColor = .white
-        nextConfig.imagePadding = 5
+        nextConfig.imagePadding = 4
+        nextConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         nextConfig.contentInsets = NSDirectionalEdgeInsets(
-            top: 8, leading: 14, bottom: 8, trailing: 14
+            top: 5, leading: 10, bottom: 5, trailing: 10
         )
         nextEpisodeButton.configuration = nextConfig
-        nextEpisodeButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        nextEpisodeButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
         nextEpisodeButton.applyGlassContentShadow()
         nextEpisodeButton.translatesAutoresizingMaskIntoConstraints = false
         nextEpisodeButton.addTarget(
             self, action: #selector(nextEpisodeTapped), for: .touchUpInside
         )
-        let nextGlass = makeGlassView(cornerRadius: 18)
+        let nextGlass = makeGlassView(cornerRadius: 15)
         nextGlass.contentView.addSubview(nextEpisodeButton)
         nextGlass.isHidden = true
         nextEpisodeGlass = nextGlass
@@ -780,7 +785,7 @@ timeSlider.minimumTrackTintColor = .white
             topBar.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 8),
             topBar.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
             topBar.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            topBar.heightAnchor.constraint(equalToConstant: 44),
+            topBar.heightAnchor.constraint(equalToConstant: 38),
 
 
             sideMenuView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
@@ -802,11 +807,11 @@ timeSlider.minimumTrackTintColor = .white
             bottomBar.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
             bottomBar.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
             bottomBar.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -8),
-            bottomBar.heightAnchor.constraint(equalToConstant: 52),
+            bottomBar.heightAnchor.constraint(equalToConstant: 42),
 
             bottomCapsule.topAnchor.constraint(equalTo: bottomBar.topAnchor),
-            bottomCapsule.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 56),
-            bottomCapsule.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -56),
+            bottomCapsule.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 48),
+            bottomCapsule.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -48),
             bottomCapsule.bottomAnchor.constraint(equalTo: bottomBar.bottomAnchor),
 
             centerControlsStack.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -826,20 +831,20 @@ timeSlider.minimumTrackTintColor = .white
             introGlass.trailingAnchor.constraint(
                 equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -12
             ),
-            introGlass.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
-            introGlass.heightAnchor.constraint(equalToConstant: 36),
-            introSkipButton.topAnchor.constraint(equalTo: introGlass.contentView.topAnchor),
+            introGlass.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -8),
+            introGlass.heightAnchor.constraint(equalToConstant: 30),
+            introSkipButton.topAnchor.constraint(equalTo: introGlass.contentView.topAnchor, constant: -6),
             introSkipButton.leadingAnchor.constraint(equalTo: introGlass.contentView.leadingAnchor),
             introSkipButton.trailingAnchor.constraint(equalTo: introGlass.contentView.trailingAnchor),
-            introSkipButton.bottomAnchor.constraint(equalTo: introGlass.contentView.bottomAnchor),
+            introSkipButton.bottomAnchor.constraint(equalTo: introGlass.contentView.bottomAnchor, constant: 6),
 
-            nextGlass.trailingAnchor.constraint(equalTo: introGlass.leadingAnchor, constant: -10),
-            nextGlass.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
-            nextGlass.heightAnchor.constraint(equalToConstant: 36),
-            nextEpisodeButton.topAnchor.constraint(equalTo: nextGlass.contentView.topAnchor),
+            nextGlass.trailingAnchor.constraint(equalTo: introGlass.leadingAnchor, constant: -8),
+            nextGlass.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -8),
+            nextGlass.heightAnchor.constraint(equalToConstant: 30),
+            nextEpisodeButton.topAnchor.constraint(equalTo: nextGlass.contentView.topAnchor, constant: -6),
             nextEpisodeButton.leadingAnchor.constraint(equalTo: nextGlass.contentView.leadingAnchor),
             nextEpisodeButton.trailingAnchor.constraint(equalTo: nextGlass.contentView.trailingAnchor),
-            nextEpisodeButton.bottomAnchor.constraint(equalTo: nextGlass.contentView.bottomAnchor),
+            nextEpisodeButton.bottomAnchor.constraint(equalTo: nextGlass.contentView.bottomAnchor, constant: 6),
 
             resumeBanner.centerXAnchor.constraint(equalTo: centerXAnchor),
             resumeBanner.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -56),
@@ -850,6 +855,10 @@ timeSlider.minimumTrackTintColor = .white
 
     private func configureIconButton(_ button: UIButton, symbol: String, action: Selector) {
         button.setImage(UIImage(systemName: symbol), for: .normal)
+        button.setPreferredSymbolConfiguration(
+            UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold),
+            forImageIn: .normal
+        )
         button.tintColor = .white
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
@@ -865,10 +874,14 @@ timeSlider.minimumTrackTintColor = .white
         button.setImage(UIImage(systemName: symbol), for: .normal)
         button.setTitle(title, for: .normal)
         button.setTitleColor(.white, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
         button.tintColor = .white
-        button.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 4)
-        button.contentEdgeInsets = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        button.setPreferredSymbolConfiguration(
+            UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold),
+            forImageIn: .normal
+        )
+        button.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 3)
+        button.contentEdgeInsets = UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)
         button.applyGlassContentShadow()
@@ -897,7 +910,7 @@ timeSlider.minimumTrackTintColor = .white
         button.tintColor = .white
         var config = button.configuration ?? UIButton.Configuration.plain()
         config.preferredSymbolConfigurationForImage =
-            UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+            UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
         button.configuration = config
         button.translatesAutoresizingMaskIntoConstraints = false
         button.addTarget(self, action: action, for: .touchUpInside)

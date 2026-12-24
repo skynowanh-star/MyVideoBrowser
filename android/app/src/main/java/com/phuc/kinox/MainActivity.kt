@@ -613,6 +613,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val onHome = home.visibility == View.VISIBLE
+        // v1.3.2: Home đã có ô tìm kiếm riêng, ẩn thanh URL trùng; chỉ hiện khi
+        // chạm ô Home để nhập (urlField focus) hoặc đã vào web (hideHome).
+        if (::addressBar.isInitialized && onHome && !(::urlField.isInitialized && urlField.hasFocus()))
+            addressBar.visibility = View.GONE
         if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         updateShield(); updateTabButton()
@@ -1144,7 +1148,9 @@ class MainActivity : AppCompatActivity() {
         // v1.2.9: xoay ngang/fullscreen ẩn bars hết đè video; dọc khôi phục + relayout hết lệch khung.
         val landscape = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         if (::addressBar.isInitialized) addressBar.visibility =
-            if (landscape && (theater || customView != null || videoDuration > 0)) View.GONE else View.VISIBLE
+            if ((landscape && (theater || customView != null || videoDuration > 0)) ||
+                (::home.isInitialized && home.visibility == View.VISIBLE &&
+                    !(::urlField.isInitialized && urlField.hasFocus()))) View.GONE else View.VISIBLE
         if (::toolbarWrap.isInitialized) toolbarWrap.visibility =
             if (landscape && (theater || customView != null || videoDuration > 0)) View.GONE
             else if (barsHidden) View.INVISIBLE else View.VISIBLE

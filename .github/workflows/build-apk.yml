@@ -316,122 +316,129 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: Write emulator verification script (bash)
+        run: |
+          cat <<'EMU_SCRIPT' > "$RUNNER_TEMP/run-emu-verify.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec > >(tee verify-out/emulator-verify-report.txt) 2>&1
+
+          adb root || true
+          adb wait-for-device
+          sleep 3
+          echo "=== Emulator Device ==="
+          adb shell getprop ro.build.version.release
+          adb shell getprop ro.build.version.sdk
+
+          echo "=== CHECK 5: Install v1.3.4, seed persistent app data, upgrade to v1.3.5 with adb install -r ==="
+          adb install old-apk/KinoX-Android-step4-release-r8.apk
+          adb shell am start -W -n com.phuc.kinox/.MainActivity
+          sleep 7
+          OLD_PKG=$(adb shell dumpsys package com.phuc.kinox | grep -E 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)
+          echo "--- Before upgrade (v1.3.4) ---"
+          echo "$OLD_PKG"
+          echo "$OLD_PKG" | grep -q "versionName=1.3.4"
+
+          adb shell am force-stop com.phuc.kinox
+          sleep 1
+          APP_UID=$(adb shell stat -c '%u:%g' /data/data/com.phuc.kinox | tr -d '\r')
+          echo "App data owner UID:GID = $APP_UID"
+          adb shell "mkdir -p /data/data/com.phuc.kinox/files /data/data/com.phuc.kinox/shared_prefs"
+          printf 'KINOX_UPGRADE_PERSISTENCE_OK_v134_TO_v135\n' > /tmp/upgrade_sentinel.txt
+          printf '%s\n' \
+            "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>" \
+            "<map>" \
+            "    <string name=\"sentinel_marker\">kinox_keep_data_ok</string>" \
+            "    <int name=\"from_version_code\" value=\"431\" />" \
+            "</map>" > /tmp/kinox_upgrade_sentinel.xml
+          adb push /tmp/upgrade_sentinel.txt /data/data/com.phuc.kinox/files/upgrade_sentinel.txt
+          adb push /tmp/kinox_upgrade_sentinel.xml /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml
+          adb shell "chown $APP_UID /data/data/com.phuc.kinox/files/upgrade_sentinel.txt /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml"
+          adb shell "chmod 660 /data/data/com.phuc.kinox/files/upgrade_sentinel.txt /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml"
+          PRE_FILES=$(adb shell ls -la /data/data/com.phuc.kinox/shared_prefs /data/data/com.phuc.kinox/files)
+          echo "--- Pre-upgrade data files ---"
+          echo "$PRE_FILES"
+
+          echo "--- Running adb install -r KinoX-v1.3.5-release.apk (NO uninstall) ---"
+          adb logcat -c
+          adb install -r dist-apks/KinoX-v1.3.5-release.apk
+          adb shell am start -W -n com.phuc.kinox/.MainActivity
+          sleep 8
+
+          NEW_PKG=$(adb shell dumpsys package com.phuc.kinox | grep -E 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)
+          echo "--- After upgrade (v1.3.5) ---"
+          echo "$NEW_PKG"
+          echo "$NEW_PKG" | grep -q "versionName=1.3.5"
+          echo "$NEW_PKG" | grep -q "versionCode=432"
+
+          NEW_UID=$(adb shell stat -c '%u:%g' /data/data/com.phuc.kinox | tr -d '\r')
+          echo "Post-upgrade UID:GID = $NEW_UID"
+          [ "$NEW_UID" = "$APP_UID" ] || { echo "ERROR: UID changed across upgrade!"; exit 1; }
+
+          POST_SENTINEL=$(adb shell cat /data/data/com.phuc.kinox/files/upgrade_sentinel.txt | tr -d '\r')
+          POST_PREF=$(adb shell cat /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml | tr -d '\r')
+          echo "Post-upgrade sentinel file: $POST_SENTINEL"
+          echo "Post-upgrade sentinel pref: $POST_PREF"
+          echo "$POST_SENTINEL" | grep -q "KINOX_UPGRADE_PERSISTENCE_OK_v134_TO_v135"
+          echo "$POST_PREF" | grep -q "kinox_keep_data_ok"
+
+          adb logcat -d KinoXCertGuard:V '*:S' | tee verify-out/official-v1.3.5-logcat.txt
+          grep -q "APK_SIGNATURE_VERIFIED:TRUSTED" verify-out/official-v1.3.5-logcat.txt
+          echo "CHECK_5_UPGRADE_KEEP_DATA=PASS"
+
+          echo "=== CHECK 4: Emulator screenshots of running official KinoX v1.3.5 ==="
+          adb exec-out screencap -p > verify-out/kinox-v1.3.5-home.png
+          adb shell uiautomator dump /sdcard/home_ui.xml
+          adb pull /sdcard/home_ui.xml verify-out/kinox-v1.3.5-home-ui.xml
+          adb shell dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' | tee verify-out/official-v1.3.5-window.txt || true
+          if grep -q "Chữ ký APK không hợp lệ" verify-out/kinox-v1.3.5-home-ui.xml; then
+            echo "ERROR: Official v1.3.5 APK unexpectedly flagged as tampered!"
+            exit 1
+          fi
+          SIZE=$(adb shell wm size | tr -d '\r' | sed 's/.*: //'); W=${SIZE%x*}; H=${SIZE#*x}; X=$((W * 9 / 10)); Y=$((H - 160))
+          echo "Tap menu $X $Y (size $SIZE)"
+          adb shell input tap $X $Y
+          sleep 2
+          adb exec-out screencap -p > verify-out/kinox-v1.3.5-menu.png
+          echo "CHECK_4_EMULATOR_SCREENSHOT=PASS"
+
+          echo "=== CHECK 6: Re-signed APK with different key MUST BE BLOCKED ==="
+          echo "--- 6a: Attempting adb install -r resigned APK over official v1.3.5 ---"
+          set +e
+          RESIGN_INSTALL_OUT=$(adb install -r tamper/KinoX-v1.3.5-resigned-tamper.apk 2>&1)
+          RESIGN_INSTALL_RC=$?
+          set -e
+          echo "adb install -r rc=$RESIGN_INSTALL_RC"
+          echo "$RESIGN_INSTALL_OUT" | tee verify-out/resigned-install-over.txt
+          if [ "$RESIGN_INSTALL_RC" -eq 0 ]; then
+            echo "ERROR: Re-signed APK was NOT blocked on install-over!"
+            exit 1
+          fi
+          echo "$RESIGN_INSTALL_OUT" | grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+
+          echo "--- 6b: Clean-install re-signed APK and verify native cert guard fails closed ---"
+          adb uninstall com.phuc.kinox
+          adb install tamper/KinoX-v1.3.5-resigned-tamper.apk
+          adb logcat -c
+          adb shell am start -W -n com.phuc.kinox/.MainActivity
+          sleep 8
+          adb exec-out screencap -p > verify-out/kinox-v1.3.5-resigned-blocked.png
+          adb shell uiautomator dump /sdcard/resigned_ui.xml
+          adb pull /sdcard/resigned_ui.xml verify-out/kinox-v1.3.5-resigned-ui.xml
+          adb logcat -d KinoXCertGuard:V '*:S' | tee verify-out/resigned-logcat.txt
+          grep -q "APK_SIGNATURE_BLOCKED:TAMPERED_RESIGNED" verify-out/resigned-logcat.txt
+          grep -q "Chữ ký APK không hợp lệ" verify-out/kinox-v1.3.5-resigned-ui.xml
+          echo "CHECK_6_RESIGN_BLOCKED=PASS"
+          EMU_SCRIPT
+          chmod +x "$RUNNER_TEMP/run-emu-verify.sh"
+          bash -n "$RUNNER_TEMP/run-emu-verify.sh"
       - name: Run Emulator Checks #4 (screenshot), #5 (upgrade keep data), #6 (re-sign blocked)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           arch: x86_64
           profile: pixel_6
-          script: |
-            set -euo pipefail
-            exec > >(tee verify-out/emulator-verify-report.txt) 2>&1
-
-            adb root || true
-            adb wait-for-device
-            sleep 3
-            echo "=== Emulator Device ==="
-            adb shell getprop ro.build.version.release
-            adb shell getprop ro.build.version.sdk
-
-            echo "=== CHECK 5: Install v1.3.4, seed persistent app data, upgrade to v1.3.5 with adb install -r ==="
-            adb install old-apk/KinoX-Android-step4-release-r8.apk
-            adb shell am start -n com.phuc.kinox/.MainActivity
-            sleep 7
-            OLD_PKG=$(adb shell dumpsys package com.phuc.kinox | grep -E 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)
-            echo "--- Before upgrade (v1.3.4) ---"
-            echo "$OLD_PKG"
-            echo "$OLD_PKG" | grep -q "versionName=1.3.4"
-
-            adb shell am force-stop com.phuc.kinox
-            sleep 1
-            APP_UID=$(adb shell stat -c '%u:%g' /data/data/com.phuc.kinox | tr -d '\r')
-            echo "App data owner UID:GID = $APP_UID"
-            adb shell "mkdir -p /data/data/com.phuc.kinox/files /data/data/com.phuc.kinox/shared_prefs"
-            printf 'KINOX_UPGRADE_PERSISTENCE_OK_v134_TO_v135\n' > /tmp/upgrade_sentinel.txt
-            printf '%s\n' \
-              "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>" \
-              "<map>" \
-              "    <string name=\"sentinel_marker\">kinox_keep_data_ok</string>" \
-              "    <int name=\"from_version_code\" value=\"431\" />" \
-              "</map>" > /tmp/kinox_upgrade_sentinel.xml
-            adb push /tmp/upgrade_sentinel.txt /data/data/com.phuc.kinox/files/upgrade_sentinel.txt
-            adb push /tmp/kinox_upgrade_sentinel.xml /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml
-            adb shell "chown $APP_UID /data/data/com.phuc.kinox/files/upgrade_sentinel.txt /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml"
-            adb shell "chmod 660 /data/data/com.phuc.kinox/files/upgrade_sentinel.txt /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml"
-            PRE_FILES=$(adb shell ls -la /data/data/com.phuc.kinox/shared_prefs /data/data/com.phuc.kinox/files)
-            echo "--- Pre-upgrade data files ---"
-            echo "$PRE_FILES"
-
-            echo "--- Running adb install -r KinoX-v1.3.5-release.apk (NO uninstall) ---"
-            adb logcat -c
-            adb install -r dist-apks/KinoX-v1.3.5-release.apk
-            adb shell am start -W -n com.phuc.kinox/.MainActivity
-            sleep 8
-
-            NEW_PKG=$(adb shell dumpsys package com.phuc.kinox | grep -E 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)
-            echo "--- After upgrade (v1.3.5) ---"
-            echo "$NEW_PKG"
-            echo "$NEW_PKG" | grep -q "versionName=1.3.5"
-            echo "$NEW_PKG" | grep -q "versionCode=432"
-
-            NEW_UID=$(adb shell stat -c '%u:%g' /data/data/com.phuc.kinox | tr -d '\r')
-            echo "Post-upgrade UID:GID = $NEW_UID"
-            [ "$NEW_UID" = "$APP_UID" ] || { echo "ERROR: UID changed across upgrade!"; exit 1; }
-
-            POST_SENTINEL=$(adb shell cat /data/data/com.phuc.kinox/files/upgrade_sentinel.txt | tr -d '\r')
-            POST_PREF=$(adb shell cat /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml | tr -d '\r')
-            echo "Post-upgrade sentinel file: $POST_SENTINEL"
-            echo "Post-upgrade sentinel pref: $POST_PREF"
-            echo "$POST_SENTINEL" | grep -q "KINOX_UPGRADE_PERSISTENCE_OK_v134_TO_v135"
-            echo "$POST_PREF" | grep -q "kinox_keep_data_ok"
-
-            adb logcat -d KinoXCertGuard:V '*:S' | tee verify-out/official-v1.3.5-logcat.txt
-            grep -q "APK_SIGNATURE_VERIFIED:TRUSTED" verify-out/official-v1.3.5-logcat.txt
-            echo "CHECK_5_UPGRADE_KEEP_DATA=PASS"
-
-            echo "=== CHECK 4: Emulator screenshots of running official KinoX v1.3.5 ==="
-            adb exec-out screencap -p > verify-out/kinox-v1.3.5-home.png
-            adb shell uiautomator dump /sdcard/home_ui.xml
-            adb pull /sdcard/home_ui.xml verify-out/kinox-v1.3.5-home-ui.xml
-            adb shell dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' | tee verify-out/official-v1.3.5-window.txt || true
-            if grep -q "Chữ ký APK không hợp lệ" verify-out/kinox-v1.3.5-home-ui.xml; then
-              echo "ERROR: Official v1.3.5 APK unexpectedly flagged as tampered!"
-              exit 1
-            fi
-            SIZE=$(adb shell wm size | tr -d '\r' | sed 's/.*: //'); W=${SIZE%x*}; H=${SIZE#*x}; X=$((W * 9 / 10)); Y=$((H - 160))
-            echo "Tap menu $X $Y (size $SIZE)"
-            adb shell input tap $X $Y
-            sleep 2
-            adb exec-out screencap -p > verify-out/kinox-v1.3.5-menu.png
-            echo "CHECK_4_EMULATOR_SCREENSHOT=PASS"
-
-            echo "=== CHECK 6: Re-signed APK with different key MUST BE BLOCKED ==="
-            echo "--- 6a: Attempting adb install -r resigned APK over official v1.3.5 ---"
-            set +e
-            RESIGN_INSTALL_OUT=$(adb install -r tamper/KinoX-v1.3.5-resigned-tamper.apk 2>&1)
-            RESIGN_INSTALL_RC=$?
-            set -e
-            echo "adb install -r rc=$RESIGN_INSTALL_RC"
-            echo "$RESIGN_INSTALL_OUT" | tee verify-out/resigned-install-over.txt
-            if [ "$RESIGN_INSTALL_RC" -eq 0 ]; then
-              echo "ERROR: Re-signed APK was NOT blocked on install-over!"
-              exit 1
-            fi
-            echo "$RESIGN_INSTALL_OUT" | grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
-
-            echo "--- 6b: Clean-install re-signed APK and verify native cert guard fails closed ---"
-            adb uninstall com.phuc.kinox
-            adb install tamper/KinoX-v1.3.5-resigned-tamper.apk
-            adb logcat -c
-            adb shell am start -W -n com.phuc.kinox/.MainActivity
-            sleep 8
-            adb exec-out screencap -p > verify-out/kinox-v1.3.5-resigned-blocked.png
-            adb shell uiautomator dump /sdcard/resigned_ui.xml
-            adb pull /sdcard/resigned_ui.xml verify-out/kinox-v1.3.5-resigned-ui.xml
-            adb logcat -d KinoXCertGuard:V '*:S' | tee verify-out/resigned-logcat.txt
-            grep -q "APK_SIGNATURE_BLOCKED:TAMPERED_RESIGNED" verify-out/resigned-logcat.txt
-            grep -q "Chữ ký APK không hợp lệ" verify-out/kinox-v1.3.5-resigned-ui.xml
-            echo "CHECK_6_RESIGN_BLOCKED=PASS"
+          script: bash ${{ runner.temp }}/run-emu-verify.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

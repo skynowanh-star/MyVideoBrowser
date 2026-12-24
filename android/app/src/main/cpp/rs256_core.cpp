@@ -271,7 +271,7 @@ struct DerReader {
 };
 
 // ---------------------------------------------------------------------------
-// Minimal JSON helpers for JWT header & payload
+// Minimal ASCII & integer parsing helpers for canonical token
 // ---------------------------------------------------------------------------
 std::string ToUpperAscii(std::string s) {
     for (char& c : s) {
@@ -280,87 +280,30 @@ std::string ToUpperAscii(std::string s) {
     return s;
 }
 
-std::string ToLowerAscii(std::string s) {
-    for (char& c : s) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
-}
-
-bool FindJsonKeyValueStart(const std::string& json, const std::string& key, size_t& out_val_pos) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = 0;
-    while ((pos = json.find(needle, pos)) != std::string::npos) {
-        size_t p = pos + needle.size();
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p < json.size() && json[p] == ':') {
-            ++p;
-            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-            out_val_pos = p;
-            return true;
-        }
-        pos += needle.size();
-    }
-    return false;
-}
-
-bool ExtractJsonString(const std::string& json, const std::string& key, std::string& out) {
-    size_t p = 0;
-    if (!FindJsonKeyValueStart(json, key, p)) return false;
-    if (p >= json.size() || json[p] != '"') return false;
-    ++p;
-    std::string res;
-    while (p < json.size()) {
-        char c = json[p++];
-        if (c == '\\' && p < json.size()) {
-            res.push_back(json[p++]);
-        } else if (c == '"') {
-            out = res;
-            return true;
-        } else {
-            res.push_back(c);
-        }
-    }
-    return false;
-}
-
-bool ExtractJsonInt64(const std::string& json, const std::string& key, int64_t& out) {
-    size_t p = 0;
-    if (!FindJsonKeyValueStart(json, key, p)) return false;
-    if (p >= json.size()) return false;
-    bool quoted = false;
-    if (json[p] == '"') {
-        quoted = true;
-        ++p;
-    }
-    bool neg = false;
-    if (p < json.size() && json[p] == '-') {
-        neg = true;
-        ++p;
-    }
-    if (p >= json.size() || !std::isdigit(static_cast<unsigned char>(json[p]))) return false;
+bool ParseStrictUint64(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
     uint64_t val = 0;
-    while (p < json.size() && std::isdigit(static_cast<unsigned char>(json[p]))) {
-        uint64_t digit = static_cast<uint64_t>(json[p] - '0');
-        if (val > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) return false;
-        val = val * 10ULL + digit;
-        ++p;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        uint64_t d = static_cast<uint64_t>(c - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+        val = val * 10ULL + d;
     }
-    if (quoted && (p >= json.size() || json[p] != '"')) return false;
-    out = neg ? -static_cast<int64_t>(val) : static_cast<int64_t>(val);
+    out = val;
     return true;
 }
 
-bool IsDeniedTier(const std::string& norm_tier) {
-    return norm_tier == "free" ||
-           norm_tier == "none" ||
-           norm_tier == "basic" ||
-           norm_tier == "revoked" ||
-           norm_tier == "expired" ||
-           norm_tier == "locked" ||
-           norm_tier == "blocked" ||
-           norm_tier == "suspended" ||
-           norm_tier == "disabled";
+bool SplitExactPipeFields(const std::string& payload, std::string out_fields[7]) {
+    size_t start = 0;
+    int idx = 0;
+    for (size_t i = 0; i <= payload.size(); ++i) {
+        if (i == payload.size() || payload[i] == '|') {
+            if (idx >= 7) return false;
+            out_fields[idx++] = payload.substr(start, i - start);
+            start = i + 1;
+        }
+    }
+    return idx == 7;
 }
 
 }  // namespace
@@ -403,27 +346,93 @@ void Sha256(const uint8_t* data, size_t len, uint8_t out_hash[32]) {
     }
 }
 
-bool Base64UrlDecode(const std::string& input, std::vector<uint8_t>& out) {
+std::string BytesToLowerHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0x0Fu]);
+        out.push_back(kHex[data[i] & 0x0Fu]);
+    }
+    return out;
+}
+
+std::string Sha256LowerHex(const uint8_t* data, size_t len) {
+    uint8_t digest[32];
+    Sha256(data, len, digest);
+    std::string hex = BytesToLowerHex(digest, sizeof(digest));
+    SecureZero(digest, sizeof(digest));
+    return hex;
+}
+
+bool IsValidSha256LowerHex(const std::string& hex) {
+    if (hex.size() != 64u) return false;
+    for (char c : hex) {
+        const bool is_digit = (c >= '0' && c <= '9');
+        const bool is_lower_hex = (c >= 'a' && c <= 'f');
+        if (!is_digit && !is_lower_hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ConstantTimeEquals(const std::string& a, const std::string& b) {
+    const size_t len_a = a.size();
+    const size_t len_b = b.size();
+    volatile uint8_t diff = (len_a == len_b) ? 0u : 1u;
+    const size_t min_len = (len_a < len_b) ? len_a : len_b;
+    for (size_t i = 0; i < min_len; ++i) {
+        diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(a[i] ^ b[i]));
+    }
+    return diff == 0u;
+}
+
+bool VerifyCertDerSha256(
+    const uint8_t* cert_der,
+    size_t cert_der_len,
+    const std::string& expected_sha256_lower_hex
+) {
+    // Fail-closed: unreadable/empty cert DER or missing/malformed expected hash ALWAYS fails.
+    if (!cert_der || cert_der_len == 0u) return false;
+    if (!IsValidSha256LowerHex(expected_sha256_lower_hex)) return false;
+
+    std::string actual_hex = Sha256LowerHex(cert_der, cert_der_len);
+    const bool matched = ConstantTimeEquals(actual_hex, expected_sha256_lower_hex);
+    SecureZero(actual_hex.data(), actual_hex.size());
+    return matched;
+}
+
+bool Base64UrlDecodeStrict(const std::string& input, std::vector<uint8_t>& out) {
     out.clear();
     if (input.empty()) return false;
+    if ((input.size() % 4u) == 1u) return false;
+
+    out.reserve((input.size() * 3u) / 4u);
     uint32_t buf = 0;
     int bits = 0;
     for (char ch : input) {
-        if (ch == '=') break;
         int val = -1;
         if (ch >= 'A' && ch <= 'Z') val = ch - 'A';
         else if (ch >= 'a' && ch <= 'z') val = ch - 'a' + 26;
         else if (ch >= '0' && ch <= '9') val = ch - '0' + 52;
-        else if (ch == '-' || ch == '+') val = 62;
-        else if (ch == '_' || ch == '/') val = 63;
-        else if (std::isspace(static_cast<unsigned char>(ch))) continue;
-        else return false;
+        else if (ch == '-') val = 62;
+        else if (ch == '_') val = 63;
+        else return false;  // Reject '+', '/', '=', whitespace, or any non-base64url char
 
         buf = (buf << 6) | static_cast<uint32_t>(val);
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
             out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFFu));
+        }
+    }
+    if (bits > 0) {
+        // Non-zero trailing bits are non-canonical
+        const uint32_t mask = (1u << bits) - 1u;
+        if ((buf & mask) != 0u) {
+            out.clear();
+            return false;
         }
     }
     return !out.empty();
@@ -487,29 +496,29 @@ bool VerifyRs256Signature(
     uint8_t hash[32];
     Sha256(message, message_len, hash);
 
-    uint8_t diff = 0;
-    diff |= static_cast<uint8_t>(em[0] ^ 0x00u);
-    diff |= static_cast<uint8_t>(em[1] ^ 0x01u);
+    volatile uint8_t diff = 0;
+    diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(em[0] ^ 0x00u));
+    diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(em[1] ^ 0x01u));
     const size_t ps_end = k - t_len - 1;
     for (size_t i = 2; i < ps_end; ++i) {
-        diff |= static_cast<uint8_t>(em[i] ^ 0xFFu);
+        diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(em[i] ^ 0xFFu));
     }
-    diff |= static_cast<uint8_t>(em[ps_end] ^ 0x00u);
+    diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(em[ps_end] ^ 0x00u));
     for (size_t i = 0; i < sizeof(kDigestInfoPrefix); ++i) {
-        diff |= static_cast<uint8_t>(em[ps_end + 1 + i] ^ kDigestInfoPrefix[i]);
+        diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(em[ps_end + 1 + i] ^ kDigestInfoPrefix[i]));
     }
     for (size_t i = 0; i < 32; ++i) {
-        diff |= static_cast<uint8_t>(em[ps_end + 1 + sizeof(kDigestInfoPrefix) + i] ^ hash[i]);
+        diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(em[ps_end + 1 + sizeof(kDigestInfoPrefix) + i] ^ hash[i]));
     }
 
     SecureZero(hash, sizeof(hash));
     return diff == 0;
 }
 
-VerifiedClaims VerifyKinoXToken(
-    const std::string& jwt_token,
+VerifiedClaims VerifyCanonicalToken(
+    const std::string& canonical_token,
     const std::string& expected_device_id,
-    const std::string& expected_app_id,
+    uint32_t app_mask,
     int64_t now_epoch_sec,
     int64_t last_verified_epoch_sec,
     int64_t elapsed_ms_since_verify,
@@ -519,52 +528,82 @@ VerifiedClaims VerifyKinoXToken(
 ) {
     VerifiedClaims out;
 
-    // Resigned / tampered APK: drop VIP gracefully without crashing
+    // 1. Fail-closed cert guard: resigned / tampered / unverified APK always drops VIP.
     if (!signature_trusted) {
         out.status = kStatusTampered;
         return out;
     }
 
-    if (jwt_token.empty()) {
+    if (canonical_token.empty()) {
         out.status = kStatusUnactivated;
         return out;
     }
 
-    const size_t dot1 = jwt_token.find('.');
-    if (dot1 == std::string::npos) {
+    // 2. Strict canonical envelope: "<payload>.<base64url(sig)>" with EXACTLY ONE dot.
+    //    No guessing / no fallback to 3-part base64 JSON JWT or plaintext tokens.
+    const size_t dot = canonical_token.find('.');
+    if (dot == std::string::npos || dot == 0u || dot + 1u >= canonical_token.size()) {
         out.status = kStatusMalformedToken;
         return out;
     }
-    const size_t dot2 = jwt_token.find('.', dot1 + 1);
-    if (dot2 == std::string::npos || jwt_token.find('.', dot2 + 1) != std::string::npos) {
-        out.status = kStatusMalformedToken;
-        return out;
-    }
-
-    const std::string header_b64 = jwt_token.substr(0, dot1);
-    const std::string payload_b64 = jwt_token.substr(dot1 + 1, dot2 - dot1 - 1);
-    const std::string sig_b64 = jwt_token.substr(dot2 + 1);
-
-    std::vector<uint8_t> header_bytes, payload_bytes, sig_bytes;
-    if (!Base64UrlDecode(header_b64, header_bytes) ||
-        !Base64UrlDecode(payload_b64, payload_bytes) ||
-        !Base64UrlDecode(sig_b64, sig_bytes)) {
+    if (canonical_token.find('.', dot + 1u) != std::string::npos) {
         out.status = kStatusMalformedToken;
         return out;
     }
 
-    const std::string header_json(header_bytes.begin(), header_bytes.end());
-    std::string alg;
-    if (!ExtractJsonString(header_json, "alg", alg) || ToUpperAscii(alg) != "RS256") {
-        out.status = kStatusInvalidSignature;
+    const std::string payload = canonical_token.substr(0, dot);
+    const std::string sig_b64 = canonical_token.substr(dot + 1u);
+
+    std::vector<uint8_t> sig_bytes;
+    if (!Base64UrlDecodeStrict(sig_b64, sig_bytes)) {
+        out.status = kStatusMalformedToken;
         return out;
     }
-    ExtractJsonString(header_json, "kid", out.kid);
 
-    const std::string signing_input = jwt_token.substr(0, dot2);
+    // 3. Parse exact 7 pipe-separated fields: v1|k1|<device>|VIP|<mask>|<iat>|<exp>
+    std::string fields[7];
+    if (!SplitExactPipeFields(payload, fields)) {
+        out.status = kStatusMalformedToken;
+        return out;
+    }
+
+    const std::string& version = fields[0];
+    const std::string& kid = fields[1];
+    const std::string& token_did = fields[2];
+    const std::string& token_tier = fields[3];
+    const std::string& mask_str = fields[4];
+    const std::string& iat_str = fields[5];
+    const std::string& exp_str = fields[6];
+
+    out.version = version;
+    out.kid = kid;
+    out.device_id = token_did;
+    out.tier = token_tier;
+
+    if (version != "v1" || kid != "k1" || token_did.empty() || token_tier.empty()) {
+        out.status = kStatusMalformedToken;
+        return out;
+    }
+
+    uint64_t raw_mask_u64 = 0;
+    uint64_t iat_u64 = 0;
+    uint64_t exp_u64 = 0;
+    if (!ParseStrictUint64(mask_str, raw_mask_u64) ||
+        raw_mask_u64 > std::numeric_limits<uint32_t>::max() ||
+        !ParseStrictUint64(iat_str, iat_u64) ||
+        !ParseStrictUint64(exp_str, exp_u64) ||
+        iat_u64 == 0ULL ||
+        exp_u64 == 0ULL ||
+        iat_u64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+        exp_u64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        out.status = kStatusMalformedToken;
+        return out;
+    }
+
+    // 4. Verify RS256 signature over exact canonical UTF-8 payload BEFORE trusting any claim.
     if (!VerifyRs256Signature(
-            reinterpret_cast<const uint8_t*>(signing_input.data()),
-            signing_input.size(),
+            reinterpret_cast<const uint8_t*>(payload.data()),
+            payload.size(),
             sig_bytes.data(),
             sig_bytes.size(),
             pub_key)) {
@@ -572,144 +611,147 @@ VerifiedClaims VerifyKinoXToken(
         return out;
     }
 
-    const std::string payload_json(payload_bytes.begin(), payload_bytes.end());
-
-    // Extract exp or rs256_exp
-    int64_t exp = 0;
-    if (!ExtractJsonInt64(payload_json, "exp", exp) || exp <= 0) {
-        if (!ExtractJsonInt64(payload_json, "rs256_exp", exp) || exp <= 0) {
-            out.status = kStatusMalformedToken;
-            return out;
-        }
-    }
+    const int64_t iat = static_cast<int64_t>(iat_u64);
+    const int64_t exp = static_cast<int64_t>(exp_u64);
+    out.iat_epoch_sec = iat;
     out.exp_epoch_sec = exp;
-    ExtractJsonInt64(payload_json, "iat", out.iat_epoch_sec);
+    out.raw_mask = static_cast<uint32_t>(raw_mask_u64);
+    out.recheck_by_epoch_sec = recheck_by_hint_epoch_sec > 0 ? recheck_by_hint_epoch_sec : 0;
 
-    // Optional recheck_by in JWT payload or caller hint
-    int64_t token_recheck_by = 0;
-    ExtractJsonInt64(payload_json, "recheck_by", token_recheck_by);
-    int64_t effective_recheck_by = 0;
-    if (token_recheck_by > 0 && recheck_by_hint_epoch_sec > 0) {
-        effective_recheck_by = std::min(token_recheck_by, recheck_by_hint_epoch_sec);
-    } else if (token_recheck_by > 0) {
-        effective_recheck_by = token_recheck_by;
-    } else if (recheck_by_hint_epoch_sec > 0) {
-        effective_recheck_by = recheck_by_hint_epoch_sec;
-    }
-    out.recheck_by_epoch_sec = effective_recheck_by;
-
-    // Extract device_id (support both device_id and did)
-    std::string token_did;
-    if (!ExtractJsonString(payload_json, "device_id", token_did)) {
-        ExtractJsonString(payload_json, "did", token_did);
-    }
-    out.device_id = token_did;
-    if (token_did.empty() || ToUpperAscii(token_did) != ToUpperAscii(expected_device_id)) {
+    // 5. Validate device_id binding.
+    if (expected_device_id.empty() ||
+        ToUpperAscii(token_did) != ToUpperAscii(expected_device_id)) {
         out.status = kStatusDeviceMismatch;
+        out.effective_mask = 0u;
         return out;
     }
 
-    // Extract optional app_id / app claim (if explicitly bound to another app, reject)
-    std::string token_app;
-    if (!ExtractJsonString(payload_json, "app_id", token_app)) {
-        ExtractJsonString(payload_json, "app", token_app);
-    }
-    out.app_id = token_app;
-    if (!token_app.empty()) {
-        std::string norm_app = ToLowerAscii(token_app);
-        std::string norm_expected = ToLowerAscii(expected_app_id);
-        if (norm_app != norm_expected &&
-            norm_app != "kinox" &&
-            norm_app != "kinox_android" &&
-            norm_app != "combo" &&
-            norm_app != "all") {
-            out.status = kStatusWrongApp;
-            return out;
+    // 6. Validate canonical tier ("VIP" strictly; locked/revoked mapped cleanly).
+    if (token_tier != "VIP") {
+        const std::string upper_tier = ToUpperAscii(token_tier);
+        if (upper_tier == "LOCKED" || upper_tier == "REVOKED" ||
+            upper_tier == "BANNED" || upper_tier == "SUSPENDED" || upper_tier == "DISABLED") {
+            out.status = kStatusLocked;
+        } else {
+            out.status = kStatusExpired;
         }
-    }
-
-    // Extract optional tier claim: reject explicit Free/Revoked/Locked tiers
-    std::string token_tier;
-    if (ExtractJsonString(payload_json, "tier", token_tier)) {
-        out.tier = token_tier;
-        std::string norm_tier = ToLowerAscii(token_tier);
-        if (IsDeniedTier(norm_tier)) {
-            out.status = (norm_tier == "revoked" || norm_tier == "locked" || norm_tier == "blocked")
-                             ? kStatusLocked
-                             : kStatusExpired;
-            out.effective_mask = 0u;
-            return out;
-        }
-    }
-
-    // Extract features_mask (support features_mask, feature_mask, and mask)
-    int64_t mask_signed = 0;
-    if (!ExtractJsonInt64(payload_json, "features_mask", mask_signed)) {
-        if (!ExtractJsonInt64(payload_json, "feature_mask", mask_signed)) {
-            if (!ExtractJsonInt64(payload_json, "mask", mask_signed)) {
-                out.status = kStatusMalformedToken;
-                return out;
-            }
-        }
-    }
-    if (mask_signed < 0) {
-        out.status = kStatusWrongApp;
+        out.effective_mask = 0u;
         return out;
     }
-    out.raw_mask = static_cast<uint32_t>(mask_signed);
-    const uint32_t effective = out.raw_mask & kKinoXMask;
 
-    // Mask gate: KinoX requires (features_mask & 258048) != 0
-    if (effective == 0u) {
+    // 7. Validate feature mask gate in native: effective_mask = raw_mask & app_mask.
+    const uint32_t effective = out.raw_mask & app_mask;
+    if (app_mask == 0u || effective == 0u) {
         out.status = kStatusWrongApp;
         out.effective_mask = 0u;
         return out;
     }
 
-    // Expiry check (rs256_exp / exp)
-    if (now_epoch_sec >= exp) {
-        out.status = kStatusExpired;
+    // 8. Validate iat & exp invariants.
+    if (exp <= iat) {
+        out.status = kStatusMalformedToken;
         out.effective_mask = 0u;
         return out;
     }
 
-    // Offline 3-day ceiling check using recheck_by + last_verified + monotonic clock
-    int64_t remaining = std::max<int64_t>(0, exp - now_epoch_sec);
-    if (effective_recheck_by > 0) {
-        if (now_epoch_sec >= effective_recheck_by) {
-            out.status = kStatusOfflineGraceExceeded;
-            out.effective_mask = 0u;
-            out.offline_remaining_sec = 0;
-            return out;
-        }
-        remaining = std::min(remaining, effective_recheck_by - now_epoch_sec);
+    // 9. Monotonic clock + anti-rollback + 3-day offline ceiling.
+    if (elapsed_ms_since_verify < 0) {
+        out.status = kStatusOfflineGraceExceeded;
+        out.effective_mask = 0u;
+        out.vip_remaining_sec = 0;
+        out.offline_remaining_sec = 0;
+        return out;
     }
+
+    const int64_t mono_offline_sec = elapsed_ms_since_verify / 1000LL;
+    int64_t effective_offline_sec = mono_offline_sec;
+    int64_t effective_now_sec = now_epoch_sec;
 
     if (last_verified_epoch_sec > 0) {
         if (now_epoch_sec + kClockRollbackToleranceSec < last_verified_epoch_sec) {
             out.status = kStatusOfflineGraceExceeded;
             out.effective_mask = 0u;
+            out.vip_remaining_sec = 0;
             out.offline_remaining_sec = 0;
             return out;
         }
         const int64_t wall_offline_sec = std::max<int64_t>(0, now_epoch_sec - last_verified_epoch_sec);
-        const int64_t mono_offline_sec = elapsed_ms_since_verify > 0 ? (elapsed_ms_since_verify / 1000LL) : 0LL;
-        const int64_t effective_offline_sec = std::max(wall_offline_sec, mono_offline_sec);
-        if (effective_offline_sec > kOfflineGraceMaxSec) {
-            out.status = kStatusOfflineGraceExceeded;
-            out.effective_mask = 0u;
-            out.offline_remaining_sec = 0;
-            return out;
-        }
-        remaining = std::min(remaining, kOfflineGraceMaxSec - effective_offline_sec);
-    } else {
-        remaining = std::min(remaining, kOfflineGraceMaxSec);
+        effective_offline_sec = std::max(wall_offline_sec, mono_offline_sec);
+        effective_now_sec = last_verified_epoch_sec + effective_offline_sec;
+    } else if (mono_offline_sec > 0) {
+        effective_now_sec = now_epoch_sec + mono_offline_sec;
     }
 
-    out.offline_remaining_sec = remaining;
+    // Reject if effective clock is behind token iat beyond tolerance (clock rollback / premature token)
+    if (effective_now_sec + kClockRollbackToleranceSec < iat) {
+        out.status = kStatusOfflineGraceExceeded;
+        out.effective_mask = 0u;
+        out.vip_remaining_sec = 0;
+        out.offline_remaining_sec = 0;
+        return out;
+    }
+
+    // Reject expired token
+    if (effective_now_sec >= exp) {
+        out.status = kStatusExpired;
+        out.effective_mask = 0u;
+        out.vip_remaining_sec = 0;
+        out.offline_remaining_sec = 0;
+        return out;
+    }
+
+    // Reject offline > 3 days monotonic ceiling
+    if (effective_offline_sec > kOfflineGraceMaxSec) {
+        out.status = kStatusOfflineGraceExceeded;
+        out.effective_mask = 0u;
+        out.vip_remaining_sec = 0;
+        out.offline_remaining_sec = 0;
+        return out;
+    }
+
+    // Reject if backend recheck_by has passed
+    if (out.recheck_by_epoch_sec > 0 && effective_now_sec >= out.recheck_by_epoch_sec) {
+        out.status = kStatusOfflineGraceExceeded;
+        out.effective_mask = 0u;
+        out.vip_remaining_sec = 0;
+        out.offline_remaining_sec = 0;
+        return out;
+    }
+
+    const int64_t vip_rem = std::max<int64_t>(0, exp - effective_now_sec);
+    int64_t off_rem = std::min(vip_rem, std::max<int64_t>(0, kOfflineGraceMaxSec - effective_offline_sec));
+    if (out.recheck_by_epoch_sec > 0) {
+        off_rem = std::min(off_rem, std::max<int64_t>(0, out.recheck_by_epoch_sec - effective_now_sec));
+    }
+
+    out.vip_remaining_sec = vip_rem;
+    out.offline_remaining_sec = off_rem;
     out.effective_mask = effective;
     out.status = kStatusActive;
     return out;
+}
+
+VerifiedClaims VerifyKinoXToken(
+    const std::string& canonical_token,
+    const std::string& expected_device_id,
+    int64_t now_epoch_sec,
+    int64_t last_verified_epoch_sec,
+    int64_t elapsed_ms_since_verify,
+    int64_t recheck_by_hint_epoch_sec,
+    bool signature_trusted,
+    const RsaPublicKey& pub_key
+) {
+    return VerifyCanonicalToken(
+        canonical_token,
+        expected_device_id,
+        kKinoXMask,
+        now_epoch_sec,
+        last_verified_epoch_sec,
+        elapsed_ms_since_verify,
+        recheck_by_hint_epoch_sec,
+        signature_trusted,
+        pub_key
+    );
 }
 
 std::string DeobfuscateXor(const uint8_t* encoded, size_t len, uint8_t seed) {

@@ -3,7 +3,11 @@ package com.phuc.kinox.license
 import android.content.Context
 import com.phuc.kinox.AdBlockLevel
 import com.phuc.kinox.BypassMode
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +17,7 @@ import org.junit.Test
 import java.nio.charset.StandardCharsets
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.Signature
 import java.util.Base64
 import java.util.Locale
@@ -23,57 +28,107 @@ class LicenseMatrixTest {
         private var storedToken: String? = null
         private var storedKey: String? = null
         private var lastVerifiedSec: Long = 0L
+        private var lastVerifiedWallSec: Long = 0L
         private var lastElapsedMs: Long = 0L
         private var recheckBySec: Long = 0L
+        private var highWaterSec: Long = 0L
 
         override fun getToken(): String? = storedToken
         override fun getKey(): String? = storedKey
         override fun getLastVerifiedEpochSec(): Long = lastVerifiedSec
+        override fun getLastVerifiedWallEpochSec(): Long = lastVerifiedWallSec
         override fun getLastVerifiedElapsedMs(): Long = lastElapsedMs
         override fun getRecheckByEpochSec(): Long = recheckBySec
+        override fun getHighWaterEpochSec(): Long = highWaterSec
+
+        override fun updateHighWaterEpochSec(epochSec: Long) {
+            if (epochSec > highWaterSec) highWaterSec = epochSec
+        }
 
         override fun saveActivation(
             token: String,
             key: String,
             verifiedEpochSec: Long,
             verifiedElapsedMs: Long,
-            recheckByEpochSec: Long
+            recheckByEpochSec: Long,
+            verifiedWallEpochSec: Long
         ) {
             this.storedToken = token
             this.storedKey = key
             this.lastVerifiedSec = verifiedEpochSec
+            this.lastVerifiedWallSec = verifiedWallEpochSec
             this.lastElapsedMs = verifiedElapsedMs
             this.recheckBySec = recheckByEpochSec
+            if (verifiedEpochSec > highWaterSec) highWaterSec = verifiedEpochSec
         }
 
         override fun clear() {
             storedToken = null
             storedKey = null
             lastVerifiedSec = 0L
+            lastVerifiedWallSec = 0L
             lastElapsedMs = 0L
             recheckBySec = 0L
         }
     }
 
     /**
-     * Pure-JVM RS256 verifier mirroring rs256_core.cpp logic for unit testing LicenseManager.
+     * Pure-JVM canonical RS256 + cert guard verifier mirroring rs256_core.cpp & kinox_license_jni.cpp
+     * for unit testing LicenseManager and 3-app combo simulation (P2M=63, P2MDEX=4032, KinoX=258048).
      */
-    private class JvmMockRs256Verifier(
+    private class JvmCanonicalRs256Verifier(
         private val keyPair: KeyPair,
-        var signatureTrusted: Boolean = true
+        private val appMask: Int = LicenseConstants.KINOX_MASK,
+        private val actualCertDer: ByteArray? = "KINOX-FIXED-CERT-DER-V1".toByteArray(StandardCharsets.UTF_8),
+        private val compiledExpectedCertSha256: String = sha256LowerHex(
+            "KINOX-FIXED-CERT-DER-V1".toByteArray(StandardCharsets.UTF_8)
+        )
     ) : LicenseVerifierBackend {
+        private var signatureChecked = false
+        private var signatureTrusted = false // Fail-closed until verifyAppSignature passes!
         private var status = LicenseConstants.NATIVE_STATUS_UNACTIVATED
         private var rawMask = 0
         private var effectiveMask = 0
+        private var iatSec = 0L
         private var expSec = 0L
         private var recheckBySec = 0L
         private var lastVerifiedSec = 0L
+        private var vipRemainingSec = 0L
         private var offlineRemainingSec = 0L
 
         override val isNativeAvailable: Boolean = true
         override fun getApiUrl(): String = "https://mock.kinox.test/exec"
-        override fun verifyAppSignature(context: Context?, expectedCertSha256: String?): Boolean = signatureTrusted
-        override fun isSignatureTrusted(): Boolean = signatureTrusted
+
+        override fun verifyAppSignature(context: Context?, expectedCertSha256: String?): Boolean {
+            signatureChecked = true
+            signatureTrusted = false
+            val der = actualCertDer
+            if (der == null || der.isEmpty()) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_TAMPERED
+                return false
+            }
+            if (!isValidSha256LowerHex(compiledExpectedCertSha256)) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_TAMPERED
+                return false
+            }
+            val actualLower = sha256LowerHex(der)
+            var matched = constantTimeEquals(actualLower, compiledExpectedCertSha256)
+            if (matched && !expectedCertSha256.isNullOrEmpty()) {
+                matched = isValidSha256LowerHex(expectedCertSha256) &&
+                    constantTimeEquals(actualLower, expectedCertSha256)
+            }
+            if (!matched) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_TAMPERED
+                return false
+            }
+            signatureTrusted = true
+            return true
+        }
+
+        override fun isSignatureTrusted(): Boolean = signatureChecked && signatureTrusted
 
         override fun verifyRs256Token(
             jwtToken: String,
@@ -84,114 +139,209 @@ class LicenseMatrixTest {
             elapsedMsSinceVerify: Long,
             recheckByEpochSec: Long
         ): NativeVerifyResult {
-            if (!signatureTrusted) {
+            if (!isSignatureTrusted()) {
                 resetState()
                 status = LicenseConstants.NATIVE_STATUS_TAMPERED
                 return snapshot()
             }
-            val parts = jwtToken.split(".")
-            if (parts.size != 3) {
+            if (jwtToken.isEmpty()) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_UNACTIVATED
+                return snapshot()
+            }
+            // Strict canonical envelope: "<payload>.<base64url(sig)>" with EXACTLY 1 dot (no JWT fallback!)
+            val dotIdx = jwtToken.indexOf('.')
+            if (dotIdx <= 0 || dotIdx >= jwtToken.length - 1 || jwtToken.indexOf('.', dotIdx + 1) != -1) {
                 resetState()
                 status = LicenseConstants.NATIVE_STATUS_MALFORMED
                 return snapshot()
             }
-            val sigBytes = Base64.getUrlDecoder().decode(parts[2])
+            val payload = jwtToken.substring(0, dotIdx)
+            val sigB64 = jwtToken.substring(dotIdx + 1)
+            if (!Regex("^[A-Za-z0-9_-]+$").matches(sigB64)) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_MALFORMED
+                return snapshot()
+            }
+            val sigBytes = runCatching { Base64.getUrlDecoder().decode(sigB64) }.getOrNull()
+            if (sigBytes == null || sigBytes.isEmpty()) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_MALFORMED
+                return snapshot()
+            }
+
+            val fields = payload.split("|")
+            if (fields.size != 7) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_MALFORMED
+                return snapshot()
+            }
+            val ver = fields[0]
+            val kid = fields[1]
+            val tokenDid = fields[2]
+            val tokenTier = fields[3]
+            val maskLong = fields[4].toLongOrNull()
+            val iat = fields[5].toLongOrNull()
+            val exp = fields[6].toLongOrNull()
+            if (ver != "v1" || kid != "k1" || tokenDid.isEmpty() || tokenTier.isEmpty() ||
+                maskLong == null || maskLong < 0L || iat == null || iat <= 0L || exp == null || exp <= 0L
+            ) {
+                resetState()
+                status = LicenseConstants.NATIVE_STATUS_MALFORMED
+                return snapshot()
+            }
+
             val sig = Signature.getInstance("SHA256withRSA")
             sig.initVerify(keyPair.public)
-            sig.update("${parts[0]}.${parts[1]}".toByteArray(StandardCharsets.UTF_8))
+            sig.update(payload.toByteArray(StandardCharsets.UTF_8))
             if (!sig.verify(sigBytes)) {
                 resetState()
                 status = LicenseConstants.NATIVE_STATUS_INVALID_SIG
                 return snapshot()
             }
 
-            val payload = JSONObject(String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8))
-            val exp = payload.optLong("exp", payload.optLong("rs256_exp", 0L))
-            val tokenDid = payload.optString("device_id", payload.optString("did", ""))
+            rawMask = maskLong.toInt()
+            iatSec = iat
+            expSec = exp
+            recheckBySec = recheckByEpochSec.coerceAtLeast(0L)
+            lastVerifiedSec = lastVerifiedEpochSec
+
             if (!tokenDid.equals(deviceId, ignoreCase = true)) {
-                resetState()
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
                 status = LicenseConstants.NATIVE_STATUS_DEVICE_MISMATCH
                 return snapshot()
             }
-            val tokenTier = payload.optString("tier", "").lowercase(Locale.ROOT)
-            if (tokenTier in setOf("free", "none", "revoked", "expired", "locked")) {
-                resetState()
-                status = LicenseConstants.NATIVE_STATUS_EXPIRED
+            if (tokenTier != "VIP") {
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                status = if (tokenTier.uppercase(Locale.ROOT) in setOf("LOCKED", "REVOKED", "BANNED")) {
+                    LicenseConstants.NATIVE_STATUS_LOCKED
+                } else {
+                    LicenseConstants.NATIVE_STATUS_EXPIRED
+                }
                 return snapshot()
             }
-            val mask = when {
-                payload.has("features_mask") -> payload.optInt("features_mask", 0)
-                payload.has("feature_mask") -> payload.optInt("feature_mask", 0)
-                else -> payload.optInt("mask", 0)
-            }
-            rawMask = mask
-            val eff = mask and LicenseConstants.KINOX_MASK
+            val eff = rawMask and appMask
             if (eff == 0) {
                 effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
                 status = LicenseConstants.NATIVE_STATUS_WRONG_APP
                 return snapshot()
             }
-            expSec = exp
-            val tokenRecheck = payload.optLong("recheck_by", 0L)
-            val effRecheck = listOf(tokenRecheck, recheckByEpochSec).filter { it > 0L }.minOrNull() ?: 0L
-            recheckBySec = effRecheck
-            lastVerifiedSec = lastVerifiedEpochSec
-
-            if (nowEpochSec >= exp) {
+            if (exp <= iat) {
                 effectiveMask = 0
-                status = LicenseConstants.NATIVE_STATUS_EXPIRED
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                status = LicenseConstants.NATIVE_STATUS_MALFORMED
                 return snapshot()
             }
-            var rem = (exp - nowEpochSec).coerceAtLeast(0L)
-            if (effRecheck > 0L) {
-                if (nowEpochSec >= effRecheck) {
-                    effectiveMask = 0
-                    offlineRemainingSec = 0L
-                    status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
-                    return snapshot()
-                }
-                rem = minOf(rem, effRecheck - nowEpochSec)
-            }
-            if (lastVerifiedEpochSec > 0L) {
-                if (nowEpochSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < lastVerifiedEpochSec) {
-                    effectiveMask = 0
-                    offlineRemainingSec = 0L
-                    status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
-                    return snapshot()
-                }
-                val wallOff = (nowEpochSec - lastVerifiedEpochSec).coerceAtLeast(0L)
-                val monoOff = (elapsedMsSinceVerify / 1000L).coerceAtLeast(0L)
-                val effOff = maxOf(wallOff, monoOff)
-                if (effOff > LicenseConstants.OFFLINE_GRACE_MAX_SEC) {
-                    effectiveMask = 0
-                    offlineRemainingSec = 0L
-                    status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
-                    return snapshot()
-                }
-                rem = minOf(rem, LicenseConstants.OFFLINE_GRACE_MAX_SEC - effOff)
-            }
+
             effectiveMask = eff
-            offlineRemainingSec = rem
             status = LicenseConstants.NATIVE_STATUS_ACTIVE
+            evaluateLocked(nowEpochSec, elapsedMsSinceVerify)
             return snapshot()
         }
 
-        override fun isVipActive(nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean {
-            if (!signatureTrusted || status != LicenseConstants.NATIVE_STATUS_ACTIVE) return false
-            if (effectiveMask and LicenseConstants.KINOX_MASK == 0) return false
-            if (nowEpochSec >= expSec) return false
-            if (recheckBySec > 0L && nowEpochSec >= recheckBySec) return false
-            if (lastVerifiedSec > 0L) {
-                val wallOff = (nowEpochSec - lastVerifiedSec).coerceAtLeast(0L)
-                val monoOff = (elapsedMsSinceVerify / 1000L).coerceAtLeast(0L)
-                if (maxOf(wallOff, monoOff) > LicenseConstants.OFFLINE_GRACE_MAX_SEC) return false
+        private fun evaluateLocked(nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean {
+            if (!isSignatureTrusted()) {
+                status = LicenseConstants.NATIVE_STATUS_TAMPERED
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
             }
+            if (status != LicenseConstants.NATIVE_STATUS_ACTIVE || (effectiveMask and appMask) == 0) {
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
+            }
+            if (elapsedMsSinceVerify < 0L) {
+                status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
+            }
+            val monoOffline = elapsedMsSinceVerify / 1000L
+            val effOffline: Long
+            val effectiveNow: Long
+            if (lastVerifiedSec > 0L) {
+                if (nowEpochSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < lastVerifiedSec) {
+                    status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                    effectiveMask = 0
+                    vipRemainingSec = 0L
+                    offlineRemainingSec = 0L
+                    return false
+                }
+                val wallOffline = (nowEpochSec - lastVerifiedSec).coerceAtLeast(0L)
+                effOffline = maxOf(wallOffline, monoOffline)
+                effectiveNow = lastVerifiedSec + effOffline
+            } else {
+                effOffline = monoOffline
+                effectiveNow = nowEpochSec + monoOffline
+            }
+            if (iatSec <= 0L || expSec <= iatSec ||
+                effectiveNow + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < iatSec
+            ) {
+                status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
+            }
+            if (effectiveNow >= expSec) {
+                status = LicenseConstants.NATIVE_STATUS_EXPIRED
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
+            }
+            if (effOffline > LicenseConstants.OFFLINE_GRACE_MAX_SEC) {
+                status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
+            }
+            if (recheckBySec > 0L && effectiveNow >= recheckBySec) {
+                status = LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                effectiveMask = 0
+                vipRemainingSec = 0L
+                offlineRemainingSec = 0L
+                return false
+            }
+            val vipRem = (expSec - effectiveNow).coerceAtLeast(0L)
+            var offRem = minOf(vipRem, (LicenseConstants.OFFLINE_GRACE_MAX_SEC - effOffline).coerceAtLeast(0L))
+            if (recheckBySec > 0L) {
+                offRem = minOf(offRem, (recheckBySec - effectiveNow).coerceAtLeast(0L))
+            }
+            vipRemainingSec = vipRem
+            offlineRemainingSec = offRem
             return true
         }
 
+        override fun isVipActive(nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean =
+            evaluateLocked(nowEpochSec, elapsedMsSinceVerify)
+
+        override fun evaluateLiveStatus(nowEpochSec: Long, elapsedMsSinceVerify: Long): NativeLiveStatus {
+            val active = evaluateLocked(nowEpochSec, elapsedMsSinceVerify)
+            return NativeLiveStatus(
+                isVipActive = active,
+                status = status,
+                effectiveMask = if (active) effectiveMask else 0,
+                vipRemainingSec = if (active) vipRemainingSec else 0L,
+                offlineRemainingSec = if (active) offlineRemainingSec else 0L
+            )
+        }
+
         override fun checkVipFeatureAllowed(featureBitMask: Int, nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean {
-            if (!isVipActive(nowEpochSec, elapsedMsSinceVerify)) return false
-            val req = featureBitMask and LicenseConstants.KINOX_MASK
+            if (!evaluateLocked(nowEpochSec, elapsedMsSinceVerify)) return false
+            val req = featureBitMask and appMask
             return req != 0 && (effectiveMask and req) == req
         }
 
@@ -199,9 +349,11 @@ class LicenseMatrixTest {
             status = LicenseConstants.NATIVE_STATUS_UNACTIVATED
             rawMask = 0
             effectiveMask = 0
+            iatSec = 0L
             expSec = 0L
             recheckBySec = 0L
             lastVerifiedSec = 0L
+            vipRemainingSec = 0L
             offlineRemainingSec = 0L
         }
 
@@ -210,6 +362,7 @@ class LicenseMatrixTest {
             effectiveMask = effectiveMask,
             rawMask = rawMask,
             expiryEpochSec = expSec,
+            vipRemainingSec = vipRemainingSec,
             offlineRemainingSec = offlineRemainingSec
         )
     }
@@ -217,7 +370,26 @@ class LicenseMatrixTest {
     private fun generateMockKeyPair(): KeyPair =
         KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
 
-    private fun signMockJwt(kp: KeyPair, claims: JSONObject): String {
+    private fun signCanonicalToken(
+        kp: KeyPair,
+        deviceId: String,
+        mask: Int,
+        iat: Long,
+        exp: Long,
+        tier: String = "VIP",
+        ver: String = "v1",
+        kid: String = "k1"
+    ): String {
+        val payload = "$ver|$kid|$deviceId|$tier|$mask|$iat|$exp"
+        val sig = Signature.getInstance("SHA256withRSA").apply {
+            initSign(kp.private)
+            update(payload.toByteArray(StandardCharsets.UTF_8))
+        }.sign()
+        val sigB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sig)
+        return "$payload.$sigB64"
+    }
+
+    private fun signLegacyJwt(kp: KeyPair, claims: JSONObject): String {
         val enc = Base64.getUrlEncoder().withoutPadding()
         val header = enc.encodeToString("""{"alg":"RS256","typ":"JWT"}""".toByteArray(StandardCharsets.UTF_8))
         val payload = enc.encodeToString(claims.toString().toByteArray(StandardCharsets.UTF_8))
@@ -227,6 +399,27 @@ class LicenseMatrixTest {
             update(input.toByteArray(StandardCharsets.UTF_8))
         }.sign()
         return "$input.${enc.encodeToString(sig)}"
+    }
+
+    companion object {
+        private fun sha256LowerHex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            val sb = StringBuilder(64)
+            for (b in digest) sb.append(String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF))
+            return sb.toString()
+        }
+
+        private fun isValidSha256LowerHex(hex: String): Boolean =
+            hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }
+
+        private fun constantTimeEquals(a: String, b: String): Boolean {
+            var diff = if (a.length == b.length) 0 else 1
+            val minLen = minOf(a.length, b.length)
+            for (i in 0 until minLen) {
+                diff = diff or (a[i].code xor b[i].code)
+            }
+            return diff == 0
+        }
     }
 
     @Test
@@ -244,36 +437,68 @@ class LicenseMatrixTest {
     }
 
     @Test
-    fun maskMatrix_258048_and_262143_unlockVip_while_63_and_4032_rejectWithoutSaving() = runBlocking {
+    fun certGuard_matchPasses_wrongOrMissingOrNonLowercaseFailsClosed() {
+        val kp = generateMockKeyPair()
+        val certDer = "KINOX-NEW-FIXED-KEYSTORE-CERT".toByteArray(StandardCharsets.UTF_8)
+        val wrongDer = "RESIGNED-ATTACKER-CERT".toByteArray(StandardCharsets.UTF_8)
+        val expectedLower = sha256LowerHex(certDer)
+
+        // 1. Exact lowercase hex match -> trusted
+        val okVerifier = JvmCanonicalRs256Verifier(kp, actualCertDer = certDer, compiledExpectedCertSha256 = expectedLower)
+        assertFalse("Must be fail-closed before verifyAppSignature", okVerifier.isSignatureTrusted())
+        assertTrue(okVerifier.verifyAppSignature(null))
+        assertTrue(okVerifier.isSignatureTrusted())
+
+        // 2. Wrong cert DER -> fail-closed
+        val wrongCert = JvmCanonicalRs256Verifier(kp, actualCertDer = wrongDer, compiledExpectedCertSha256 = expectedLower)
+        assertFalse(wrongCert.verifyAppSignature(null))
+        assertFalse(wrongCert.isSignatureTrusted())
+
+        // 3. Unreadable / null cert -> fail-closed
+        val unreadableCert = JvmCanonicalRs256Verifier(kp, actualCertDer = null, compiledExpectedCertSha256 = expectedLower)
+        assertFalse(unreadableCert.verifyAppSignature(null))
+
+        // 4. Missing / empty expected hash -> fail-closed (NO fallback open)
+        val missingExpected = JvmCanonicalRs256Verifier(kp, actualCertDer = certDer, compiledExpectedCertSha256 = "")
+        assertFalse(missingExpected.verifyAppSignature(null))
+
+        // 5. Uppercase or colon-formatted expected hash -> fail-closed
+        val upperExpected = JvmCanonicalRs256Verifier(kp, actualCertDer = certDer, compiledExpectedCertSha256 = expectedLower.uppercase(Locale.ROOT))
+        assertFalse(upperExpected.verifyAppSignature(null))
+        val colonExpected = JvmCanonicalRs256Verifier(kp, actualCertDer = certDer, compiledExpectedCertSha256 = "${expectedLower.take(2)}:${expectedLower.drop(2)}")
+        assertFalse(colonExpected.verifyAppSignature(null))
+    }
+
+    @Test
+    fun canonicalTokenOnly_rejectsLegacyJwtAndPlaintextWithoutFallback() = runBlocking {
         val kp = generateMockKeyPair()
         val did = "11223344556677889900AABB"
         val now = 1_800_000_000L
         val exp = now + 30L * 24L * 3600L
 
-        for (validMask in listOf(258048, 262143)) {
+        val legacyJwt = signLegacyJwt(kp, JSONObject().apply {
+            put("device_id", did)
+            put("tier", "VIP")
+            put("features_mask", 258048)
+            put("iat", now - 60L)
+            put("exp", exp)
+        })
+        val plaintext = "v1|k1|$did|VIP|258048|${now - 60L}|$exp"
+
+        for (badToken in listOf(legacyJwt, plaintext)) {
             val storage = InMemoryStorage()
-            val verifier = JvmMockRs256Verifier(kp)
-            var capturedAppId = ""
+            val verifier = JvmCanonicalRs256Verifier(kp)
             val transport = object : LicenseHttpTransport {
                 override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
                     val req = JSONObject(jsonBody)
-                    capturedAppId = req.getString("app_id")
-                    val nonce = req.getString("nonce")
-                    val token = signMockJwt(kp, JSONObject().apply {
-                        put("device_id", did)
-                        put("app_id", "kinox_android")
-                        put("tier", "vip")
-                        put("features_mask", validMask)
-                        put("exp", exp)
-                    })
                     val resp = JSONObject().apply {
                         put("status", "ACTIVE")
-                        put("nonce", nonce)
-                        put("features_mask", validMask)
-                        put("rs256_token", token)
-                        put("rs256_exp", exp)
+                        put("nonce", req.getString("nonce"))
+                        put("features_mask", 258048)
+                        put("rs256_token", badToken)
+                        put("server_time", now)
                     }
-                    return HttpResponse(200, resp.toString())
+                    return HttpResponse(200, resp.toString(), now)
                 }
             }
             val mgr = LicenseManager(
@@ -283,13 +508,61 @@ class LicenseMatrixTest {
                 apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
                 deviceIdProvider = { did },
                 nowEpochSecProvider = { now },
-                elapsedMsProvider = { 1000L }
+                elapsedMsProvider = { 10_000L }
+            )
+            mgr.initialize()
+            val st = mgr.activateKey("MOCK-NON-CANONICAL")
+            assertFalse("Non-canonical token MUST be rejected", st.isVip)
+            assertEquals(LicenseStatus.INVALID_KEY, st.status)
+            assertNull("Rejected token must not be persisted", storage.getToken())
+            assertFalse(mgr.hasBypassProxyRelay())
+        }
+    }
+
+    @Test
+    fun maskMatrix_258048_and_262143_unlockVip_while_63_and_4032_rejectWithoutSaving() = runBlocking {
+        val kp = generateMockKeyPair()
+        val did = "11223344556677889900AABB"
+        val now = 1_800_000_000L
+        val iat = now - 60L
+        val exp = now + 30L * 24L * 3600L
+
+        for (validMask in listOf(258048, 262143)) {
+            val storage = InMemoryStorage()
+            val verifier = JvmCanonicalRs256Verifier(kp)
+            var capturedAppId = ""
+            val transport = object : LicenseHttpTransport {
+                override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                    val req = JSONObject(jsonBody)
+                    capturedAppId = req.getString("app_id")
+                    val nonce = req.getString("nonce")
+                    val token = signCanonicalToken(kp, did, validMask, iat, exp)
+                    val resp = JSONObject().apply {
+                        put("status", "ACTIVE")
+                        put("nonce", nonce)
+                        put("features_mask", validMask)
+                        put("canonical_token", token)
+                        put("server_time", now)
+                        put("rs256_exp", exp)
+                    }
+                    return HttpResponse(200, resp.toString(), now)
+                }
+            }
+            val mgr = LicenseManager(
+                context = null,
+                storage = storage,
+                verifier = verifier,
+                apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+                deviceIdProvider = { did },
+                nowEpochSecProvider = { now },
+                elapsedMsProvider = { 1_000L }
             )
             mgr.initialize()
             val st = mgr.activateKey("MOCK-KINOX-ONE-TIME-KEY")
             assertEquals("kinox_android", capturedAppId)
             assertTrue("Mask $validMask must unlock VIP", st.isVip)
             assertEquals(258048, st.effectiveMask)
+            assertEquals(exp - now, st.vipRemainingSec)
             assertTrue(mgr.hasBypassProxyRelay())
             assertTrue(mgr.hasGlassTransparency())
             assertTrue(mgr.hasFullAdBlock())
@@ -298,22 +571,19 @@ class LicenseMatrixTest {
 
         for (wrongMask in listOf(63, 4032)) {
             val storage = InMemoryStorage()
-            val verifier = JvmMockRs256Verifier(kp)
+            val verifier = JvmCanonicalRs256Verifier(kp)
             val transport = object : LicenseHttpTransport {
                 override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
                     val req = JSONObject(jsonBody)
-                    val token = signMockJwt(kp, JSONObject().apply {
-                        put("device_id", did)
-                        put("features_mask", wrongMask)
-                        put("exp", exp)
-                    })
+                    val token = signCanonicalToken(kp, did, wrongMask, iat, exp)
                     val resp = JSONObject().apply {
                         put("status", "ACTIVE")
                         put("nonce", req.getString("nonce"))
                         put("features_mask", wrongMask)
-                        put("rs256_token", token)
+                        put("canonical_token", token)
+                        put("server_time", now)
                     }
-                    return HttpResponse(200, resp.toString())
+                    return HttpResponse(200, resp.toString(), now)
                 }
             }
             val mgr = LicenseManager(
@@ -323,7 +593,7 @@ class LicenseMatrixTest {
                 apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
                 deviceIdProvider = { did },
                 nowEpochSecProvider = { now },
-                elapsedMsProvider = { 1000L }
+                elapsedMsProvider = { 1_000L }
             )
             mgr.initialize()
             val st = mgr.activateKey("MOCK-OTHER-APP-KEY")
@@ -332,6 +602,81 @@ class LicenseMatrixTest {
             assertNull("Wrong-app key must not be persisted", storage.getKey())
             assertNull("Wrong-app token must not be persisted", storage.getToken())
         }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun vipRemainingMonotonicServerTimeAnd60sTicker_resistsClockRollbackAndAutoLocksOnExpiry() = runTest {
+        val kp = generateMockKeyPair()
+        val did = "CAFEBABE0011223344556677"
+        val serverStart = 1_800_000_000L
+        // Phone wall clock intentionally lags server time by 20 minutes to prove server_time anchoring
+        var phoneWallSec = serverStart - 1200L
+        var elapsedMs = 50_000L
+        val exp = serverStart + 180L // 3 minutes total VIP validity
+
+        val storage = InMemoryStorage()
+        val verifier = JvmCanonicalRs256Verifier(kp)
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, LicenseConstants.KINOX_MASK, serverStart - 10L, exp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", LicenseConstants.KINOX_MASK)
+                    put("canonical_token", token)
+                    put("server_time", serverStart)
+                    put("rs256_exp", exp)
+                }
+                return HttpResponse(200, resp.toString(), serverStart)
+            }
+        }
+
+        val mgr = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = verifier,
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { phoneWallSec },
+            elapsedMsProvider = { elapsedMs }
+        )
+        mgr.initialize()
+        val activated = mgr.activateKey("MOCK-TICKER-KEY")
+        assertTrue(activated.isVip)
+        assertEquals(180L, activated.vipRemainingSec)
+        assertEquals("3m", LicenseManager.formatVipRemaining(activated.vipRemainingSec))
+
+        val tickerJob = mgr.startVipTicker(this)
+        runCurrent()
+        assertEquals(180L, mgr.state.value.vipRemainingSec)
+
+        // Advance 60s monotonically while phone wall clock is frozen (anti-clock-freeze!)
+        elapsedMs += 60_000L
+        advanceTimeBy(LicenseConstants.VIP_TICKER_INTERVAL_MS)
+        runCurrent()
+        assertTrue(mgr.state.value.isVip)
+        assertEquals(120L, mgr.state.value.vipRemainingSec)
+        assertEquals("2m", LicenseManager.formatVipRemaining(mgr.state.value.vipRemainingSec))
+
+        // Advance another 60s -> 60s remaining
+        elapsedMs += 60_000L
+        advanceTimeBy(LicenseConstants.VIP_TICKER_INTERVAL_MS)
+        runCurrent()
+        assertTrue(mgr.state.value.isVip)
+        assertEquals(60L, mgr.state.value.vipRemainingSec)
+
+        // Advance another 60s -> hits exp (180s) -> auto-locks VIP on the 60s tick!
+        elapsedMs += 60_000L
+        advanceTimeBy(LicenseConstants.VIP_TICKER_INTERVAL_MS)
+        runCurrent()
+        assertFalse("VIP must auto-lock when monotonic remaining hits 0", mgr.state.value.isVip)
+        assertEquals(LicenseStatus.EXPIRED, mgr.state.value.status)
+        assertEquals(0L, mgr.state.value.vipRemainingSec)
+        assertFalse(mgr.hasBypassProxyRelay())
+
+        tickerJob.cancel()
     }
 
     @Test
@@ -344,27 +689,22 @@ class LicenseMatrixTest {
         var online = true
 
         val storage = InMemoryStorage()
-        val verifier = JvmMockRs256Verifier(kp)
+        val verifier = JvmCanonicalRs256Verifier(kp)
         val transport = object : LicenseHttpTransport {
             override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
                 if (!online) throw RuntimeException("No internet")
                 val req = JSONObject(jsonBody)
-                val token = signMockJwt(kp, JSONObject().apply {
-                    put("device_id", did)
-                    put("app_id", "kinox_android")
-                    put("tier", "vip")
-                    put("features_mask", 258048)
-                    put("exp", exp)
-                })
+                val token = signCanonicalToken(kp, did, LicenseConstants.KINOX_MASK, now - 60L, exp)
                 val resp = JSONObject().apply {
                     put("status", "ACTIVE")
                     put("nonce", req.getString("nonce"))
-                    put("features_mask", 258048)
-                    put("rs256_token", token)
+                    put("features_mask", LicenseConstants.KINOX_MASK)
+                    put("canonical_token", token)
+                    put("server_time", now)
                     put("rs256_exp", exp)
                     put("recheck_by", now + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
                 }
-                return HttpResponse(200, resp.toString())
+                return HttpResponse(200, resp.toString(), now)
             }
         }
 
@@ -380,10 +720,25 @@ class LicenseMatrixTest {
         mgr.initialize()
         assertTrue(mgr.activateKey("MOCK-KEY-OFFLINE-TEST").isVip)
 
+        // Roll back wall clock by 10 minutes while offline -> must fail closed!
+        val savedNow = now
+        now -= 600L
+        val rolledBack = mgr.refreshOfflineState()
+        assertFalse(rolledBack.isVip)
+        assertEquals(LicenseStatus.OFFLINE_GRACE_EXCEEDED, rolledBack.status)
+        now = savedNow
+
+        // Within 3 days (2d 23h) -> still VIP
+        now = savedNow + LicenseConstants.OFFLINE_GRACE_MAX_SEC - 3600L
+        elapsed = 10_000L + (LicenseConstants.OFFLINE_GRACE_MAX_SEC - 3600L) * 1000L
+        val within3d = mgr.refreshOfflineState()
+        assertTrue(within3d.isVip)
+        assertEquals(3600L, within3d.offlineRemainingSec)
+
         // Advance 3 days + 10 seconds while offline -> must downgrade smoothly to Free
         online = false
-        now += LicenseConstants.OFFLINE_GRACE_MAX_SEC + 10L
-        elapsed += (LicenseConstants.OFFLINE_GRACE_MAX_SEC + 10L) * 1000L
+        now = savedNow + LicenseConstants.OFFLINE_GRACE_MAX_SEC + 10L
+        elapsed = 10_000L + (LicenseConstants.OFFLINE_GRACE_MAX_SEC + 10L) * 1000L
         val downgraded = mgr.reverifyOnline()
         assertFalse(downgraded.isVip)
         assertEquals(LicenseStatus.OFFLINE_GRACE_EXCEEDED, downgraded.status)
@@ -415,7 +770,11 @@ class LicenseMatrixTest {
     fun resignedApkDropsVipCleanlyWithoutCrash() {
         val kp = generateMockKeyPair()
         val storage = InMemoryStorage()
-        val verifier = JvmMockRs256Verifier(kp, signatureTrusted = false)
+        val verifier = JvmCanonicalRs256Verifier(
+            kp,
+            actualCertDer = "TAMPERED-CERT".toByteArray(StandardCharsets.UTF_8),
+            compiledExpectedCertSha256 = sha256LowerHex("REAL-CERT".toByteArray(StandardCharsets.UTF_8))
+        )
         val mgr = LicenseManager(
             context = null,
             storage = storage,
@@ -433,5 +792,80 @@ class LicenseMatrixTest {
         assertEquals(LicenseStatus.TAMPERED_RESIGNED, mgr.state.value.status)
         assertFalse(mgr.hasBypassProxyRelay())
         assertFalse(mgr.hasFullAdBlock())
+    }
+
+    @Test
+    fun threeAppComboSimulation_sharedVectorsAcrossP2M_P2MDEX_KinoX() {
+        val kp = generateMockKeyPair()
+        val sharedDid = DeviceIdProvider.computeDeviceId("9988776655443322", "samsung", "SM-S928B", "qcom") { "fb" }
+        val wrongDid = DeviceIdProvider.computeDeviceId("1111222233334444", "xiaomi", "24031PN0DC", "qcom") { "fb" }
+        val now = 1_800_000_000L
+        val iat = now - 60L
+        val expOk = now + 30L * 24L * 3600L
+
+        val realCert = "FIXED-APP-CERT".toByteArray(StandardCharsets.UTF_8)
+        val realSha = sha256LowerHex(realCert)
+        val badCert = "RESIGNED-APP-CERT".toByteArray(StandardCharsets.UTF_8)
+
+        fun evalApp(
+            appMask: Int,
+            token: String,
+            did: String,
+            evalNow: Long = now,
+            lastVerified: Long = now,
+            elapsedMs: Long = 0L,
+            certOk: Boolean = true
+        ): NativeVerifyResult {
+            val v = JvmCanonicalRs256Verifier(
+                keyPair = kp,
+                appMask = appMask,
+                actualCertDer = if (certOk) realCert else badCert,
+                compiledExpectedCertSha256 = realSha
+            )
+            v.verifyAppSignature(null)
+            return v.verifyRs256Token(token, did, "app", evalNow, lastVerified, elapsedMs, 0L)
+        }
+
+        val tokCombo = signCanonicalToken(kp, sharedDid, LicenseConstants.COMBO_MASK, iat, expOk)
+        val tokP2m = signCanonicalToken(kp, sharedDid, LicenseConstants.P2M_MASK, iat, expOk)
+        val tokDex = signCanonicalToken(kp, sharedDid, LicenseConstants.P2MDEX_MASK, iat, expOk)
+        val tokKinox = signCanonicalToken(kp, sharedDid, LicenseConstants.KINOX_MASK, iat, expOk)
+        val tokExpired = signCanonicalToken(kp, sharedDid, LicenseConstants.COMBO_MASK, now - 3600L, now - 1L)
+
+        // Combo 262143 opens all 3 apps with exact effective masks 63 / 4032 / 258048
+        assertEquals(63, evalApp(LicenseConstants.P2M_MASK, tokCombo, sharedDid).effectiveMask)
+        assertEquals(4032, evalApp(LicenseConstants.P2MDEX_MASK, tokCombo, sharedDid).effectiveMask)
+        assertEquals(258048, evalApp(LicenseConstants.KINOX_MASK, tokCombo, sharedDid).effectiveMask)
+
+        // Single-app masks only open their own app
+        assertEquals(LicenseConstants.NATIVE_STATUS_ACTIVE, evalApp(LicenseConstants.P2M_MASK, tokP2m, sharedDid).status)
+        assertEquals(LicenseConstants.NATIVE_STATUS_WRONG_APP, evalApp(LicenseConstants.P2MDEX_MASK, tokP2m, sharedDid).status)
+        assertEquals(LicenseConstants.NATIVE_STATUS_WRONG_APP, evalApp(LicenseConstants.KINOX_MASK, tokP2m, sharedDid).status)
+
+        assertEquals(LicenseConstants.NATIVE_STATUS_WRONG_APP, evalApp(LicenseConstants.P2M_MASK, tokDex, sharedDid).status)
+        assertEquals(LicenseConstants.NATIVE_STATUS_ACTIVE, evalApp(LicenseConstants.P2MDEX_MASK, tokDex, sharedDid).status)
+        assertEquals(LicenseConstants.NATIVE_STATUS_WRONG_APP, evalApp(LicenseConstants.KINOX_MASK, tokDex, sharedDid).status)
+
+        assertEquals(LicenseConstants.NATIVE_STATUS_WRONG_APP, evalApp(LicenseConstants.P2M_MASK, tokKinox, sharedDid).status)
+        assertEquals(LicenseConstants.NATIVE_STATUS_WRONG_APP, evalApp(LicenseConstants.P2MDEX_MASK, tokKinox, sharedDid).status)
+        assertEquals(LicenseConstants.NATIVE_STATUS_ACTIVE, evalApp(LicenseConstants.KINOX_MASK, tokKinox, sharedDid).status)
+
+        // Shared negative vectors across all 3 apps
+        for (appMask in listOf(LicenseConstants.P2M_MASK, LicenseConstants.P2MDEX_MASK, LicenseConstants.KINOX_MASK)) {
+            assertEquals(LicenseConstants.NATIVE_STATUS_DEVICE_MISMATCH, evalApp(appMask, tokCombo, wrongDid).status)
+            assertEquals(LicenseConstants.NATIVE_STATUS_EXPIRED, evalApp(appMask, tokExpired, sharedDid).status)
+            assertEquals(
+                LicenseConstants.NATIVE_STATUS_ACTIVE,
+                evalApp(appMask, tokCombo, sharedDid, elapsedMs = (LicenseConstants.OFFLINE_GRACE_MAX_SEC - 60L) * 1000L).status
+            )
+            assertEquals(
+                LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED,
+                evalApp(appMask, tokCombo, sharedDid, elapsedMs = (LicenseConstants.OFFLINE_GRACE_MAX_SEC + 1L) * 1000L).status
+            )
+            assertEquals(
+                LicenseConstants.NATIVE_STATUS_TAMPERED,
+                evalApp(appMask, tokCombo, sharedDid, certOk = false).status
+            )
+        }
     }
 }

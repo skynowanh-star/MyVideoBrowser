@@ -195,8 +195,12 @@ object VipLicenseSheet {
         col.addView(featContainer, LinearLayout.LayoutParams(-1, -2))
 
         fun renderState(st: LicenseUiState) {
-            val isVip = st.isVip
-            badgeView.text = if (isVip) "VIP KINOX ĐANG BẬT" else "BẢN FREE"
+            val isVip = st.isVip && manager.isVipActiveNow()
+            badgeView.text = if (isVip) {
+                "VIP KINOX • CÒN ${LicenseManager.formatVipRemaining(st.vipRemainingSec)}"
+            } else {
+                "BẢN FREE"
+            }
             badgeView.setTextColor(if (isVip) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"))
             badgeView.background = pillBg(
                 if (isVip) Color.argb(40, 16, 185, 129) else Color.argb(40, 245, 158, 11),
@@ -208,8 +212,12 @@ object VipLicenseSheet {
             if (st.expiresAtEpochSec > 0L) {
                 val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
                 val expText = fmt.format(Date(st.expiresAtEpochSec * 1000L))
-                val offText = if (isVip) " • Offline còn ${LicenseManager.formatOfflineRemaining(st.offlineRemainingSec)}" else ""
-                expiryView.text = "Hạn dùng: $expText$offText"
+                val remText = if (isVip) {
+                    "VIP còn: ${LicenseManager.formatVipRemaining(st.vipRemainingSec)} • Offline còn: ${LicenseManager.formatOfflineRemaining(st.offlineRemainingSec)}\n"
+                } else {
+                    ""
+                }
+                expiryView.text = "${remText}Hạn dùng: $expText"
                 expiryView.visibility = View.VISIBLE
             } else {
                 expiryView.visibility = View.GONE
@@ -221,7 +229,8 @@ object VipLicenseSheet {
 
             featContainer.removeAllViews()
             KinoXFeature.values().forEachIndexed { idx, feat ->
-                val unlocked = st.hasFeature(feat.bitMask)
+                // Native mask gate decides unlock state (UI/Kotlin never self-unlocks)
+                val unlocked = manager.hasFeature(feat.bitMask)
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -279,7 +288,16 @@ object VipLicenseSheet {
             onStateUpdated?.invoke()
         }
 
-        renderState(manager.state.value)
+        val liveCollector = scope.launch {
+            manager.state.collect { st ->
+                renderState(st)
+            }
+        }
+        dialog.setOnDismissListener {
+            liveCollector.cancel()
+        }
+
+        renderState(manager.tickRemaining())
         scroll.addView(col)
         dialog.setContentView(scroll)
         dialog.show()

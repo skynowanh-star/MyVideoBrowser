@@ -6,7 +6,13 @@ import com.phuc.kinox.BypassMode
 object LicenseConstants {
     const val APP_ID = "kinox_android"
 
-    // Feature mask for KinoX: bits 12..17 (4096 + 8192 + 16384 + 32768 + 65536 + 131072 = 258048)
+    // Shared 3-app feature mask map:
+    //   P2M / Keymapper : bits  0..5  = 63
+    //   P2MDEX          : bits  6..11 = 4032
+    //   KinoX Android   : bits 12..17 = 258048 (4096+8192+16384+32768+65536+131072)
+    //   Combo 3-app     : 63 | 4032 | 258048 = 262143
+    const val P2M_MASK = 63
+    const val P2MDEX_MASK = 4032
     const val KINOX_MASK = 258048
     const val COMBO_MASK = 262143
 
@@ -15,9 +21,10 @@ object LicenseConstants {
     const val BIT_FULL_ADBLOCK = 1 shl 14         // 16384: mức chặn quảng cáo đầy đủ
     const val BIT_INTRO_SKIP = 1 shl 15           // 32768: nhảy intro tùy chỉnh
 
-    // Offline grace ceiling: 3 days
+    // Offline grace ceiling: 3 days monotonic + 60s UI remaining ticker
     const val OFFLINE_GRACE_MAX_SEC = 3L * 24L * 3600L // 259,200s
     const val CLOCK_ROLLBACK_TOLERANCE_SEC = 300L      // 5 minutes
+    const val VIP_TICKER_INTERVAL_MS = 60_000L         // 60 seconds
 
     // Free-tier basic defaults
     const val FREE_GLASS_TRANSPARENCY = 68

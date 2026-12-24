@@ -7,6 +7,15 @@ data class NativeVerifyResult(
     val effectiveMask: Int,
     val rawMask: Int,
     val expiryEpochSec: Long,
+    val vipRemainingSec: Long,
+    val offlineRemainingSec: Long
+)
+
+data class NativeLiveStatus(
+    val isVipActive: Boolean,
+    val status: Int,
+    val effectiveMask: Int,
+    val vipRemainingSec: Long,
     val offlineRemainingSec: Long
 )
 
@@ -25,6 +34,7 @@ interface LicenseVerifierBackend {
         recheckByEpochSec: Long = 0L
     ): NativeVerifyResult
     fun isVipActive(nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean
+    fun evaluateLiveStatus(nowEpochSec: Long, elapsedMsSinceVerify: Long): NativeLiveStatus
     fun checkVipFeatureAllowed(featureBitMask: Int, nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean
     fun resetState()
 }
@@ -72,6 +82,9 @@ object NativeLicenseGuard : LicenseVerifierBackend {
     ): Boolean
 
     @JvmStatic
+    external fun nativeGetStatus(): Int
+
+    @JvmStatic
     external fun nativeGetEffectiveMask(): Int
 
     @JvmStatic
@@ -79,6 +92,9 @@ object NativeLicenseGuard : LicenseVerifierBackend {
 
     @JvmStatic
     external fun nativeGetExpiryEpochSec(): Long
+
+    @JvmStatic
+    external fun nativeGetVipRemainingSec(): Long
 
     @JvmStatic
     external fun nativeGetOfflineRemainingSec(): Long
@@ -116,6 +132,7 @@ object NativeLicenseGuard : LicenseVerifierBackend {
                 effectiveMask = 0,
                 rawMask = 0,
                 expiryEpochSec = 0L,
+                vipRemainingSec = 0L,
                 offlineRemainingSec = 0L
             )
         }
@@ -136,6 +153,7 @@ object NativeLicenseGuard : LicenseVerifierBackend {
             effectiveMask = runCatching { nativeGetEffectiveMask() }.getOrDefault(0),
             rawMask = runCatching { nativeGetRawMask() }.getOrDefault(0),
             expiryEpochSec = runCatching { nativeGetExpiryEpochSec() }.getOrDefault(0L),
+            vipRemainingSec = runCatching { nativeGetVipRemainingSec() }.getOrDefault(0L),
             offlineRemainingSec = runCatching { nativeGetOfflineRemainingSec() }.getOrDefault(0L)
         )
     }
@@ -143,6 +161,30 @@ object NativeLicenseGuard : LicenseVerifierBackend {
     override fun isVipActive(nowEpochSec: Long, elapsedMsSinceVerify: Long): Boolean {
         if (!isNativeAvailable) return false
         return runCatching { nativeIsVipActive(nowEpochSec, elapsedMsSinceVerify) }.getOrDefault(false)
+    }
+
+    override fun evaluateLiveStatus(nowEpochSec: Long, elapsedMsSinceVerify: Long): NativeLiveStatus {
+        if (!isNativeAvailable) {
+            return NativeLiveStatus(
+                isVipActive = false,
+                status = LicenseConstants.NATIVE_STATUS_TAMPERED,
+                effectiveMask = 0,
+                vipRemainingSec = 0L,
+                offlineRemainingSec = 0L
+            )
+        }
+        val active = runCatching { nativeIsVipActive(nowEpochSec, elapsedMsSinceVerify) }.getOrDefault(false)
+        val status = runCatching { nativeGetStatus() }.getOrDefault(LicenseConstants.NATIVE_STATUS_TAMPERED)
+        val effMask = if (active) runCatching { nativeGetEffectiveMask() }.getOrDefault(0) else 0
+        val vipRem = if (active) runCatching { nativeGetVipRemainingSec() }.getOrDefault(0L) else 0L
+        val offRem = if (active) runCatching { nativeGetOfflineRemainingSec() }.getOrDefault(0L) else 0L
+        return NativeLiveStatus(
+            isVipActive = active && effMask != 0,
+            status = status,
+            effectiveMask = effMask,
+            vipRemainingSec = vipRem,
+            offlineRemainingSec = offRem
+        )
     }
 
     override fun checkVipFeatureAllowed(

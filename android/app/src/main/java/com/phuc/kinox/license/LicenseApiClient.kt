@@ -14,7 +14,8 @@ import java.util.Locale
 
 data class HttpResponse(
     val code: Int,
-    val body: String
+    val body: String,
+    val serverTimeEpochSec: Long? = null
 )
 
 interface LicenseHttpTransport {
@@ -39,13 +40,14 @@ object DefaultLicenseHttpTransport : LicenseHttpTransport {
                     writer.flush()
                 }
                 val code = conn.responseCode
+                val serverDateSec = conn.date.takeIf { it > 0L }?.div(1000L)
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val body = if (stream != null) {
                     BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { it.readText() }
                 } else {
                     ""
                 }
-                HttpResponse(code, body)
+                HttpResponse(code, body, serverDateSec)
             } finally {
                 conn.disconnect()
             }
@@ -58,6 +60,7 @@ sealed class LicenseApiResult {
         val featureMask: Int?,
         val expiresAtEpochSec: Long?,
         val recheckByEpochSec: Long?,
+        val serverTimeEpochSec: Long?,
         val planDays: Int,
         val resetsLeft: Int?,
         val message: String
@@ -79,7 +82,7 @@ sealed class LicenseApiResult {
 }
 
 /**
- * Shared-key backend v8 client for KinoX Android.
+ * Shared-key backend client for KinoX Android (canonical RS256 token v1|k1).
  * Never logs license keys, RS256 tokens, or nonces.
  */
 class LicenseApiClient(
@@ -117,6 +120,7 @@ class LicenseApiClient(
             put("app_id", LicenseConstants.APP_ID)
             put("app", LicenseConstants.APP_ID)
             put("package_name", packageName)
+            put("token_format", "canonical_v1")
         }.toString()
 
         val response = try {
@@ -157,7 +161,10 @@ class LicenseApiClient(
         }
 
         if (status == "ACTIVE" || status == "OK" || status == "VALID") {
-            val token = json.optString("rs256_token", "").ifBlank { json.optString("token", "") }.trim()
+            val token = json.optString("canonical_token", "")
+                .ifBlank { json.optString("rs256_token", "") }
+                .ifBlank { json.optString("token", "") }
+                .trim()
             val rawMask: Int? = when {
                 json.has("features_mask") -> json.optInt("features_mask", 0)
                 json.has("feature_mask") -> json.optInt("feature_mask", 0)
@@ -185,6 +192,13 @@ class LicenseApiClient(
                 json.has("recheckBy") -> json.optLong("recheckBy", 0L).takeIf { it > 0 }
                 else -> null
             }
+            val serverTime = when {
+                json.has("server_time") -> json.optLong("server_time", 0L).takeIf { it > 0 }
+                json.has("serverTime") -> json.optLong("serverTime", 0L).takeIf { it > 0 }
+                json.has("server_now") -> json.optLong("server_now", 0L).takeIf { it > 0 }
+                json.has("now") -> json.optLong("now", 0L).takeIf { it > 0 }
+                else -> null
+            } ?: response.serverTimeEpochSec
             val planDays = json.optInt("plan_days", json.optInt("planDays", 0))
             val resetsLeft = when {
                 json.has("resets_left") -> json.optInt("resets_left")
@@ -197,6 +211,7 @@ class LicenseApiClient(
                 featureMask = rawMask,
                 expiresAtEpochSec = exp,
                 recheckByEpochSec = recheckBy,
+                serverTimeEpochSec = serverTime,
                 planDays = planDays,
                 resetsLeft = resetsLeft,
                 message = message.ifBlank { "Kích hoạt VIP KinoX thành công!" }

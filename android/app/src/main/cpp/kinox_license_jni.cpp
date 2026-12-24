@@ -16,13 +16,15 @@ using namespace kinox_license;
 
 std::mutex g_mutex;
 bool g_signature_checked = false;
-bool g_signature_trusted = true;
+bool g_signature_trusted = false;  // Fail-closed until verified!
 VerifyStatus g_status = kStatusUnactivated;
 uint32_t g_raw_mask = 0;
 uint32_t g_effective_mask = 0;
+int64_t g_iat_epoch_sec = 0;
 int64_t g_exp_epoch_sec = 0;
 int64_t g_recheck_by_epoch_sec = 0;
 int64_t g_last_verified_epoch_sec = 0;
+int64_t g_vip_remaining_sec = 0;
 int64_t g_offline_remaining_sec = 0;
 
 std::string JStringToStd(JNIEnv* env, jstring s) {
@@ -31,17 +33,6 @@ std::string JStringToStd(JNIEnv* env, jstring s) {
     if (!chars) return {};
     std::string out(chars);
     env->ReleaseStringUTFChars(s, chars);
-    return out;
-}
-
-std::string BytesToUpperHex(const uint8_t* data, size_t len) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(len * 2);
-    for (size_t i = 0; i < len; ++i) {
-        out.push_back(kHex[(data[i] >> 4) & 0x0Fu]);
-        out.push_back(kHex[data[i] & 0x0Fu]);
-    }
     return out;
 }
 
@@ -60,62 +51,109 @@ void ResetStateLocked() {
     g_status = kStatusUnactivated;
     g_raw_mask = 0;
     g_effective_mask = 0;
+    g_iat_epoch_sec = 0;
     g_exp_epoch_sec = 0;
     g_recheck_by_epoch_sec = 0;
     g_last_verified_epoch_sec = 0;
+    g_vip_remaining_sec = 0;
     g_offline_remaining_sec = 0;
 }
 
 bool IsVipCurrentlyActiveLocked(int64_t now_epoch_sec, int64_t elapsed_ms_since_verify) {
-    if (!g_signature_trusted) {
+    if (!g_signature_checked || !g_signature_trusted) {
         g_status = kStatusTampered;
         g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
         return false;
     }
-    if (g_status != kStatusActive) return false;
-    if ((g_effective_mask & kKinoXMask) == 0u) return false;
-    if (g_exp_epoch_sec <= 0 || now_epoch_sec >= g_exp_epoch_sec) {
-        g_status = kStatusExpired;
+    if (g_status != kStatusActive) {
         g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
+        return false;
+    }
+    if ((g_effective_mask & kKinoXMask) == 0u) {
+        g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
+        return false;
+    }
+    if (elapsed_ms_since_verify < 0) {
+        g_status = kStatusOfflineGraceExceeded;
+        g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
         g_offline_remaining_sec = 0;
         return false;
     }
 
-    int64_t remaining = std::max<int64_t>(0, g_exp_epoch_sec - now_epoch_sec);
-    if (g_recheck_by_epoch_sec > 0) {
-        if (now_epoch_sec >= g_recheck_by_epoch_sec) {
-            g_status = kStatusOfflineGraceExceeded;
-            g_effective_mask = 0;
-            g_offline_remaining_sec = 0;
-            return false;
-        }
-        remaining = std::min(remaining, g_recheck_by_epoch_sec - now_epoch_sec);
-    }
+    const int64_t mono_offline = elapsed_ms_since_verify / 1000LL;
+    int64_t eff_offline = mono_offline;
+    int64_t effective_now = now_epoch_sec;
 
     if (g_last_verified_epoch_sec > 0) {
         if (now_epoch_sec + kClockRollbackToleranceSec < g_last_verified_epoch_sec) {
             g_status = kStatusOfflineGraceExceeded;
             g_effective_mask = 0;
+            g_vip_remaining_sec = 0;
             g_offline_remaining_sec = 0;
             return false;
         }
-        int64_t wall_offline = std::max<int64_t>(0, now_epoch_sec - g_last_verified_epoch_sec);
-        int64_t mono_offline = elapsed_ms_since_verify > 0 ? (elapsed_ms_since_verify / 1000LL) : 0LL;
-        int64_t eff_offline = std::max(wall_offline, mono_offline);
-        if (eff_offline > kOfflineGraceMaxSec) {
-            g_status = kStatusOfflineGraceExceeded;
-            g_effective_mask = 0;
-            g_offline_remaining_sec = 0;
-            return false;
-        }
-        remaining = std::min(remaining, kOfflineGraceMaxSec - eff_offline);
+        const int64_t wall_offline = std::max<int64_t>(0, now_epoch_sec - g_last_verified_epoch_sec);
+        eff_offline = std::max(wall_offline, mono_offline);
+        effective_now = g_last_verified_epoch_sec + eff_offline;
+    } else if (mono_offline > 0) {
+        effective_now = now_epoch_sec + mono_offline;
     }
-    g_offline_remaining_sec = remaining;
+
+    if (g_iat_epoch_sec <= 0 || g_exp_epoch_sec <= g_iat_epoch_sec ||
+        effective_now + kClockRollbackToleranceSec < g_iat_epoch_sec) {
+        g_status = kStatusOfflineGraceExceeded;
+        g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
+        return false;
+    }
+
+    if (effective_now >= g_exp_epoch_sec) {
+        g_status = kStatusExpired;
+        g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
+        return false;
+    }
+
+    if (eff_offline > kOfflineGraceMaxSec) {
+        g_status = kStatusOfflineGraceExceeded;
+        g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
+        return false;
+    }
+
+    if (g_recheck_by_epoch_sec > 0 && effective_now >= g_recheck_by_epoch_sec) {
+        g_status = kStatusOfflineGraceExceeded;
+        g_effective_mask = 0;
+        g_vip_remaining_sec = 0;
+        g_offline_remaining_sec = 0;
+        return false;
+    }
+
+    const int64_t vip_rem = std::max<int64_t>(0, g_exp_epoch_sec - effective_now);
+    int64_t off_rem = std::min(vip_rem, std::max<int64_t>(0, kOfflineGraceMaxSec - eff_offline));
+    if (g_recheck_by_epoch_sec > 0) {
+        off_rem = std::min(off_rem, std::max<int64_t>(0, g_recheck_by_epoch_sec - effective_now));
+    }
+
+    g_vip_remaining_sec = vip_rem;
+    g_offline_remaining_sec = off_rem;
     return true;
 }
 
-// Reads first APK signing certificate SHA-256 via PackageManager JNI without ever crashing
-bool ExtractApkSigningCertSha256(JNIEnv* env, jobject context, std::string& out_hex) {
+// Reads raw X.509 DER bytes of the APK signing certificate via PackageManager JNI without crashing.
+// Requires exactly 1 active APK signer to prevent dual-signing bypasses.
+bool ExtractApkSigningCertDer(JNIEnv* env, jobject context, std::vector<uint8_t>& out_der) {
+    out_der.clear();
     if (!context) return false;
     jclass ctx_cls = env->GetObjectClass(context);
     if (!ctx_cls) return false;
@@ -142,7 +180,7 @@ bool ExtractApkSigningCertSha256(JNIEnv* env, jobject context, std::string& out_
         return false;
     }
 
-    // Try GET_SIGNING_CERTIFICATES (0x08000000, API 28+) first, fallback to GET_SIGNATURES (0x40)
+    // Try GET_SIGNING_CERTIFICATES (0x08000000, API 28+) first, fallback to GET_SIGNATURES (0x40) on API 26-27
     jobject pkg_info = env->CallObjectMethod(pm, get_pkg_info, pkg, static_cast<jint>(0x08000000));
     if (env->ExceptionCheck() || !pkg_info) {
         env->ExceptionClear();
@@ -178,7 +216,8 @@ bool ExtractApkSigningCertSha256(JNIEnv* env, jobject context, std::string& out_
         env->ExceptionClear();
     }
 
-    if (!sig_array || env->GetArrayLength(sig_array) <= 0) {
+    // Strictly require exactly 1 signer certificate
+    if (!sig_array || env->GetArrayLength(sig_array) != 1) {
         return false;
     }
 
@@ -200,13 +239,13 @@ bool ExtractApkSigningCertSha256(JNIEnv* env, jobject context, std::string& out_
 
     jsize cert_len = env->GetArrayLength(cert_bytes);
     if (cert_len <= 0) return false;
-    std::vector<uint8_t> raw(static_cast<size_t>(cert_len));
-    env->GetByteArrayRegion(cert_bytes, 0, cert_len, reinterpret_cast<jbyte*>(raw.data()));
-
-    uint8_t digest[32];
-    Sha256(raw.data(), raw.size(), digest);
-    out_hex = BytesToUpperHex(digest, sizeof(digest));
-    SecureZero(digest, sizeof(digest));
+    out_der.resize(static_cast<size_t>(cert_len));
+    env->GetByteArrayRegion(cert_bytes, 0, cert_len, reinterpret_cast<jbyte*>(out_der.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        out_der.clear();
+        return false;
+    }
     return true;
 }
 
@@ -230,68 +269,78 @@ Java_com_phuc_kinox_license_NativeLicenseGuard_nativeVerifyAppSignature(
     JNIEnv* env, jclass, jobject context, jstring expectedCertSha256) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_signature_checked = true;
+    g_signature_trusted = false;  // Fail-closed by default
 
-    std::string actual_hex;
-    if (!ExtractApkSigningCertSha256(env, context, actual_hex)) {
-        // Cannot read cert -> fail safe: drop VIP cleanly, never crash
+    std::vector<uint8_t> cert_der;
+    if (!ExtractApkSigningCertDer(env, context, cert_der)) {
+        ResetStateLocked();
+        g_status = kStatusTampered;
+        return JNI_FALSE;
+    }
+
+    // Build-time CMake-injected expected cert SHA-256 (lowercase hex, 64 chars).
+    // Fail-closed: if missing/empty/malformed -> NEVER fallback open.
+    if (kinox_obf::kExpectedCertSha256Len != 64u) {
+        SecureZero(cert_der.data(), cert_der.size());
+        ResetStateLocked();
+        g_status = kStatusTampered;
+        return JNI_FALSE;
+    }
+
+    std::string expected_hex = DeobfuscateXor(
+        kinox_obf::kExpectedCertSha256Encoded.data(),
+        kinox_obf::kExpectedCertSha256Len,
+        kinox_obf::kExpectedCertSeed);
+
+    bool matched = VerifyCertDerSha256(cert_der.data(), cert_der.size(), expected_hex);
+
+    // Optional caller-supplied check can only tighten (never weaken or override CMake pin).
+    if (matched && expectedCertSha256 != nullptr) {
+        std::string caller_hex = JStringToStd(env, expectedCertSha256);
+        if (!caller_hex.empty()) {
+            matched = VerifyCertDerSha256(cert_der.data(), cert_der.size(), caller_hex);
+        }
+        SecureZero(caller_hex.data(), caller_hex.size());
+    }
+
+    SecureZero(expected_hex.data(), expected_hex.size());
+    SecureZero(cert_der.data(), cert_der.size());
+
+    if (!matched) {
         g_signature_trusted = false;
         ResetStateLocked();
         g_status = kStatusTampered;
         return JNI_FALSE;
     }
 
-    // Priority 1: native obfuscated release cert digest if pinned
-    std::string pinned_hex;
-    if (kinox_obf::kReleaseCertSha256Len > 0) {
-        pinned_hex = DeobfuscateXor(
-            kinox_obf::kReleaseCertSha256Encoded,
-            kinox_obf::kReleaseCertSha256Len,
-            kinox_obf::kReleaseCertSeed);
-    } else if (expectedCertSha256 != nullptr) {
-        pinned_hex = JStringToStd(env, expectedCertSha256);
-    }
-
-    if (!pinned_hex.empty()) {
-        std::string norm_pinned;
-        norm_pinned.reserve(pinned_hex.size());
-        for (char c : pinned_hex) {
-            if (c != ':' && !std::isspace(static_cast<unsigned char>(c))) {
-                norm_pinned.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-            }
-        }
-        bool matched = (actual_hex == norm_pinned);
-        SecureZero(pinned_hex.data(), pinned_hex.size());
-        g_signature_trusted = matched;
-        if (!matched) {
-            ResetStateLocked();
-            g_status = kStatusTampered;
-            return JNI_FALSE;
-        }
-    } else {
-        // No cert pinned yet (acceptance/dev keystore): trust valid APK cert
-        g_signature_trusted = true;
-    }
+    g_signature_trusted = true;
     return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_phuc_kinox_license_NativeLicenseGuard_nativeIsSignatureTrusted(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_signature_trusted ? JNI_TRUE : JNI_FALSE;
+    return (g_signature_checked && g_signature_trusted) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_phuc_kinox_license_NativeLicenseGuard_nativeVerifyRs256Token(
     JNIEnv* env,
     jclass,
-    jstring jwtToken,
+    jstring canonicalToken,
     jstring deviceId,
-    jstring appId,
+    jstring /* appId */,
     jlong nowEpochSec,
     jlong lastVerifiedEpochSec,
     jlong elapsedMsSinceVerify,
     jlong recheckByEpochSec) {
     std::lock_guard<std::mutex> lock(g_mutex);
+
+    if (!g_signature_checked || !g_signature_trusted) {
+        ResetStateLocked();
+        g_status = kStatusTampered;
+        return static_cast<jint>(g_status);
+    }
 
     RsaPublicKey pub_key;
     if (!LoadEmbeddedPublicKey(pub_key)) {
@@ -300,19 +349,17 @@ Java_com_phuc_kinox_license_NativeLicenseGuard_nativeVerifyRs256Token(
         return static_cast<jint>(g_status);
     }
 
-    const std::string token_str = JStringToStd(env, jwtToken);
+    const std::string token_str = JStringToStd(env, canonicalToken);
     const std::string did_str = JStringToStd(env, deviceId);
-    const std::string app_str = JStringToStd(env, appId);
 
     VerifiedClaims claims = VerifyKinoXToken(
         token_str,
         did_str,
-        app_str,
         static_cast<int64_t>(nowEpochSec),
         static_cast<int64_t>(lastVerifiedEpochSec),
         static_cast<int64_t>(elapsedMsSinceVerify),
         static_cast<int64_t>(recheckByEpochSec),
-        g_signature_trusted,
+        g_signature_checked && g_signature_trusted,
         pub_key);
 
     SecureZero(pub_key.modulus_be.data(), pub_key.modulus_be.size());
@@ -321,10 +368,12 @@ Java_com_phuc_kinox_license_NativeLicenseGuard_nativeVerifyRs256Token(
     g_status = claims.status;
     g_raw_mask = claims.raw_mask;
     g_effective_mask = (claims.status == kStatusActive) ? claims.effective_mask : 0u;
+    g_iat_epoch_sec = claims.iat_epoch_sec;
     g_exp_epoch_sec = claims.exp_epoch_sec;
     g_recheck_by_epoch_sec = claims.recheck_by_epoch_sec;
     g_last_verified_epoch_sec = static_cast<int64_t>(lastVerifiedEpochSec);
-    g_offline_remaining_sec = claims.offline_remaining_sec;
+    g_vip_remaining_sec = (claims.status == kStatusActive) ? claims.vip_remaining_sec : 0;
+    g_offline_remaining_sec = (claims.status == kStatusActive) ? claims.offline_remaining_sec : 0;
 
     return static_cast<jint>(g_status);
 }
@@ -355,9 +404,18 @@ Java_com_phuc_kinox_license_NativeLicenseGuard_nativeCheckVipFeatureAllowed(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_phuc_kinox_license_NativeLicenseGuard_nativeGetStatus(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_signature_checked || !g_signature_trusted) {
+        return static_cast<jint>(kStatusTampered);
+    }
+    return static_cast<jint>(g_status);
+}
+
+JNIEXPORT jint JNICALL
 Java_com_phuc_kinox_license_NativeLicenseGuard_nativeGetEffectiveMask(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_signature_trusted ? static_cast<jint>(g_effective_mask) : 0;
+    return (g_signature_checked && g_signature_trusted) ? static_cast<jint>(g_effective_mask) : 0;
 }
 
 JNIEXPORT jint JNICALL
@@ -373,9 +431,19 @@ Java_com_phuc_kinox_license_NativeLicenseGuard_nativeGetExpiryEpochSec(JNIEnv*, 
 }
 
 JNIEXPORT jlong JNICALL
+Java_com_phuc_kinox_license_NativeLicenseGuard_nativeGetVipRemainingSec(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return (g_signature_checked && g_signature_trusted && g_status == kStatusActive)
+               ? static_cast<jlong>(g_vip_remaining_sec)
+               : 0L;
+}
+
+JNIEXPORT jlong JNICALL
 Java_com_phuc_kinox_license_NativeLicenseGuard_nativeGetOfflineRemainingSec(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return static_cast<jlong>(g_offline_remaining_sec);
+    return (g_signature_checked && g_signature_trusted && g_status == kStatusActive)
+               ? static_cast<jlong>(g_offline_remaining_sec)
+               : 0L;
 }
 
 JNIEXPORT void JNICALL

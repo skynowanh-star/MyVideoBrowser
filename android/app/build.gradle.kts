@@ -7,16 +7,28 @@ android {
     compileSdk = 34
     ndkVersion = "27.2.12479018"
 
+    val expectedCertSha256 = (
+        (project.findProperty("kinoxExpectedCertSha256") as String?)
+            ?: System.getenv("KINOX_EXPECTED_CERT_SHA256")
+            ?: (project.findProperty("kinox.expectedCertSha256") as String?)
+            ?: ""
+    ).replace(":", "").replace(Regex("\\s+"), "").lowercase(java.util.Locale.ROOT)
+
+    require(Regex("^[0-9a-f]{64}$").matches(expectedCertSha256)) {
+        "Invalid kinox.expectedCertSha256 (must be 64 lowercase hex chars from apksigner; got len=${expectedCertSha256.length})"
+    }
+
     defaultConfig {
         applicationId = "com.phuc.kinox"
         minSdk = 26
         targetSdk = 34
-        versionCode = 431
-        versionName = "1.3.4"
+        versionCode = 432
+        versionName = "1.3.5"
 
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
+                arguments += "-DKINOX_EXPECTED_CERT_SHA256=$expectedCertSha256"
             }
         }
         ndk {

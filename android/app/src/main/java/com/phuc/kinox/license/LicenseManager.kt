@@ -2,10 +2,15 @@ package com.phuc.kinox.license
 
 import android.content.Context
 import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 enum class LicenseTier {
     FREE,
@@ -32,17 +37,20 @@ data class LicenseUiState(
     val rawMask: Int = 0,
     val expiresAtEpochSec: Long = 0L,
     val recheckByEpochSec: Long = 0L,
+    val serverTimeAnchorSec: Long = 0L,
+    val vipRemainingSec: Long = 0L,
     val offlineRemainingSec: Long = 0L,
     val deviceId: String = "",
     val maskedKey: String = "",
     val isBusy: Boolean = false,
     val statusMessage: String = "Đang dùng bản Free",
-    val signatureTrusted: Boolean = true
+    val signatureTrusted: Boolean = false
 ) {
     val isVip: Boolean
         get() = tier == LicenseTier.VIP &&
             status == LicenseStatus.ACTIVE &&
             signatureTrusted &&
+            vipRemainingSec > 0L &&
             (effectiveMask and LicenseConstants.KINOX_MASK) != 0
 
     fun hasFeature(bitMask: Int): Boolean {
@@ -56,14 +64,18 @@ interface LicenseStorage {
     fun getToken(): String?
     fun getKey(): String?
     fun getLastVerifiedEpochSec(): Long
+    fun getLastVerifiedWallEpochSec(): Long = getLastVerifiedEpochSec()
     fun getLastVerifiedElapsedMs(): Long
     fun getRecheckByEpochSec(): Long
+    fun getHighWaterEpochSec(): Long = 0L
+    fun updateHighWaterEpochSec(epochSec: Long) {}
     fun saveActivation(
         token: String,
         key: String,
         verifiedEpochSec: Long,
         verifiedElapsedMs: Long,
-        recheckByEpochSec: Long = 0L
+        recheckByEpochSec: Long = 0L,
+        verifiedWallEpochSec: Long = verifiedEpochSec
     )
     fun clear()
 }
@@ -74,22 +86,35 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
     override fun getToken(): String? = prefs.getString(KEY_TOKEN, null)
     override fun getKey(): String? = prefs.getString(KEY_LICENSE, null)
     override fun getLastVerifiedEpochSec(): Long = prefs.getLong(KEY_LAST_VERIFIED_EPOCH, 0L)
+    override fun getLastVerifiedWallEpochSec(): Long =
+        prefs.getLong(KEY_LAST_VERIFIED_WALL_EPOCH, getLastVerifiedEpochSec())
     override fun getLastVerifiedElapsedMs(): Long = prefs.getLong(KEY_LAST_VERIFIED_ELAPSED, 0L)
     override fun getRecheckByEpochSec(): Long = prefs.getLong(KEY_RECHECK_BY_EPOCH, 0L)
+    override fun getHighWaterEpochSec(): Long = prefs.getLong(KEY_HIGH_WATER_EPOCH, 0L)
+
+    override fun updateHighWaterEpochSec(epochSec: Long) {
+        if (epochSec > getHighWaterEpochSec()) {
+            prefs.edit().putLong(KEY_HIGH_WATER_EPOCH, epochSec).apply()
+        }
+    }
 
     override fun saveActivation(
         token: String,
         key: String,
         verifiedEpochSec: Long,
         verifiedElapsedMs: Long,
-        recheckByEpochSec: Long
+        recheckByEpochSec: Long,
+        verifiedWallEpochSec: Long
     ) {
+        val nextHighWater = maxOf(getHighWaterEpochSec(), verifiedEpochSec)
         prefs.edit()
             .putString(KEY_TOKEN, token)
             .putString(KEY_LICENSE, key)
             .putLong(KEY_LAST_VERIFIED_EPOCH, verifiedEpochSec)
+            .putLong(KEY_LAST_VERIFIED_WALL_EPOCH, verifiedWallEpochSec)
             .putLong(KEY_LAST_VERIFIED_ELAPSED, verifiedElapsedMs)
             .putLong(KEY_RECHECK_BY_EPOCH, recheckByEpochSec)
+            .putLong(KEY_HIGH_WATER_EPOCH, nextHighWater)
             .apply()
     }
 
@@ -98,6 +123,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
             .remove(KEY_TOKEN)
             .remove(KEY_LICENSE)
             .remove(KEY_LAST_VERIFIED_EPOCH)
+            .remove(KEY_LAST_VERIFIED_WALL_EPOCH)
             .remove(KEY_LAST_VERIFIED_ELAPSED)
             .remove(KEY_RECHECK_BY_EPOCH)
             .apply()
@@ -108,10 +134,18 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         private const val KEY_TOKEN = "rs256_token"
         private const val KEY_LICENSE = "license_key"
         private const val KEY_LAST_VERIFIED_EPOCH = "last_verified_epoch_sec"
+        private const val KEY_LAST_VERIFIED_WALL_EPOCH = "last_verified_wall_epoch_sec"
         private const val KEY_LAST_VERIFIED_ELAPSED = "last_verified_elapsed_ms"
         private const val KEY_RECHECK_BY_EPOCH = "recheck_by_epoch_sec"
+        private const val KEY_HIGH_WATER_EPOCH = "high_water_epoch_sec"
     }
 }
+
+private data class MonotonicClockSample(
+    val nowEpochSec: Long,
+    val lastVerifiedServerSec: Long,
+    val elapsedMsSinceVerify: Long
+)
 
 class LicenseManager(
     private val context: Context?,
@@ -132,7 +166,7 @@ class LicenseManager(
     fun initialize() {
         val trusted = verifier.verifyAppSignature(context, expectedCertSha256)
         if (!trusted) {
-            // Resigned / tampered APK: drop VIP gracefully without crashing
+            // Resigned / tampered / unpinned APK: fail-closed, drop VIP cleanly without crashing
             verifier.resetState()
             updateState(
                 _state.value.copy(
@@ -140,9 +174,10 @@ class LicenseManager(
                     status = LicenseStatus.TAMPERED_RESIGNED,
                     effectiveMask = 0,
                     rawMask = 0,
+                    vipRemainingSec = 0L,
                     offlineRemainingSec = 0L,
                     signatureTrusted = false,
-                    statusMessage = "Chữ ký ứng dụng không khớp — đã hạ về bản Free."
+                    statusMessage = "Chữ ký APK không hợp lệ — đã khóa VIP về bản Free."
                 )
             )
             return
@@ -151,6 +186,79 @@ class LicenseManager(
     }
 
     fun hasSavedKey(): Boolean = !storage.getKey().isNullOrBlank()
+
+    private fun sampleMonotonicClock(): MonotonicClockSample {
+        val anchorServerSec = storage.getLastVerifiedEpochSec()
+        val anchorWallSec = storage.getLastVerifiedWallEpochSec()
+        val anchorElapsedMs = storage.getLastVerifiedElapsedMs()
+        val highWaterSec = storage.getHighWaterEpochSec()
+        val nowWallSec = nowEpochSecProvider()
+        val nowElapsedMs = elapsedMsProvider()
+
+        if (anchorServerSec <= 0L) {
+            return MonotonicClockSample(
+                nowEpochSec = nowWallSec,
+                lastVerifiedServerSec = 0L,
+                elapsedMsSinceVerify = 0L
+            )
+        }
+
+        if (anchorElapsedMs > 0L && nowElapsedMs >= anchorElapsedMs) {
+            // Same boot: SystemClock.elapsedRealtime() is strictly monotonic
+            val monoElapsedMs = nowElapsedMs - anchorElapsedMs
+            val monoElapsedSec = monoElapsedMs / 1000L
+            if (anchorWallSec > 0L &&
+                nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < anchorWallSec
+            ) {
+                // Wall clock rolled backwards beyond tolerance -> force native anti-rollback reject
+                return MonotonicClockSample(
+                    nowEpochSec = anchorServerSec - LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC - 60L,
+                    lastVerifiedServerSec = anchorServerSec,
+                    elapsedMsSinceVerify = -1L
+                )
+            }
+            val wallDeltaSec = if (anchorWallSec > 0L) {
+                (nowWallSec - anchorWallSec).coerceAtLeast(0L)
+            } else {
+                (nowWallSec - anchorServerSec).coerceAtLeast(0L)
+            }
+            val effDeltaSec = maxOf(wallDeltaSec, monoElapsedSec)
+            storage.updateHighWaterEpochSec(anchorServerSec + effDeltaSec)
+            return MonotonicClockSample(
+                nowEpochSec = anchorServerSec + wallDeltaSec,
+                lastVerifiedServerSec = anchorServerSec,
+                elapsedMsSinceVerify = monoElapsedMs
+            )
+        }
+
+        // Rebooted (nowElapsedMs < anchorElapsedMs) or no elapsed anchor stored:
+        // Enforce wall-clock rollback guard against both anchorWallSec and persisted high-water mark.
+        val refWall = if (anchorWallSec > 0L) anchorWallSec else anchorServerSec
+        if (nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < refWall ||
+            (highWaterSec > 0L && anchorWallSec > 0L &&
+                nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < anchorWallSec)
+        ) {
+            return MonotonicClockSample(
+                nowEpochSec = anchorServerSec - LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC - 60L,
+                lastVerifiedServerSec = anchorServerSec,
+                elapsedMsSinceVerify = -1L
+            )
+        }
+        val wallDeltaSec = (nowWallSec - refWall).coerceAtLeast(0L)
+        val bootDeltaSec = (nowElapsedMs / 1000L).coerceAtLeast(0L)
+        val highWaterDeltaSec = if (highWaterSec > anchorServerSec) {
+            (highWaterSec - anchorServerSec) + bootDeltaSec
+        } else {
+            bootDeltaSec
+        }
+        val effDeltaSec = maxOf(wallDeltaSec, highWaterDeltaSec)
+        storage.updateHighWaterEpochSec(anchorServerSec + effDeltaSec)
+        return MonotonicClockSample(
+            nowEpochSec = anchorServerSec + effDeltaSec,
+            lastVerifiedServerSec = anchorServerSec,
+            elapsedMsSinceVerify = effDeltaSec * 1000L
+        )
+    }
 
     fun refreshOfflineState(): LicenseUiState {
         val deviceId = deviceIdProvider()
@@ -162,7 +270,7 @@ class LicenseManager(
                     status = LicenseStatus.TAMPERED_RESIGNED,
                     deviceId = deviceId,
                     signatureTrusted = false,
-                    statusMessage = "Chữ ký ứng dụng không khớp — đã hạ về bản Free."
+                    statusMessage = "Chữ ký APK không hợp lệ — đã khóa VIP về bản Free."
                 )
             )
         }
@@ -182,28 +290,65 @@ class LicenseManager(
             )
         }
 
-        val nowSec = nowEpochSecProvider()
-        val lastVerifiedSec = storage.getLastVerifiedEpochSec()
-        val lastElapsedMs = storage.getLastVerifiedElapsedMs()
+        val clock = sampleMonotonicClock()
         val recheckBySec = storage.getRecheckByEpochSec()
-        val nowElapsedMs = elapsedMsProvider()
-        val elapsedSinceVerify = if (lastElapsedMs > 0L && nowElapsedMs >= lastElapsedMs) {
-            nowElapsedMs - lastElapsedMs
-        } else {
-            0L
-        }
 
         val res = verifier.verifyRs256Token(
             jwtToken = token,
             deviceId = deviceId,
             appId = LicenseConstants.APP_ID,
-            nowEpochSec = nowSec,
-            lastVerifiedEpochSec = lastVerifiedSec,
-            elapsedMsSinceVerify = elapsedSinceVerify,
+            nowEpochSec = clock.nowEpochSec,
+            lastVerifiedEpochSec = clock.lastVerifiedServerSec,
+            elapsedMsSinceVerify = clock.elapsedMsSinceVerify,
             recheckByEpochSec = recheckBySec
         )
 
-        return applyVerifyResult(res, deviceId, savedKey, recheckBySec)
+        return applyVerifyResult(res, deviceId, savedKey, recheckBySec, clock.lastVerifiedServerSec)
+    }
+
+    /**
+     * 60-second monotonic tick: queries native guard using server_time + elapsedRealtime
+     * and updates UI VIP remaining time (auto-downgrading immediately on expiry / offline > 3d / rollback).
+     */
+    fun tickRemaining(): LicenseUiState {
+        val cur = _state.value
+        if (!verifier.isSignatureTrusted()) {
+            return refreshOfflineState()
+        }
+        if (storage.getToken().isNullOrBlank()) {
+            return cur
+        }
+        val clock = sampleMonotonicClock()
+        val live = verifier.evaluateLiveStatus(clock.nowEpochSec, clock.elapsedMsSinceVerify)
+        if (live.isVipActive) {
+            return updateState(
+                cur.copy(
+                    tier = LicenseTier.VIP,
+                    status = LicenseStatus.ACTIVE,
+                    effectiveMask = live.effectiveMask,
+                    vipRemainingSec = live.vipRemainingSec,
+                    offlineRemainingSec = live.offlineRemainingSec,
+                    serverTimeAnchorSec = clock.lastVerifiedServerSec,
+                    signatureTrusted = true,
+                    statusMessage = "VIP KinoX còn ${formatVipRemaining(live.vipRemainingSec)}"
+                )
+            )
+        }
+        return refreshOfflineState()
+    }
+
+    /**
+     * Starts the 60-second UI/license remaining ticker on the given scope.
+     */
+    fun startVipTicker(
+        scope: CoroutineScope,
+        intervalMs: Long = LicenseConstants.VIP_TICKER_INTERVAL_MS
+    ): Job = scope.launch {
+        tickRemaining()
+        while (isActive) {
+            delay(intervalMs)
+            tickRemaining()
+        }
     }
 
     suspend fun activateKey(rawKey: String): LicenseUiState {
@@ -219,6 +364,8 @@ class LicenseManager(
                     tier = LicenseTier.FREE,
                     status = LicenseStatus.TAMPERED_RESIGNED,
                     effectiveMask = 0,
+                    vipRemainingSec = 0L,
+                    offlineRemainingSec = 0L,
                     signatureTrusted = false,
                     statusMessage = "Chữ ký APK không hợp lệ — không thể kích hoạt VIP."
                 )
@@ -243,13 +390,13 @@ class LicenseManager(
         val apiResult = apiClient.verify(savedKey, deviceId)
         return when (apiResult) {
             is LicenseApiResult.NetworkError -> {
-                // Keep offline grace if still within 3-day ceiling; downgrade smoothly if exceeded
+                // Keep offline grace if still within 3-day monotonic ceiling; downgrade smoothly if exceeded
                 val offlineState = refreshOfflineState()
                 updateState(
                     offlineState.copy(
                         isBusy = false,
                         statusMessage = if (offlineState.isVip) {
-                            "Offline — vẫn dùng VIP (còn ${formatOfflineRemaining(offlineState.offlineRemainingSec)})"
+                            "Offline • VIP còn ${formatVipRemaining(offlineState.vipRemainingSec)} (offline ${formatOfflineRemaining(offlineState.offlineRemainingSec)})"
                         } else {
                             offlineState.statusMessage
                         }
@@ -274,17 +421,22 @@ class LicenseManager(
         )
     }
 
+    /** Direct native check (UI/Kotlin never unlocks VIP without native approval). */
+    fun isVipActiveNow(): Boolean {
+        if (!verifier.isSignatureTrusted()) return false
+        val clock = sampleMonotonicClock()
+        val active = verifier.isVipActive(clock.nowEpochSec, clock.elapsedMsSinceVerify)
+        if (!active && _state.value.isVip) {
+            refreshOfflineState()
+        }
+        return active
+    }
+
+    /** Native mask gate check: Kotlin NEVER grants feature access without native approval. */
     fun hasFeature(bitMask: Int): Boolean {
         if (!verifier.isSignatureTrusted()) return false
-        val nowSec = nowEpochSecProvider()
-        val lastElapsedMs = storage.getLastVerifiedElapsedMs()
-        val nowElapsedMs = elapsedMsProvider()
-        val elapsedSince = if (lastElapsedMs > 0L && nowElapsedMs >= lastElapsedMs) {
-            nowElapsedMs - lastElapsedMs
-        } else {
-            0L
-        }
-        val allowed = verifier.checkVipFeatureAllowed(bitMask, nowSec, elapsedSince)
+        val clock = sampleMonotonicClock()
+        val allowed = verifier.checkVipFeatureAllowed(bitMask, clock.nowEpochSec, clock.elapsedMsSinceVerify)
         if (!allowed && _state.value.isVip) {
             // Gracefully sync UI state & downgrade to Free if expired or offline ceiling just passed
             refreshOfflineState()
@@ -304,23 +456,32 @@ class LicenseManager(
     ): LicenseUiState {
         return when (apiResult) {
             is LicenseApiResult.Success -> {
-                val nowSec = nowEpochSecProvider()
+                val nowWallSec = nowEpochSecProvider()
+                val anchorServerSec = apiResult.serverTimeEpochSec ?: nowWallSec
                 val nowElapsedMs = elapsedMsProvider()
-                val recheckBy = apiResult.recheckByEpochSec ?: (nowSec + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+                val recheckBy = apiResult.recheckByEpochSec
+                    ?: (anchorServerSec + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
                 val verifyRes = verifier.verifyRs256Token(
                     jwtToken = apiResult.rs256Token,
                     deviceId = deviceId,
                     appId = LicenseConstants.APP_ID,
-                    nowEpochSec = nowSec,
-                    lastVerifiedEpochSec = nowSec,
+                    nowEpochSec = anchorServerSec,
+                    lastVerifiedEpochSec = anchorServerSec,
                     elapsedMsSinceVerify = 0L,
                     recheckByEpochSec = recheckBy
                 )
                 if (verifyRes.status == LicenseConstants.NATIVE_STATUS_ACTIVE) {
-                    storage.saveActivation(apiResult.rs256Token, key, nowSec, nowElapsedMs, recheckBy)
+                    storage.saveActivation(
+                        token = apiResult.rs256Token,
+                        key = key,
+                        verifiedEpochSec = anchorServerSec,
+                        verifiedElapsedMs = nowElapsedMs,
+                        recheckByEpochSec = recheckBy,
+                        verifiedWallEpochSec = nowWallSec
+                    )
                 }
                 // If WRONG_APP or invalid signature, never save key/token
-                applyVerifyResult(verifyRes, deviceId, key, recheckBy)
+                applyVerifyResult(verifyRes, deviceId, key, recheckBy, anchorServerSec)
             }
             is LicenseApiResult.WrongApp -> {
                 updateState(
@@ -346,6 +507,8 @@ class LicenseManager(
                     _state.value.copy(
                         tier = if (mustDrop) LicenseTier.FREE else _state.value.tier,
                         effectiveMask = if (mustDrop) 0 else _state.value.effectiveMask,
+                        vipRemainingSec = if (mustDrop) 0L else _state.value.vipRemainingSec,
+                        offlineRemainingSec = if (mustDrop) 0L else _state.value.offlineRemainingSec,
                         isBusy = false,
                         status = mappedStatus,
                         statusMessage = apiResult.message
@@ -368,7 +531,8 @@ class LicenseManager(
         res: NativeVerifyResult,
         deviceId: String,
         key: String,
-        recheckBySec: Long
+        recheckBySec: Long,
+        serverAnchorSec: Long
     ): LicenseUiState {
         val masked = maskKey(key)
         val next = when (res.status) {
@@ -379,11 +543,13 @@ class LicenseManager(
                 rawMask = res.rawMask,
                 expiresAtEpochSec = res.expiryEpochSec,
                 recheckByEpochSec = recheckBySec,
+                serverTimeAnchorSec = serverAnchorSec,
+                vipRemainingSec = res.vipRemainingSec,
                 offlineRemainingSec = res.offlineRemainingSec,
                 deviceId = deviceId,
                 maskedKey = masked,
                 isBusy = false,
-                statusMessage = "VIP KinoX đang hoạt động (mask=${res.effectiveMask})",
+                statusMessage = "VIP KinoX còn ${formatVipRemaining(res.vipRemainingSec)}",
                 signatureTrusted = true
             )
             LicenseConstants.NATIVE_STATUS_EXPIRED -> LicenseUiState(
@@ -393,6 +559,8 @@ class LicenseManager(
                 rawMask = res.rawMask,
                 expiresAtEpochSec = res.expiryEpochSec,
                 recheckByEpochSec = recheckBySec,
+                serverTimeAnchorSec = serverAnchorSec,
+                vipRemainingSec = 0L,
                 offlineRemainingSec = 0L,
                 deviceId = deviceId,
                 maskedKey = masked,
@@ -407,11 +575,13 @@ class LicenseManager(
                 rawMask = res.rawMask,
                 expiresAtEpochSec = res.expiryEpochSec,
                 recheckByEpochSec = recheckBySec,
+                serverTimeAnchorSec = serverAnchorSec,
+                vipRemainingSec = 0L,
                 offlineRemainingSec = 0L,
                 deviceId = deviceId,
                 maskedKey = masked,
                 isBusy = false,
-                statusMessage = "Quá trần offline 3 ngày — đã hạ về Free. Có mạng sẽ tự khôi phục VIP.",
+                statusMessage = "Quá trần offline 3 ngày hoặc lệch giờ — đã hạ về Free. Có mạng sẽ tự khôi phục VIP.",
                 signatureTrusted = true
             )
             LicenseConstants.NATIVE_STATUS_WRONG_APP -> LicenseUiState(
@@ -442,7 +612,7 @@ class LicenseManager(
                 deviceId = deviceId,
                 maskedKey = "",
                 isBusy = false,
-                statusMessage = "Phát hiện chữ ký APK bị thay đổi — đã hạ về bản Free.",
+                statusMessage = "Chữ ký APK không hợp lệ — đã khóa VIP về bản Free.",
                 signatureTrusted = false
             )
             LicenseConstants.NATIVE_STATUS_LOCKED -> LicenseUiState(
@@ -462,7 +632,7 @@ class LicenseManager(
                 deviceId = deviceId,
                 maskedKey = "",
                 isBusy = false,
-                statusMessage = "Chữ ký RS256 không hợp lệ — đang dùng bản Free.",
+                statusMessage = "Token RS256 không hợp lệ — đang dùng bản Free.",
                 signatureTrusted = true
             )
         }
@@ -511,12 +681,32 @@ class LicenseManager(
             return "${clean.take(4)}••••${clean.takeLast(4)}"
         }
 
+        fun formatVipRemaining(seconds: Long): String {
+            if (seconds <= 0L) return "0m"
+            val totalMins = seconds / 60L
+            if (totalMins <= 0L) return "<1m"
+            val days = totalMins / (24L * 60L)
+            val remHours = (totalMins % (24L * 60L)) / 60L
+            val remMins = totalMins % 60L
+            return when {
+                days > 0L -> "${days}d ${remHours}h ${remMins}m"
+                remHours > 0L -> "${remHours}h ${remMins}m"
+                else -> "${remMins}m"
+            }
+        }
+
         fun formatOfflineRemaining(seconds: Long): String {
             if (seconds <= 0L) return "0h"
-            val hours = seconds / 3600L
+            val totalMins = seconds / 60L
+            val hours = totalMins / 60L
             val days = hours / 24L
             val remHours = hours % 24L
-            return if (days > 0) "${days}d ${remHours}h" else "${remHours}h"
+            val remMins = totalMins % 60L
+            return when {
+                days > 0L -> "${days}d ${remHours}h"
+                hours > 0L -> "${hours}h ${remMins}m"
+                else -> "${remMins.coerceAtLeast(1L)}m"
+            }
         }
     }
 }

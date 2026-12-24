@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -42,10 +43,28 @@ constexpr uint8_t kPubKeyDerEncoded[] = {
     0x8f, 0xcb, 0x2d, 0x0e, 0x6c, 0x4c
 };
 
-// Pinned KinoX fixed test/release signing cert SHA-256 (uppercase hex, 64 chars) XOR-encoded.
-// v1.3.4: persistent kinox-test keystore via GitHub Secrets; VIP locks if APK re-signed with another key.
-constexpr uint8_t kReleaseCertSeed = 0x85u;
-constexpr uint8_t kReleaseCertSha256Encoded[] = { 0xc6u, 0xb0u, 0xc1u, 0xb6u, 0xc1u, 0xbcu, 0xc1u, 0xbdu, 0xb0u, 0xb7u, 0xb7u, 0xc3u, 0xb0u, 0xb2u, 0xc6u, 0xb5u, 0xc1u, 0xbcu, 0xc1u, 0xb5u, 0xc3u, 0xb7u, 0xc7u, 0xc1u, 0xc3u, 0xbcu, 0xbdu, 0xb6u, 0xb4u, 0xb0u, 0xb3u, 0xb3u, 0xb0u, 0xb2u, 0xc0u, 0xc7u, 0xb6u, 0xb6u, 0xb1u, 0xb7u, 0xc1u, 0xb1u, 0xb2u, 0xc6u, 0xc6u, 0xc6u, 0xc6u, 0xc6u, 0xc4u, 0xb2u, 0xbcu, 0xb6u, 0xc6u, 0xc1u, 0xc0u, 0xb1u, 0xb1u, 0xbdu, 0xc4u, 0xbcu, 0xb1u, 0xc1u, 0xb1u, 0xc0u };
-constexpr size_t kReleaseCertSha256Len = 64u;
+// Expected APK signing certificate SHA-256 (lowercase hex, 64 chars, no colons/spaces).
+// MUST be injected at build time from CI/Gradle -> CMake (-DKINOX_EXPECTED_CERT_SHA256=...).
+// Never hardcoded here; missing/empty/malformed value fails closed in native cert guard.
+#ifndef KINOX_EXPECTED_CERT_SHA256
+#define KINOX_EXPECTED_CERT_SHA256 ""
+#endif
+
+constexpr uint8_t kExpectedCertSeed = 0x85u;
+
+template <size_t N>
+constexpr std::array<uint8_t, (N > 1 ? N - 1 : 1)> ObfuscateCertHex(
+    const char (&lit)[N], uint8_t seed) {
+    std::array<uint8_t, (N > 1 ? N - 1 : 1)> out{};
+    for (size_t i = 0; i + 1 < N; ++i) {
+        uint8_t key_byte = static_cast<uint8_t>((seed + i * 31u) ^ 0xA5u);
+        out[i] = static_cast<uint8_t>(static_cast<uint8_t>(lit[i]) ^ key_byte);
+    }
+    return out;
+}
+
+constexpr auto kExpectedCertSha256Encoded =
+    ObfuscateCertHex(KINOX_EXPECTED_CERT_SHA256, kExpectedCertSeed);
+constexpr size_t kExpectedCertSha256Len = sizeof(KINOX_EXPECTED_CERT_SHA256) - 1u;
 
 }  // namespace kinox_obf

@@ -38,6 +38,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.phuc.kinox.license.KinoXFeature
 import com.phuc.kinox.license.KinoXVipGate
 import com.phuc.kinox.license.LicenseManager
+import com.phuc.kinox.license.LicenseStatus
 import com.phuc.kinox.license.VipLicenseSheet
 import kotlinx.coroutines.*
 import com.google.gson.Gson
@@ -146,7 +147,51 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var licenseManager: LicenseManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var homeVipBadge: TextView? = null
+    private var vipTickerJob: Job? = null
+    private var vipStateCollectorJob: Job? = null
     @Volatile private var lastOnlineReverifyMs = 0L
+
+    private fun updateHomeVipBadge() {
+        val badge = homeVipBadge ?: return
+        if (!::licenseManager.isInitialized) return
+        val st = licenseManager.state.value
+        val isVip = st.isVip && licenseManager.isVipActiveNow()
+        val (text, fg, bg) = when {
+            isVip -> Triple(
+                "★ VIP • còn ${LicenseManager.formatVipRemaining(st.vipRemainingSec)}",
+                Color.parseColor("#10B981"),
+                Color.argb(42, 16, 185, 129)
+            )
+            st.status == LicenseStatus.TAMPERED_RESIGNED -> Triple(
+                "⚠ Chữ ký APK không hợp lệ • Bản Free",
+                Color.parseColor("#EF4444"),
+                Color.argb(42, 239, 68, 68)
+            )
+            st.status == LicenseStatus.OFFLINE_GRACE_EXCEEDED -> Triple(
+                "Bản Free • Quá hạn offline 3 ngày",
+                Color.parseColor("#F59E0B"),
+                Color.argb(42, 245, 158, 11)
+            )
+            st.status == LicenseStatus.EXPIRED -> Triple(
+                "Bản Free • VIP đã hết hạn",
+                Color.parseColor("#F59E0B"),
+                Color.argb(42, 245, 158, 11)
+            )
+            else -> Triple(
+                "★ Bản Free • Kích hoạt VIP",
+                Color.parseColor("#F59E0B"),
+                Color.argb(38, 245, 158, 11)
+            )
+        }
+        badge.text = text
+        badge.setTextColor(fg)
+        badge.background = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(bg)
+            setStroke(1, Color.argb(95, Color.red(fg), Color.green(fg), Color.blue(fg)))
+        }
+    }
 
     private fun effectiveGlassTransparency(): Int =
         KinoXVipGate.effectiveGlassTransparency(
@@ -170,6 +215,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyEffectiveVipState() {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
+            runCatching { updateHomeVipBadge() }
             runCatching { applyGlassTransparency() }
             runCatching { glassBackdrops.forEach { it.transparency = effectiveGlassTransparency() / 100f } }
             runCatching { BypassManager.apply() }
@@ -892,9 +938,11 @@ class MainActivity : AppCompatActivity() {
             col.addView(r)
         }
         // Thứ tự đúng iOS: KinoX VIP / Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
-        val vipNow = licenseManager.state.value.isVip
+        val licMenuState = licenseManager.tickRemaining()
+        val vipNow = licMenuState.isVip && licenseManager.isVipActiveNow()
         row(R.drawable.ic_menu_shield, "KinoX VIP",
-            if (vipNow) "VIP đang hoạt động" else "Bản Free — chạm để nhập mã VIP", vipNow) {
+            if (vipNow) "VIP đang hoạt động • Còn ${LicenseManager.formatVipRemaining(licMenuState.vipRemainingSec)}"
+            else licMenuState.statusMessage, vipNow) {
             openVipSheet()
         }
         row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
@@ -1402,7 +1450,20 @@ class MainActivity : AppCompatActivity() {
         })
         header.addView(label("Trình duyệt thông minh", 14f, Theme.sub(this)).apply {
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(22) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(10) }
+        })
+        homeVipBadge = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            isClickable = true
+            setOnClickListener { openVipSheet() }
+        }
+        updateHomeVipBadge()
+        header.addView(homeVipBadge, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(16)
         })
         val fakeSearch = FrameLayout(this).apply {
             isClickable = true; contentDescription = "Tìm kiếm hoặc nhập URL"
@@ -2835,7 +2896,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
         col.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER })
 
-        val licState = licenseManager.state.value
+        val licState = licenseManager.tickRemaining()
+        val isVipSettings = licState.isVip && licenseManager.isVipActiveNow()
         val vipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -2843,9 +2905,13 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
         val vipTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         vipTexts.addView(label(
-            if (licState.isVip) "★  KinoX VIP đang hoạt động" else "★  KinoX VIP (Bản Free)",
-            15f, if (licState.isVip) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"), true))
-        vipTexts.addView(label(licState.statusMessage, 12f, Theme.sub(this)))
+            if (isVipSettings) "★  KinoX VIP • Còn ${LicenseManager.formatVipRemaining(licState.vipRemainingSec)}"
+            else "★  KinoX VIP (Bản Free)",
+            15f, if (isVipSettings) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"), true))
+        vipTexts.addView(label(
+            if (isVipSettings) "Offline còn: ${LicenseManager.formatOfflineRemaining(licState.offlineRemainingSec)} • Chạm để xem chi tiết"
+            else licState.statusMessage,
+            12f, Theme.sub(this)))
         vipRow.addView(vipTexts, LinearLayout.LayoutParams(0, -2, 1f))
         vipRow.addView(label("›", 18f, Theme.sub(this)))
         col.addView(card("BẢN QUYỀN KINOX VIP", vipRow))
@@ -2979,6 +3045,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         super.onStop(); stoppedAt = System.currentTimeMillis()
         scrollStopRunnable?.let { handler.removeCallbacks(it) }
         antiAdblockRunnable?.let { handler.removeCallbacks(it) }
+        vipTickerJob?.cancel(); vipTickerJob = null
+        vipStateCollectorJob?.cancel(); vipStateCollectorJob = null
         networkCallback?.let { cb ->
             runCatching {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -2998,6 +3066,15 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         if (::licenseManager.isInitialized) {
             licenseManager.refreshOfflineState()
             applyEffectiveVipState()
+            // 60-second monotonic VIP remaining ticker (server time + elapsedRealtime)
+            vipTickerJob?.cancel()
+            vipTickerJob = licenseManager.startVipTicker(lifecycleScope)
+            vipStateCollectorJob?.cancel()
+            vipStateCollectorJob = lifecycleScope.launch {
+                licenseManager.state.collect {
+                    updateHomeVipBadge()
+                }
+            }
             // Tự động khôi phục VIP ngay khi có mạng trở lại
             runCatching {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

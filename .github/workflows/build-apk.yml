@@ -26,17 +26,36 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Install Android NDK 27 & CMake 3.22.1
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1"
-      - name: Run native C++ RS256 matrix test
+      - name: Load single-source expected cert SHA-256
+        run: |
+          EXPECTED_CERT=$(grep -E '^kinox\.expectedCertSha256=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]:' | tr 'A-F' 'a-f')
+          if [[ ! "$EXPECTED_CERT" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid kinox.expectedCertSha256 in android/gradle.properties"
+            exit 1
+          fi
+          echo "KINOX_EXPECTED_CERT_SHA256=$EXPECTED_CERT" >> "$GITHUB_ENV"
+          echo "Expected cert SHA-256 (gradle.properties): $EXPECTED_CERT"
+      - name: Run native C++ RS256, cert guard & 3-app combo matrix test
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra \
+            -DKINOX_EXPECTED_CERT_SHA256="\"$KINOX_EXPECTED_CERT_SHA256\"" \
             android/app/src/main/cpp/rs256_core.cpp \
             android/app/src/test/cpp/rs256_native_test.cpp \
             -lcrypto -o /tmp/kinox_rs256_native_test
           /tmp/kinox_rs256_native_test
-      - name: Decode KinoX test keystore
+      - name: Decode KinoX test keystore & verify cert matches single source
         env:
           KINOX_KEYSTORE_BASE64: ${{ secrets.KINOX_KEYSTORE_BASE64 }}
-        run: printf '%s' "$KINOX_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/kinox-test.jks"
+          KINOX_KEYSTORE_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
+        run: |
+          printf '%s' "$KINOX_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/kinox-test.jks"
+          KS_PASS=$(printf '%s' "$KINOX_KEYSTORE_PASSWORD" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          KS_CERT=$(keytool -list -v -keystore "$RUNNER_TEMP/kinox-test.jks" -storepass "$KS_PASS" -alias kinox-test | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':[:space:]' | tr 'A-F' 'a-f')
+          echo "Keystore cert SHA-256 (lowercase hex): $KS_CERT"
+          if [ "$KS_CERT" != "$KINOX_EXPECTED_CERT_SHA256" ]; then
+            echo "::error::Keystore cert SHA-256 ($KS_CERT) does not match gradle.properties ($KINOX_EXPECTED_CERT_SHA256)"
+            exit 1
+          fi
       - name: Run unit tests & build Debug + Release R8 APKs
         env:
           KINOX_KEYSTORE_PATH: ${{ runner.temp }}/kinox-test.jks
@@ -46,15 +65,34 @@ jobs:
         working-directory: android
         run: |
           gradle wrapper --gradle-version 8.7
-          ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease -PkinoxExpectedCertSha256="$KINOX_EXPECTED_CERT_SHA256" --stacktrace
       - name: Remove KinoX test keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/kinox-test.jks"
-      - name: Stage acceptance APKs
+      - name: Stage acceptance APKs & verify with apksigner + anti-leak check
         run: |
           mkdir -p dist-apks
           cp android/app/build/outputs/apk/debug/app-debug.apk dist-apks/KinoX-Android-step4-debug.apk
           cp android/app/build/outputs/apk/release/app-release.apk dist-apks/KinoX-Android-step4-release-r8.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          for apk in dist-apks/KinoX-Android-step4-debug.apk dist-apks/KinoX-Android-step4-release-r8.apk; do
+            echo "=== apksigner verify: $apk ==="
+            OUT=$("$APKSIGNER" verify --verbose --print-certs "$apk")
+            echo "$OUT"
+            ACTUAL=$(echo "$OUT" | grep -m1 'Signer #1 certificate SHA-256 digest:' | awk '{print $NF}' | tr 'A-F' 'a-f')
+            if [ "$ACTUAL" != "$KINOX_EXPECTED_CERT_SHA256" ]; then
+              echo "::error::APK cert SHA-256 ($ACTUAL) != expected ($KINOX_EXPECTED_CERT_SHA256) for $apk"
+              exit 1
+            fi
+            echo "MATCH OK: $ACTUAL == $KINOX_EXPECTED_CERT_SHA256"
+          done
+          # Anti-crack binary check: ensure no PEM/private key/plaintext cert hash in release native .so
+          unzip -p dist-apks/KinoX-Android-step4-release-r8.apk lib/arm64-v8a/libkinox_license.so > /tmp/libkinox_license.so
+          if strings /tmp/libkinox_license.so | grep -qiE "BEGIN PUBLIC KEY|PRIVATE KEY|$KINOX_EXPECTED_CERT_SHA256"; then
+            echo "::error::Plaintext key or cert hash leaked in libkinox_license.so!"
+            exit 1
+          fi
+          rm -f /tmp/libkinox_license.so
           sha256sum dist-apks/*.apk > dist-apks/SHA256SUMS.txt
           cat dist-apks/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4

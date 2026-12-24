@@ -1630,6 +1630,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
         @JavascriptInterface fun blobDetected() { blobOnlySource = true }
+        @JavascriptInterface fun noVideoDetected() {
+            // Scan xác nhận không còn video hợp lệ (vd rời /watch về feed):
+            // ẩn nút, trừ khi đã bắt được stream thật (player iframe web phim).
+            runOnUiThread {
+                if (detectedVideos.isEmpty() && !theater && customView == null)
+                    floatingBtn.visibility = View.GONE
+            }
+        }
         @JavascriptInterface fun videoCandidates(json: String) {
             try {
                 val arr = JsonParser.parseString(json).asJsonArray
@@ -1666,7 +1674,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    private val bridgeJs = """(function(){if(window.__kinox)return;window.__kinox=1;
+    private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxScan)window.__kinoxScan();return;}window.__kinox=1;
         try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
         Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
         document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(e){}
@@ -1675,12 +1683,22 @@ class MainActivity : AppCompatActivity() {
           for(var i=0;i<AD.length;i++)if(s.indexOf(AD[i])>=0)return true;
           return /(^|[^a-z0-9])(bet|88|club)([^a-z0-9]|$)/.test(s);}
         function srcOf(v){return v.currentSrc||v.src||'';}
+        var IS_YT=/(^|\.)youtube\.com$/i.test(location.hostname);
         function isAdBanner(v,total){
           var r=v.getBoundingClientRect();
-          if(v.loop&&v.muted)return true;
           if(r.width<220||r.height<130)return true;
           if(r.height>0&&r.width/r.height>3.2)return true;
-          if(adUrl(srcOf(v)))return true;
+          var src=srcOf(v);
+          // YouTube blob/MSE: video chính đang phát là hợp lệ kể cả
+          // loop/muted/clip ngắn (Shorts), trừ khi player đang chạy quảng cáo.
+          if(IS_YT&&!v.paused&&(v.currentTime>0||v.readyState>=2)){
+            try{if(v.closest&&v.closest('.ad-showing'))return true;}catch(e){}
+            return false;
+          }
+          if(v.loop&&v.muted)return true;
+          // src rỗng lúc MSE chưa gắn không phải quảng cáo nếu đã có frame.
+          if(src&&adUrl(src))return true;
+          if(!src&&v.paused&&v.readyState<2)return true;
           if(v.duration>0&&v.duration<30){
             var userClip=(total===1&&r.width>=320&&!v.muted&&window.__kinoxLastPlayedVideo===v);
             if(!userClip)return true;
@@ -1720,7 +1738,7 @@ class MainActivity : AppCompatActivity() {
             KinoXBridge.streamDetectedCtx(String(u),score,location.href,location.origin);}catch(e){}}
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
-            if(v&&v.tagName==='VIDEO')report(srcOf(v),90);},true);});
+            if(v&&v.tagName==='VIDEO'){report(srcOf(v),90);setTimeout(scan,300);}},true);});
         try{
           var desc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
           if(desc&&desc.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{
@@ -1746,12 +1764,25 @@ class MainActivity : AppCompatActivity() {
             if(cands.length)KinoXBridge.videoCandidates(JSON.stringify(cands));
             var best=null,bs=-1e9;
             valid.forEach(function(v){var sc=scoreVideo(v);if(sc>bs){bs=sc;best=v;}});
-            if(best){window.__activeVideo=best;window.__kinoxBestVideo=best;
+            if(best){window.__activeVideo=best;window.__kinoxBestVideo=best;window.__kinoxEmptyScans=0;
               try{KinoXBridge.videoDetected(best.currentTime||0,best.duration||0);}catch(e){}}
+            else{window.__kinoxEmptyScans=(window.__kinoxEmptyScans||0)+1;
+              if(window.__kinoxEmptyScans>=2){try{KinoXBridge.noVideoDetected();}catch(e){}}}
             performance.getEntriesByType('resource').forEach(function(r){
               report(r.name,String(r.name).indexOf('.m3u8')>=0?90:30);});
           }catch(e){}
         }
+        window.__kinoxScan=scan;
+        var spaTimer=null;
+        function scanSoon(){if(spaTimer)clearTimeout(spaTimer);
+          spaTimer=setTimeout(function(){spaTimer=null;scan();setTimeout(scan,1000);},300);}
+        ['yt-navigate-finish','yt-page-data-updated','popstate','hashchange'].forEach(function(ev){
+          window.addEventListener(ev,scanSoon,{passive:true});});
+        try{
+          var hp=history.pushState,hr=history.replaceState;
+          history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
+          history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
+        }catch(e){}
         scan();setInterval(scan,1500);})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
@@ -1975,6 +2006,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             syncAddressChrome(); saveSession()
+        }
+        override fun onUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+            super.onUpdateVisitedHistory(view, url, isReload)
+            // SPA (YouTube) đổi trang không qua onPageFinished: inject lại
+            // bridgeJs, guard trong JS biến lần inject này thành re-scan.
+            if (view === webView) view?.evaluateJavascript(bridgeJs, null)
+        }
+        override fun onPageCommitVisible(view: WebView?, url: String?) {
+            super.onPageCommitVisible(view, url)
+            if (view === webView) view?.evaluateJavascript(bridgeJs, null)
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame != true) return

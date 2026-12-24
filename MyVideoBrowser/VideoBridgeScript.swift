@@ -1043,7 +1043,11 @@ enum VideoBridgeScript {
       function isValid(el) {
         const r = el.getBoundingClientRect();
         if (r.width < 220 || r.height < 140) return false;
-        if (visibleRatio(r) < 0.35) return false;
+        // YouTube/social watch pages: masthead/overlay che một phần
+        // khung nên nới visibleRatio, vẫn giữ ngưỡng kích thước.
+        if (visibleRatio(r) < (SOCIAL ? 0.2 : 0.35)) return false;
+        if (el.tagName === 'VIDEO' && el.readyState < 1 && el.paused &&
+            !(el.currentSrc || el.src)) return false;
         const src = (el.currentSrc || el.src || '').toLowerCase();
         const meta = (el.id + ' ' + (el.className || '')).toLowerCase();
         if (AD_REGEX.test(src) || AD_REGEX.test(meta)) return false;
@@ -1079,8 +1083,16 @@ enum VideoBridgeScript {
         }
       }
       function ensureHost() {
-        if (host) return;
+        if (host) {
+          // YouTube SPA re-render có thể gỡ node host khỏi DOM:
+          // tự gắn lại thay vì mất pill vĩnh viễn.
+          if (!host.isConnected) {
+            try { document.documentElement.appendChild(host); } catch(e) {}
+          }
+          return;
+        }
         host = document.createElement('div');
+        host.setAttribute('data-kinox-pill-host', '1');
         host.style.cssText = 'position:absolute;z-index:2147483646;pointer-events:auto;display:none;';
         const shadow = host.attachShadow({ mode: 'open' });
         const pill = document.createElement('div');
@@ -1104,37 +1116,71 @@ enum VideoBridgeScript {
         shadow.appendChild(pill);
         document.documentElement.appendChild(host);
       }
+      function collectTargets(includeShadow) {
+        const out = [];
+        const seen = new Set();
+        function walk(root, depth) {
+          if (!root || depth > 4 || out.length > 60) return;
+          try {
+            root.querySelectorAll('video, iframe').forEach(el => {
+              if (!seen.has(el)) { seen.add(el); out.push(el); }
+            });
+            // Quét shadowRoot tốn kém trên DOM lớn (YouTube): chỉ khi
+            // light DOM không có video hợp lệ mới đào shadow.
+            if (includeShadow) root.querySelectorAll('*').forEach(el => {
+              if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+            });
+          } catch(e) {}
+        }
+        walk(document, 0);
+        return out;
+      }
+      function placePill(r, tallVertical) {
+        // Video cuộn khỏi màn hình thì ẩn, không bám dai.
+        if (visibleRatio(r) < 0.15) { host.style.display = 'none'; return; }
+        host.style.display = 'block';
+        const pillW = host.offsetWidth || 148;
+        const pillH = host.offsetHeight || 40;
+        const absTop = tallVertical
+          ? r.bottom + window.scrollY - 46
+          : r.bottom + window.scrollY + 6;
+        const absLeft = Math.max(8, Math.min(
+          window.innerWidth + window.scrollX - pillW - 8,
+          r.right + window.scrollX - pillW - (tallVertical ? 8 : 0)));
+        host.style.position = 'absolute';
+        host.style.top = absTop + 'px';
+        host.style.left = absLeft + 'px';
+        // Neo absolute bị clip/dưới fold (YouTube container overflow):
+        // fallback fixed trong vùng hiển thị, sát mép dưới khung video.
+        const hr = host.getBoundingClientRect();
+        if (hr.bottom < 0 || hr.top > window.innerHeight - 8 ||
+            hr.right < 0 || hr.left > window.innerWidth) {
+          host.style.position = 'fixed';
+          host.style.top = Math.max(8, Math.min(
+            r.bottom - pillH - 8, window.innerHeight - pillH - 96)) + 'px';
+          host.style.left = Math.max(8, Math.min(
+            window.innerWidth - pillW - 12, r.right - pillW - 8)) + 'px';
+        }
+      }
       function update() {
         ensureHost();
         if (currentTarget && currentTarget.tagName === 'VIDEO' &&
-            !currentTarget.paused && document.contains(currentTarget)) {
-          const r = currentTarget.getBoundingClientRect();
-          const pillW = host.offsetWidth || 148;
-          host.style.display = 'block';
-          host.style.top = (r.bottom + window.scrollY + 6) + 'px';
-          host.style.left = Math.max(8, Math.min(
-            window.innerWidth + window.scrollX - pillW - 8,
-            r.right + window.scrollX - pillW)) + 'px';
+            !currentTarget.paused && currentTarget.isConnected) {
+          placePill(currentTarget.getBoundingClientRect(), false);
           return;
         }
         let best = null, bestScore = -Infinity;
-        document.querySelectorAll('video, iframe').forEach(el => {
+        const consider = el => {
           if (!isValid(el)) return;
           const sc = score(el);
           if (sc > bestScore) { bestScore = sc; best = el; }
-        });
+        };
+        collectTargets(false).forEach(consider);
+        if (!best) collectTargets(true).forEach(consider);
         currentTarget = best;
         if (!best) { host.style.display = 'none'; return; }
         const r = best.getBoundingClientRect();
-        const pillW = host.offsetWidth || 148;
-        const tallVertical = r.height > r.width * 1.2;
-        const top = tallVertical
-          ? r.bottom + window.scrollY - 46
-          : r.bottom + window.scrollY + 6;
-        const left = Math.max(8, Math.min(window.innerWidth + window.scrollX - pillW - 8, r.right + window.scrollX - pillW - (tallVertical ? 8 : 0)));
-        host.style.display = 'block';
-        host.style.top = top + 'px';
-        host.style.left = left + 'px';
+        placePill(r, r.height > r.width * 1.2);
       }
       function schedule() {
         if (rafId) return;
@@ -1142,6 +1188,15 @@ enum VideoBridgeScript {
       }
       window.addEventListener('scroll', schedule, { passive: true, capture: true });
       window.addEventListener('resize', schedule, { passive: true });
+      let spaTimer = null;
+      function scheduleSoon() {
+        if (spaTimer) clearTimeout(spaTimer);
+        spaTimer = setTimeout(() => { spaTimer = null; schedule(); }, 300);
+      }
+      ['yt-navigate-finish', 'yt-page-data-updated', 'popstate', 'hashchange']
+        .forEach(ev => window.addEventListener(ev, scheduleSoon, { passive: true }));
+      document.addEventListener('play', scheduleSoon, true);
+      document.addEventListener('loadedmetadata', scheduleSoon, true);
       let mutTimer = null;
       new MutationObserver(() => {
         if (mutTimer) return;

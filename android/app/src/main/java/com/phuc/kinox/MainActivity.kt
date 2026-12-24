@@ -493,9 +493,14 @@ class MainActivity : AppCompatActivity() {
                     urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
                 }
             }.start()
-        // Thanh đáy luôn hiện.
-        if (::toolbarWrap.isInitialized) toolbarWrap.animate()
-            .translationY(0f).alpha(1f).setDuration(220).start()
+        // v1.2.9: thanh đáy tự ẩn khi cuộn xuống (hết đè điều hướng YouTube),
+        // cuộn lên/chạm Island bung lại cùng thanh URL.
+        if (::toolbarWrap.isInitialized) {
+            if (hidden) toolbarWrap.animate().translationY(dp(90).toFloat()).alpha(0f)
+                .setDuration(200).withEndAction { if (barsHidden) toolbarWrap.visibility = View.INVISIBLE }.start()
+            else { toolbarWrap.visibility = View.VISIBLE
+                toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(200).start() }
+        }
     }
     private fun shortDomain(raw: String): String {
         val host = runCatching { android.net.Uri.parse(
@@ -1044,7 +1049,8 @@ class MainActivity : AppCompatActivity() {
             setOnLongClickListener { showVideoPicker(); true }
         }
         root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.TOP or Gravity.END).apply {
-            rightMargin = dp(16); topMargin = dp(118) })
+            rightMargin = dp(20); topMargin = dp(118) })
+        floatingBtn.elevation = dp(8).toFloat(); floatingBtn.maxWidth = dp(180)
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
@@ -1104,6 +1110,17 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        // v1.2.9: xoay ngang/fullscreen ẩn bars hết đè video; dọc khôi phục + relayout hết lệch khung.
+        val landscape = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        if (::addressBar.isInitialized) addressBar.visibility =
+            if (landscape && (theater || customView != null || videoDuration > 0)) View.GONE else View.VISIBLE
+        if (::toolbarWrap.isInitialized) toolbarWrap.visibility =
+            if (landscape && (theater || customView != null || videoDuration > 0)) View.GONE
+            else if (barsHidden) View.INVISIBLE else View.VISIBLE
+        if (!landscape) { barsHidden = false; islandSavedUrl = null
+            if (::addressBar.isInitialized) { addressBar.animate().cancel()
+                addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f }
+            if (::toolbarWrap.isInitialized) { toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f } }
         runCatching { layoutBars() }
         if (::theaterOverlay.isInitialized) { theaterOverlay.requestLayout(); theaterOverlay.invalidate() }
         if (::floatingBtn.isInitialized) floatingBtn.requestLayout()
@@ -1193,8 +1210,10 @@ class MainActivity : AppCompatActivity() {
         }
         home.setPadding(0, topPad, 0, botPad)
         if (::floatingBtn.isInitialized)
-            (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin =
-                navSafe + if (bottom) dp(196) else dp(136)
+            (floatingBtn.layoutParams as FrameLayout.LayoutParams).apply {
+                gravity = Gravity.TOP or Gravity.END
+                rightMargin = dp(20) + cutoutInset // vùng an toàn, đủ chữ không cắt mép
+                topMargin = topSafe + dp(94); bottomMargin = 0 }
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1792,7 +1811,7 @@ class MainActivity : AppCompatActivity() {
             "var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';" +
             "delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
         if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
-            floatingBtn.visibility = View.VISIBLE
+            showFloatingBtn() // qua gate feed YouTube
         applyForceDarkAll()
         if (!theaterPlaying) PlaybackControl.stop(this)
     }
@@ -1978,7 +1997,7 @@ class MainActivity : AppCompatActivity() {
     /** Quét nền delta: LIGHT/OFF 5000ms, Vừa/Mạnh 4000ms (luôn >=2500ms). */
     private fun scanIntervalJs(): String {
         val lv = AdBlockManager.levelFor(currentPageUrl)
-        val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 5000 else 4000
+        val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 6000 else 5000 // v1.2.9 máy yếu: quét thưa hơn
         return "window.__kinoxScanMs=$ms;"
     }
     // v1.2.6: bắt cuộn trong trang (SPA như Google cuộn nội bộ, WebView scrollY=0)

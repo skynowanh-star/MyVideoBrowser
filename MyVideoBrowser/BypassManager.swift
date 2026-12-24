@@ -103,6 +103,27 @@ final class BypassManager {
 
     var isDPIListenerRunning: Bool { dpiProxy.isRunning }
 
+    // MARK: - Per-host bypass profiles
+    private let hostModesKey = "pref_bypass_host_modes"
+    var hostModes: [String: String] {
+        get { defaults.dictionary(forKey: hostModesKey) as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: hostModesKey) }
+    }
+    func profileMode(host: String?) -> BypassMode? {
+        guard let host = host?.lowercased() else { return nil }
+        for (saved, raw) in hostModes
+        where host == saved || host.hasSuffix("." + saved) {
+            return BypassMode(rawValue: raw)
+        }
+        return nil
+    }
+    func setProfile(_ profile: BypassMode?, host: String) {
+        var map = hostModes
+        if let profile { map[host.lowercased()] = profile.rawValue }
+        else { map.removeValue(forKey: host.lowercased()) }
+        hostModes = map
+    }
+
     /// Applies the current mode to the data store. Returns false when
     /// the mode could not be applied (iOS < 17, missing host/port, or
     /// the local DPI listener failed to start).

@@ -158,6 +158,9 @@ final class BrowserViewController: UIViewController {
     /// real video detection auto-opens the player and resumes.
     private var shouldAutoPlayFromHistory = false
     private var autoPlayTimeoutTask: DispatchWorkItem?
+    private var antiAdblockTask: DispatchWorkItem?
+    private var antiAdblockPromptedHosts: Set<String> = []
+    private var lastBypassProfileHost: String?
     private var autoPlayOpenTask: DispatchWorkItem?
     private let historyToast = UIVisualEffectView(
         effect: UIBlurEffect(style: .systemUltraThinMaterial)
@@ -203,8 +206,9 @@ final class BrowserViewController: UIViewController {
         if BypassManager.shared.mode != .off {
             Task { await BypassManager.shared.apply(to: webView.configuration.websiteDataStore) }
         }
-        // Home screen is the speed dial, not a web page.
-        showSpeedDial()
+        // Home screen is the speed dial, not a web page. A restored
+        // session tab loads its page instead.
+        if webView.url == nil { showSpeedDial() } else { hideSpeedDial() }
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -224,6 +228,8 @@ final class BrowserViewController: UIViewController {
 
     @objc private func appWillResignActive() {
         saveHistoryNow()
+        TabManager.shared.saveSession(
+            activeScrollY: Double(webView.scrollView.contentOffset.y))
     }
 
     @objc private func appWillEnterForeground() {
@@ -336,10 +342,37 @@ final class BrowserViewController: UIViewController {
     private func setupWebView() {
         webContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webContainer)
-        let tab = BrowserTab(webView: makeWebView(incognito: false), isIncognito: false)
-        TabManager.shared.tabs = [tab]
-        TabManager.shared.activeTab = tab
-        attachWebView(tab.webView)
+        let session = TabManager.shared.loadSession()
+        guard !session.tabs.isEmpty else {
+            let tab = BrowserTab(
+                webView: makeWebView(incognito: false), isIncognito: false)
+            TabManager.shared.tabs = [tab]
+            TabManager.shared.activeTab = tab
+            attachWebView(tab.webView)
+            return
+        }
+        // Restore saved tabs suspended; only the active one loads.
+        // Sniffer state starts reset (nextPlaybackSession on load),
+        // so no stale callback from the previous run can fire.
+        var restored: [BrowserTab] = []
+        for saved in session.tabs.prefix(12) {
+            let tab = BrowserTab(
+                webView: makeWebView(incognito: false), isIncognito: false)
+            tab.suspendedURL = URL(string: saved.url)
+            tab.suspendedTitle = saved.title
+            tab.savedScrollY = saved.scrollY
+            restored.append(tab)
+        }
+        let active = restored.first {
+            $0.suspendedURL?.absoluteString == session.activeURL
+        } ?? restored[0]
+        TabManager.shared.tabs = restored
+        TabManager.shared.activeTab = active
+        attachWebView(active.webView)
+        if let url = active.suspendedURL {
+            active.suspendedURL = nil
+            active.webView.load(URLRequest(url: url))
+        }
     }
 
     private func attachWebView(_ newWebView: WKWebView) {
@@ -389,6 +422,7 @@ final class BrowserViewController: UIViewController {
         if isTheaterActive { exitTheaterFallback() }
         saveHistoryNow()
         if let current = TabManager.shared.activeTab, current.id != tab.id {
+            current.savedScrollY = Double(current.webView.scrollView.contentOffset.y)
             snapshotTab(current)
             current.webView.removeFromSuperview()
         }
@@ -401,6 +435,7 @@ final class BrowserViewController: UIViewController {
             tab.webView.load(URLRequest(url: suspended))
         }
         suspendExcessTabs()
+        TabManager.shared.saveSession()
         updateTabsButton()
         updateIncognitoAppearance()
         updateNavigationButtons()
@@ -1458,18 +1493,50 @@ final class BrowserViewController: UIViewController {
                 applyForceDark()
                 refreshUtilityMenu()
             },
-            UIAction(
-                title: "Tắt chặn QC", subtitle: "Trang này",
+            UIMenu(
+                title: "Chặn QC trang này",
+                subtitle: AdBlockManager.shared.effectiveLevel(
+                    host: webView?.url?.host).label,
                 image: UIImage(systemName: "shield.slash"),
-                state: AdBlockManager.shared.isWhitelisted(
-                    host: webView?.url?.host) ? .on : .off
+                children: AdBlockLevel.allCases.map { level in
+                    UIAction(
+                        title: level.label,
+                        state: AdBlockManager.shared.effectiveLevel(
+                            host: webView?.url?.host) == level ? .on : .off
+                    ) { [weak self] _ in
+                        guard let self, let host = webView?.url?.host
+                        else { return }
+                        AdBlockManager.shared.setHostLevel(level, host: host)
+                        showToast(
+                            "Chặn QC \(level.label) cho \(host)", seconds: 2)
+                        refreshUtilityMenu()
+                        webView.reload()
+                    }
+                } + [UIAction(title: "Theo cài đặt chung") { [weak self] _ in
+                    guard let self, let host = webView?.url?.host else { return }
+                    AdBlockManager.shared.setHostLevel(nil, host: host)
+                    refreshUtilityMenu()
+                    webView.reload()
+                }]
+            ),
+            UIAction(
+                title: "Lưu vượt chặn cho trang này",
+                subtitle: BypassManager.shared.profileMode(
+                    host: webView?.url?.host) == nil ? "Chưa lưu" : "Đã lưu",
+                image: UIImage(systemName: "bookmark"),
+                state: BypassManager.shared.profileMode(
+                    host: webView?.url?.host) == nil ? .off : .on
             ) { [weak self] _ in
                 guard let self, let host = webView?.url?.host else { return }
-                let off = AdBlockManager.shared.toggleWhitelist(host: host)
-                showToast(off ? "Đã tắt chặn QC cho \(host)"
-                              : "Đã bật lại chặn QC cho \(host)", seconds: 2)
+                if BypassManager.shared.profileMode(host: host) == nil {
+                    BypassManager.shared.setProfile(
+                        BypassManager.shared.mode, host: host)
+                    showToast("Đã lưu vượt chặn cho \(host)", seconds: 2)
+                } else {
+                    BypassManager.shared.setProfile(nil, host: host)
+                    showToast("Đã xóa hồ sơ vượt chặn \(host)", seconds: 2)
+                }
                 refreshUtilityMenu()
-                webView.reload()
             },
             UIAction(
                 title: "Chế độ máy yếu",
@@ -1512,6 +1579,11 @@ final class BrowserViewController: UIViewController {
                 self.webView.reload()
             }
         }
+        settings.onAdBlockLevelChange = { [weak self] in
+            guard let self else { return }
+            refreshUtilityMenu()
+            if speedDialView.isHidden { webView.reload() }
+        }
         settings.onForceDarkChange = { [weak self] _ in
             self?.applyForceDark()
             self?.refreshUtilityMenu()
@@ -1545,6 +1617,77 @@ final class BrowserViewController: UIViewController {
             )
         }
         refreshUtilityMenu()
+    }
+
+    /// Applies a saved per-host bypass profile on navigation.
+    /// Guarded per host so applying never reload-loops.
+    private func applyBypassProfileIfNeeded(host: String?) {
+        guard let host = host?.lowercased(),
+              lastBypassProfileHost != host,
+              let profile = BypassManager.shared.profileMode(host: host),
+              profile != BypassManager.shared.mode else { return }
+        lastBypassProfileHost = host
+        BypassManager.shared.mode = profile
+        Task {
+            _ = await BypassManager.shared.apply(
+                to: webView.configuration.websiteDataStore)
+            updateShieldButton()
+        }
+    }
+
+    /// Anti-adblock trap detection: a film page (server/player
+    /// signs) with no video/iframe/stream after ~6s while filtering
+    /// is on gets a one-tap lower/disable suggestion, once per host.
+    private func scheduleAntiAdblockCheck() {
+        antiAdblockTask?.cancel()
+        guard AdBlockManager.shared.isEnabled,
+              let host = webView.url?.host?.lowercased(),
+              AdBlockManager.shared.effectiveLevel(host: host) != .off,
+              !antiAdblockPromptedHosts.contains(host),
+              speedDialView.isHidden else { return }
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, !hasDetectedVideo,
+                  webView.url?.host?.lowercased() == host,
+                  presentedViewController == nil else { return }
+            let probe = """
+            (function(){var t=(document.body?document.body.innerText:'')||'';
+            var signs=/server\\s*#?\\s*\\d|tập\\s*\\d|episode/i.test(t)||
+              !!document.querySelector('[class*="player"],[id*="player"]');
+            var media=document.querySelectorAll('video,iframe').length;
+            return signs && media===0;})()
+            """
+            webView.evaluateJavaScript(probe) { [weak self] result, _ in
+                guard let self, (result as? Bool) == true,
+                      !hasDetectedVideo else { return }
+                antiAdblockPromptedHosts.insert(host)
+                let level = AdBlockManager.shared.effectiveLevel(host: host)
+                let alert = UIAlertController(
+                    title: "Trang có thể kẹt anti-adblock",
+                    message: "Chưa thấy trình phát trên \(host). Hạ mức lọc riêng trang này?",
+                    preferredStyle: .alert)
+                if level != .off {
+                    alert.addAction(UIAlertAction(
+                        title: "Hạ nấc lọc trang này", style: .default
+                    ) { [weak self] _ in
+                        AdBlockManager.shared.setHostLevel(
+                            level.lowered, host: host)
+                        self?.refreshUtilityMenu()
+                        self?.webView.reload()
+                    })
+                }
+                alert.addAction(UIAlertAction(
+                    title: "Tắt lọc domain này", style: .destructive
+                ) { [weak self] _ in
+                    AdBlockManager.shared.setHostLevel(.off, host: host)
+                    self?.refreshUtilityMenu()
+                    self?.webView.reload()
+                })
+                alert.addAction(UIAlertAction(title: "Bỏ qua", style: .cancel))
+                present(alert, animated: true)
+            }
+        }
+        antiAdblockTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: task)
     }
 
     /// Generic glass toast reusing the history toast pill.
@@ -2491,6 +2634,9 @@ extension BrowserViewController: WKNavigationDelegate {
         pendingPrimeOpen = false
         pendingPrimePiP = false
         didRetryAfterDisablingBypass = false
+        antiAdblockTask?.cancel()
+        AdBlockManager.shared.applyForHost(webView.url?.host)
+        applyBypassProfileIfNeeded(host: webView.url?.host)
         resetVideoState()
         updateNavigationButtons()
         updatePillButtons()
@@ -2506,6 +2652,15 @@ extension BrowserViewController: WKNavigationDelegate {
             UserDefaults.standard.set(webView.title ?? "", forKey: "last_visited_title")
         }
         applyForceDark()
+        if let tab = TabManager.shared.activeTab, tab.savedScrollY > 0 {
+            let y = tab.savedScrollY
+            tab.savedScrollY = 0
+            webView.scrollView.setContentOffset(
+                CGPoint(x: 0, y: y), animated: false)
+        }
+        TabManager.shared.saveSession(
+            activeScrollY: Double(webView.scrollView.contentOffset.y))
+        scheduleAntiAdblockCheck()
         scanNextEpisode()
         if hasDetectedVideo {
             scheduleAutoOpenFromHistory(event: "videoDetected", duration: lastDuration)

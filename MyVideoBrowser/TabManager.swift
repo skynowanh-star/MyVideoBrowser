@@ -44,6 +44,7 @@ final class BrowserTab: Identifiable, Equatable, Hashable {
     var suspendedTitle: String = ""
     var isSuspended: Bool { suspendedURL != nil }
     var currentPageBaseURL: String = ""
+    var savedScrollY: Double = 0
 
     init(webView: WKWebView, isIncognito: Bool, thumbnail: UIImage? = nil) {
         self.webView = webView
@@ -98,6 +99,39 @@ final class TabManager {
     var onActiveTabChanged: ((BrowserTab?) -> Void)?
 
     private init() {}
+
+    // MARK: - Session persistence (non-incognito only)
+
+    struct SavedTab: Codable {
+        var url: String
+        var title: String
+        var scrollY: Double
+    }
+    private let sessionKey = "pref_saved_session_tabs"
+    private let activeKey = "pref_saved_session_active"
+
+    func saveSession(activeScrollY: Double? = nil) {
+        let saved = tabs.filter { !$0.isIncognito }.compactMap { tab -> SavedTab? in
+            guard let url = tab.url, url.scheme == "http" || url.scheme == "https"
+            else { return nil }
+            let scroll = (tab.id == activeTab?.id)
+                ? (activeScrollY ?? tab.savedScrollY) : tab.savedScrollY
+            return SavedTab(url: url.absoluteString,
+                            title: tab.title, scrollY: scroll)
+        }
+        if let data = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(data, forKey: sessionKey)
+        }
+        let activeURL = activeTab?.isIncognito == true
+            ? nil : activeTab?.url?.absoluteString
+        UserDefaults.standard.set(activeURL, forKey: activeKey)
+    }
+    func loadSession() -> (tabs: [SavedTab], activeURL: String?) {
+        guard let data = UserDefaults.standard.data(forKey: sessionKey),
+              let saved = try? JSONDecoder().decode(
+                [SavedTab].self, from: data) else { return ([], nil) }
+        return (saved, UserDefaults.standard.string(forKey: activeKey))
+    }
 
     var activeIndex: Int? {
         guard let activeTab else { return nil }

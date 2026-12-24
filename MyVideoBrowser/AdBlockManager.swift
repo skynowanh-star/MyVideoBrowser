@@ -5,6 +5,33 @@ import WebKit
 /// `WKContentRuleListStore`. Rules are compiled once, cached, and
 /// added/removed from the web view's user content controller when the
 /// user toggles the setting.
+enum AdBlockLevel: String, CaseIterable {
+    case off, light, medium, strict
+    var label: String {
+        switch self {
+        case .off: return "Tắt"
+        case .light: return "Nhẹ"
+        case .medium: return "Vừa"
+        case .strict: return "Mạnh"
+        }
+    }
+    var rank: Int {
+        switch self {
+        case .off: return 0
+        case .light: return 1
+        case .medium: return 2
+        case .strict: return 3
+        }
+    }
+    var lowered: AdBlockLevel {
+        switch self {
+        case .strict: return .medium
+        case .medium: return .light
+        case .light, .off: return .off
+        }
+    }
+}
+
 @MainActor
 final class AdBlockManager {
 
@@ -13,6 +40,130 @@ final class AdBlockManager {
     private let defaults = UserDefaults.standard
     private let enabledKey = "pref_adblock_enabled"
     private let whitelistKey = "pref_adblock_whitelist_hosts"
+    private let levelKey = "pref_adblock_level"
+    private let hostLevelsKey = "pref_adblock_host_levels"
+    private let remoteURLKey = "pref_adblock_remote_url"
+    private let remoteETagKey = "pref_adblock_remote_etag"
+    private let remoteDomainsKey = "pref_adblock_remote_domains"
+    /// Level the currently compiled rule list + scripts target.
+    /// Rebuilt when navigation lands on a host with another level.
+    private(set) var appliedLevel: AdBlockLevel = .medium
+    private var didStartRemoteRefresh = false
+
+    var globalLevel: AdBlockLevel {
+        get {
+            AdBlockLevel(rawValue: defaults.string(forKey: levelKey) ?? "")
+                ?? .medium
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: levelKey)
+            appliedLevel = newValue
+            rebuildScripts()
+        }
+    }
+    var hostLevels: [String: String] {
+        get { defaults.dictionary(forKey: hostLevelsKey) as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: hostLevelsKey) }
+    }
+    func effectiveLevel(host: String?) -> AdBlockLevel {
+        guard isEnabled else { return .off }
+        guard let host = host?.lowercased(), !host.isEmpty else {
+            return globalLevel
+        }
+        if isWhitelisted(host: host) { return .off }
+        for (saved, raw) in hostLevels
+        where host == saved || host.hasSuffix("." + saved) {
+            return AdBlockLevel(rawValue: raw) ?? globalLevel
+        }
+        return globalLevel
+    }
+    func setHostLevel(_ level: AdBlockLevel?, host: String) {
+        let h = host.lowercased()
+        var map = hostLevels
+        if let level {
+            map[h] = level.rawValue
+            if level == .off, !isWhitelisted(host: h) {
+                whitelistedHosts.append(h)
+            }
+            if level != .off {
+                whitelistedHosts.removeAll { h == $0 || h.hasSuffix("." + $0) }
+            }
+        } else {
+            map.removeValue(forKey: h)
+            whitelistedHosts.removeAll { h == $0 || h.hasSuffix("." + $0) }
+        }
+        hostLevels = map
+        appliedLevel = effectiveLevel(host: h)
+        rebuildScripts()
+    }
+    /// Called on navigation: if this host filters at another level
+    /// than the compiled list, rebuild rules + scripts for it.
+    func applyForHost(_ host: String?) {
+        let level = effectiveLevel(host: host)
+        guard level != appliedLevel else { return }
+        appliedLevel = level
+        rebuildScripts()
+    }
+    var remoteListURL: String {
+        get { defaults.string(forKey: remoteURLKey) ?? "" }
+        set { defaults.set(newValue, forKey: remoteURLKey) }
+    }
+    var remoteDomains: [String] {
+        defaults.stringArray(forKey: remoteDomainsKey) ?? []
+    }
+    /// Optional remote blocklist (user-configured URL only; empty =
+    /// bundled list). ETag revalidation + local cache; any failure
+    /// keeps the cached/bundled domains.
+    func refreshRemoteListIfNeeded() {
+        guard !didStartRemoteRefresh else { return }
+        didStartRemoteRefresh = true
+        let raw = remoteListURL.trimmingCharacters(in: .whitespaces)
+        guard let url = URL(string: raw), url.scheme == "https" else {
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        if let etag = defaults.string(forKey: remoteETagKey) {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            guard let self,
+                  let http = response as? HTTPURLResponse else { return }
+            if http.statusCode == 304 { return }
+            guard http.statusCode == 200, let data,
+                  let text = String(data: data, encoding: .utf8)
+            else { return }
+            var domains: [String] = []
+            for line in text.split(separator: "\n") {
+                var item = line.trimmingCharacters(in: .whitespaces)
+                if item.isEmpty || item.hasPrefix("#") ||
+                    item.hasPrefix("!") { continue }
+                for prefix in ["0.0.0.0 ", "127.0.0.1 ", "||"] {
+                    if item.hasPrefix(prefix) {
+                        item = String(item.dropFirst(prefix.count))
+                    }
+                }
+                item = item.split(separator: "^").first.map(String.init) ?? item
+                item = item.split(separator: " ").first.map(String.init) ?? item
+                item = item.lowercased()
+                if item.contains("."), !item.contains("/"),
+                   item.allSatisfy({ $0.isLetter || $0.isNumber ||
+                       $0 == "." || $0 == "-" }) {
+                    domains.append(item)
+                }
+                if domains.count >= 5000 { break }
+            }
+            guard !domains.isEmpty else { return }
+            let etag = http.value(forHTTPHeaderField: "ETag")
+            Task { @MainActor in
+                self.defaults.set(domains, forKey: self.remoteDomainsKey)
+                if let etag {
+                    self.defaults.set(etag, forKey: self.remoteETagKey)
+                }
+                self.rebuildScripts()
+            }
+        }.resume()
+    }
 
     var whitelistedHosts: [String] {
         get { defaults.stringArray(forKey: whitelistKey) ?? [] }
@@ -80,6 +231,7 @@ final class AdBlockManager {
             syncRuleList(compiledRuleList, on: controller)
             return
         }
+        refreshRemoteListIfNeeded()
         compileRuleList()
     }
 
@@ -91,7 +243,7 @@ final class AdBlockManager {
                 ($0 &* 33) &+ Int($1)
             }
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "CoreAdBlockRulesV412_\(whitelistID)",
+            forIdentifier: "CoreAdBlockRulesV120_\(appliedLevel.rawValue)_\(whitelistID)_\(remoteDomains.count)",
             encodedContentRuleList: encodedRules()
         ) { [weak self] ruleList, error in
             Task { @MainActor in
@@ -139,7 +291,7 @@ final class AdBlockManager {
     ) {
         // remove() first so re-applying never stacks duplicates.
         controller.remove(ruleList)
-        if isEnabled {
+        if isEnabled, appliedLevel != .off {
             controller.add(ruleList)
         }
     }
@@ -162,7 +314,7 @@ final class AdBlockManager {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
-        guard isEnabled else { return }
+        guard isEnabled, appliedLevel != .off else { return }
         controller.addUserScript(WKUserScript(
             source: antiClickjackingStartScript,
             injectionTime: .atDocumentStart,
@@ -208,7 +360,8 @@ final class AdBlockManager {
 
     private var antiClickjackingStartScript: String {
         "(function(){'use strict';if(window.__kinoxAntiClickStart)return;" +
-        "window.__kinoxAntiClickStart=true;" + cleanDomainGuard + #"""
+        "window.__kinoxAntiClickStart=true;var kinoxAdLevel=\(appliedLevel.rank);" +
+        cleanDomainGuard + #"""
         try {
             var originalOpen = window.open;
             var adOpen = /(popads|popcash|adsterra|propellerads|exoclick|clickadu|hilltopads|juicyads|mgid|tsyndicate|acscdn|onclkds|monetag|doubleclick|googlesyndication|adserver|vast|popunder)/i;
@@ -224,6 +377,7 @@ final class AdBlockManager {
                 } catch (e) { return originalOpen.apply(window, arguments); }
             };
         } catch (e) {}
+        if (kinoxAdLevel < 2) { return; }
         var lastTrustedTarget = null;
         var lastTrustedAt = 0;
         document.addEventListener('pointerdown', function (event) {
@@ -345,7 +499,9 @@ final class AdBlockManager {
 
     private var antiClickjackingEndScript: String {
         "(function(){'use strict';if(window.__kinoxAntiClickEnd)return;" +
-        "window.__kinoxAntiClickEnd=true;" + cleanDomainGuard + #"""
+        "window.__kinoxAntiClickEnd=true;var kinoxAdLevel=\(appliedLevel.rank);" +
+        cleanDomainGuard + #"""
+        if (kinoxAdLevel < 2) { return; }
         var adClassPattern = /(sticky-ad|catfish|balloon|overlay-ad|banner-ad|ad-box|quangcao|qc-)/i;
         var adHostPattern = /(popads|popcash|adsterra|propellerads|exoclick|clickadu|hilltopads|juicyads|mgid|tsyndicate|acscdn|onclkds|monetag|doubleclick|googlesyndication|adserver|vast)/i;
 
@@ -510,7 +666,7 @@ final class AdBlockManager {
                 style.position === 'sticky';
             var z = parseInt(style.zIndex || '0', 10);
             // Floating wide banner pinned over the page.
-            if (fixed && z >= 10 &&
+            if (fixed && z >= (kinoxAdLevel >= 3 ? 10 : 99) &&
                 rect.width >= window.innerWidth * 0.6) {
                 return true;
             }
@@ -519,7 +675,7 @@ final class AdBlockManager {
             var blank = banners.filter(function (a) {
                 return a.target === '_blank';
             }).length;
-            if (banners.length >= 2 && blank >= 2) { return true; }
+            if (kinoxAdLevel >= 2 && banners.length >= 2 && blank >= 2) { return true; }
             return false;
         }
 
@@ -582,7 +738,7 @@ final class AdBlockManager {
         try {
             var observer = new MutationObserver(function () {
                 clearTimeout(timer);
-                timer = setTimeout(cleanup, 300);
+                timer = setTimeout(cleanup, 250);
             });
             observer.observe(document.documentElement || document,
                 { childList: true, subtree: true });
@@ -593,6 +749,22 @@ final class AdBlockManager {
 
     // MARK: - Rules
 
+    private static let lightDomains = [
+        "doubleclick.net", "googlesyndication.com",
+        "googleadservices.com", "adservice.google",
+        "histats.com", "whos.amung.us", "clarity.ms",
+        "googletagmanager.com", "google-analytics.com",
+        "mc.yandex.ru", "hotjar.com"
+    ]
+    private static let mediumDomains = [
+        "popads.net", "popcash.net", "exoclick.com", "juicyads.com",
+        "propellerads.com", "adsterra.com", "clickadu.com",
+        "hilltopads.net", "tsyndicate.com", "acscdn.com",
+        "onclkds.com", "monetag.com", "trafficjunky.net"
+    ]
+    private static let strictDomains = [
+        "mgid.com", "taboola.com", "outbrain.com"
+    ]
     private static let blockedDomains = [
         "doubleclick.net",
         "googlesyndication.com",
@@ -625,25 +797,33 @@ final class AdBlockManager {
 
 
     private func encodedRules() -> String {
+        var domains = Self.lightDomains
+        if appliedLevel.rank >= 2 { domains += Self.mediumDomains }
+        if appliedLevel.rank >= 3 { domains += Self.strictDomains }
+        domains += remoteDomains
         var rules: [[String: Any]] = []
-        for domain in Self.blockedDomains {
+        func addRule(_ filter: String) {
+            var trigger: [String: Any] = ["url-filter": filter]
+            if !whitelistedHosts.isEmpty {
+                trigger["unless-domain"] = whitelistedHosts.map { "*\($0)" }
+            }
+            rules.append(["trigger": trigger, "action": ["type": "block"]])
+        }
+        for domain in domains {
             let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
-            var trigger: [String: Any] = ["url-filter": ".*\(escaped).*"]
-            if !whitelistedHosts.isEmpty {
-                trigger["unless-domain"] = whitelistedHosts.map { "*\($0)" }
-            }
-            rules.append(["trigger": trigger, "action": ["type": "block"]])
+            addRule(".*\\.\(escaped).*|.*//\(escaped).*")
         }
-        for keyword in Self.blockedKeywords {
-            var trigger: [String: Any] = ["url-filter": ".*\(keyword).*"]
-            if !whitelistedHosts.isEmpty {
-                trigger["unless-domain"] = whitelistedHosts.map { "*\($0)" }
+        if appliedLevel.rank >= 2 {
+            for keyword in Self.blockedKeywords {
+                addRule(".*\(keyword).*")
             }
-            rules.append(["trigger": trigger, "action": ["type": "block"]])
         }
-        // No css-display-none rules: CSS cannot check whether a node
-        // is an ancestor/descendant/overlap of the film player. The
-        // protected JS cleanup above handles DOM banners instead.
+        // Never block film streams, whatever keyword a CDN path
+        // happens to contain.
+        rules.append([
+            "trigger": ["url-filter": "\\.(m3u8|mp4|ts|m4s)(\\?|$)"],
+            "action": ["type": "ignore-previous-rules"]
+        ])
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
               let json = String(data: data, encoding: .utf8) else {
             return "[]"

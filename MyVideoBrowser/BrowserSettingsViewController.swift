@@ -25,6 +25,7 @@ final class BrowserSettingsViewController: UIViewController {
     var onClearData: ((String, Date?) -> Void)?
     var onHuntFreeProxy: (() -> Void)?
     var onAdBlockChange: ((Bool) -> Void)?
+    var onAdBlockLevelChange: (() -> Void)?
     var onForceDarkChange: ((Bool) -> Void)?
     var onDesktopChange: ((Bool) -> Void)?
 
@@ -35,6 +36,13 @@ final class BrowserSettingsViewController: UIViewController {
     private let positionSegment = UISegmentedControl(items: ["Mép trên", "Mép dưới"])
     private let forceDarkSwitch = UISwitch()
     private let adBlockSwitch = UISwitch()
+    private let adLevelSegment = UISegmentedControl(items: ["Nhẹ", "Vừa", "Mạnh"])
+    private let glassSlider = UISlider()
+    private let glassValueLabel = UILabel()
+    private let glassPreview = GlassBackdropView()
+    private let glassPresetSegment = UISegmentedControl(
+        items: ["Trong veo", "Cân bằng", "Đậm"])
+    private let remoteListField = UITextField()
     private let desktopSwitch = UISwitch()
     private let faceIDLockSwitch = UISwitch()
     private let introSegment = UISegmentedControl(items: ["60s", "85s", "90s", "120s"])
@@ -139,6 +147,7 @@ final class BrowserSettingsViewController: UIViewController {
                 label: "Thanh địa chỉ",
                 control: positionSegment
             ),
+            makeGlassRow(),
             makeRow(
                 icon: "moon.fill",
                 color: UIColor(red: 99 / 255, green: 102 / 255, blue: 241 / 255, alpha: 1),
@@ -151,6 +160,9 @@ final class BrowserSettingsViewController: UIViewController {
     private func buildExperienceCard() {
         adBlockSwitch.onTintColor = ThemeManager.accent
         adBlockSwitch.addTarget(self, action: #selector(adBlockChanged), for: .valueChanged)
+        styleSegment(adLevelSegment)
+        adLevelSegment.addTarget(
+            self, action: #selector(adLevelChanged), for: .valueChanged)
         styleSegment(introSegment)
         introSegment.addTarget(self, action: #selector(introChanged), for: .valueChanged)
         desktopSwitch.onTintColor = ThemeManager.accent
@@ -162,6 +174,13 @@ final class BrowserSettingsViewController: UIViewController {
                 label: "Chặn quảng cáo & Pop-up",
                 control: adBlockSwitch
             ),
+            makeStackedRow(
+                icon: "slider.horizontal.3",
+                color: UIColor(red: 168 / 255, green: 85 / 255, blue: 247 / 255, alpha: 1),
+                label: "Mức chặn quảng cáo",
+                control: adLevelSegment
+            ),
+            makeRemoteListRow(),
             makeRow(
                 icon: "forward.end.fill",
                 color: UIColor(red: 34 / 255, green: 197 / 255, blue: 94 / 255, alpha: 1),
@@ -175,6 +194,135 @@ final class BrowserSettingsViewController: UIViewController {
                 control: desktopSwitch
             )
         ])
+    }
+
+    private func makeGlassRow() -> UIView {
+        styleSegment(glassPresetSegment)
+        glassPresetSegment.addTarget(
+            self, action: #selector(glassPresetChanged), for: .valueChanged)
+        glassSlider.minimumValue = 10
+        glassSlider.maximumValue = 100
+        glassSlider.value = Float(GlassTransparency.value)
+        glassSlider.addTarget(
+            self, action: #selector(glassSliderChanged), for: .valueChanged)
+        glassValueLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        glassValueLabel.textColor = ThemeManager.secondaryText
+        glassValueLabel.text = "\(Int(GlassTransparency.value))%"
+
+        let container = UIView()
+        let header = makeRowContent(
+            icon: "sparkles",
+            color: UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1),
+            labelView: rowLabel("Độ xuyên thấu kính"),
+            control: glassValueLabel)
+        // Live preview pill over a colourful strip so the rim and
+        // core transparency read like they do over web posters.
+        let strip = UIView()
+        strip.layer.cornerRadius = 14
+        strip.clipsToBounds = true
+        let gradient = CAGradientLayer()
+        gradient.colors = [
+            UIColor(red: 0.15, green: 0.25, blue: 0.55, alpha: 1).cgColor,
+            UIColor(red: 0.85, green: 0.35, blue: 0.45, alpha: 1).cgColor,
+            UIColor(red: 0.95, green: 0.75, blue: 0.35, alpha: 1).cgColor
+        ]
+        gradient.startPoint = CGPoint(x: 0, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        strip.layer.addSublayer(gradient)
+        strip.tag = 902
+        let previewLabel = UILabel()
+        previewLabel.text = "KinoX  •••"
+        previewLabel.textColor = .white
+        previewLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        previewLabel.layer.shadowColor = UIColor.black.cgColor
+        previewLabel.layer.shadowOpacity = 0.45
+        previewLabel.layer.shadowRadius = 4
+        previewLabel.layer.shadowOffset = CGSize(width: 0, height: 1)
+        for view in [header, strip, glassPreview, previewLabel,
+                     glassSlider, glassPresetSegment] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: container.topAnchor),
+            header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            strip.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 2),
+            strip.leadingAnchor.constraint(
+                equalTo: container.leadingAnchor, constant: 14),
+            strip.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor, constant: -14),
+            strip.heightAnchor.constraint(equalToConstant: 64),
+            glassPreview.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
+            glassPreview.leadingAnchor.constraint(
+                equalTo: strip.leadingAnchor, constant: 16),
+            glassPreview.trailingAnchor.constraint(
+                equalTo: strip.trailingAnchor, constant: -16),
+            glassPreview.heightAnchor.constraint(equalToConstant: 44),
+            previewLabel.centerXAnchor.constraint(
+                equalTo: glassPreview.centerXAnchor),
+            previewLabel.centerYAnchor.constraint(
+                equalTo: glassPreview.centerYAnchor),
+            glassSlider.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: 8),
+            glassSlider.leadingAnchor.constraint(
+                equalTo: container.leadingAnchor, constant: 14),
+            glassSlider.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor, constant: -14),
+            glassPresetSegment.topAnchor.constraint(
+                equalTo: glassSlider.bottomAnchor, constant: 8),
+            glassPresetSegment.leadingAnchor.constraint(
+                equalTo: container.leadingAnchor, constant: 14),
+            glassPresetSegment.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor, constant: -14),
+            glassPresetSegment.bottomAnchor.constraint(
+                equalTo: container.bottomAnchor, constant: -12)
+        ])
+        return container
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if let strip = view.viewWithTag(902),
+           let gradient = strip.layer.sublayers?.first {
+            gradient.frame = strip.bounds
+        }
+    }
+
+    @objc private func glassSliderChanged() {
+        GlassTransparency.value = Double(glassSlider.value)
+        glassValueLabel.text = "\(Int(glassSlider.value))%"
+        glassPresetSegment.selectedSegmentIndex = -1
+    }
+
+    @objc private func glassPresetChanged() {
+        let presets: [Double] = [92, 68, 35]
+        let index = max(0, min(glassPresetSegment.selectedSegmentIndex, 2))
+        GlassTransparency.value = presets[index]
+        glassSlider.value = Float(presets[index])
+        glassValueLabel.text = "\(Int(presets[index]))%"
+        haptic()
+    }
+
+    private func makeRemoteListRow() -> UIView {
+        styleField(remoteListField,
+                   placeholder: "URL danh sách chặn (để trống = mặc định)")
+        remoteListField.keyboardType = .URL
+        remoteListField.returnKeyType = .done
+        remoteListField.addTarget(
+            self, action: #selector(remoteListChanged),
+            for: .editingDidEndOnExit)
+        return makeStackedRow(
+            icon: "list.bullet.rectangle",
+            color: UIColor(red: 168 / 255, green: 85 / 255, blue: 247 / 255, alpha: 1),
+            label: "Danh sách chặn từ xa",
+            control: remoteListField)
+    }
+
+    @objc private func remoteListChanged() {
+        AdBlockManager.shared.remoteListURL =
+            remoteListField.text?.trimmingCharacters(in: .whitespaces) ?? ""
+        view.endEditing(true)
+        haptic()
     }
 
     private func buildBypassCard() {
@@ -517,6 +665,12 @@ final class BrowserSettingsViewController: UIViewController {
         positionSegment.selectedSegmentIndex = AddressBarPosition.current == .top ? 0 : 1
         forceDarkSwitch.isOn = UserDefaults.standard.bool(forKey: "pref_force_dark_web")
         adBlockSwitch.isOn = AdBlockManager.shared.isEnabled
+        adLevelSegment.selectedSegmentIndex =
+            max(0, AdBlockManager.shared.globalLevel.rank - 1)
+        adLevelSegment.isEnabled = adBlockSwitch.isOn
+        remoteListField.text = AdBlockManager.shared.remoteListURL
+        glassSlider.value = Float(GlassTransparency.value)
+        glassValueLabel.text = "\(Int(GlassTransparency.value))%"
         desktopSwitch.isOn = UserDefaults.standard.bool(forKey: "pref_desktop_site")
         faceIDLockSwitch.isOn = AppLockManager.shared.isEnabled
         let introOptions = [60, 85, 90, 120]
@@ -564,7 +718,16 @@ final class BrowserSettingsViewController: UIViewController {
     }
 
     @objc private func adBlockChanged() {
+        adLevelSegment.isEnabled = adBlockSwitch.isOn
         onAdBlockChange?(adBlockSwitch.isOn)
+        haptic()
+    }
+
+    @objc private func adLevelChanged() {
+        let levels: [AdBlockLevel] = [.light, .medium, .strict]
+        let index = max(0, min(adLevelSegment.selectedSegmentIndex, 2))
+        AdBlockManager.shared.globalLevel = levels[index]
+        onAdBlockLevelChange?()
         haptic()
     }
 

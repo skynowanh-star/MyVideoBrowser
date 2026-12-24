@@ -6,6 +6,30 @@ import UIKit
 /// sibling container above it, and the outer container owns the
 /// shadow with `clipsToBounds = false`, so neither the rim nor the
 /// shadow is clipped and foreground content is never blurred.
+extension Notification.Name {
+    static let glassTransparencyChanged =
+        Notification.Name("kinox.glassTransparencyChanged")
+}
+
+/// User glass transparency 10...100 (%). Default 68 maps to the
+/// previous fixed blur alpha 0.40.
+enum GlassTransparency {
+    static var value: Double {
+        get {
+            let stored = UserDefaults.standard.double(
+                forKey: "pref_glass_transparency")
+            return stored == 0 ? 68 : min(100, max(10, stored))
+        }
+        set {
+            UserDefaults.standard.set(
+                min(100, max(10, newValue)),
+                forKey: "pref_glass_transparency")
+            NotificationCenter.default.post(
+                name: .glassTransparencyChanged, object: nil)
+        }
+    }
+}
+
 final class GlassBackdropView: UIView {
 
     enum Mode {
@@ -124,7 +148,26 @@ final class GlassBackdropView: UIView {
         innerHairlineLayer.lineWidth = 0.5
         layer.addSublayer(innerHairlineLayer)
 
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(transparencyChanged),
+            name: .glassTransparencyChanged, object: nil)
         applyMode()
+    }
+
+    @objc private func transparencyChanged() { applyMode() }
+
+    /// Temporary extra frost while scrolling fast; restored by the
+    /// bars controller when scrolling settles.
+    var scrollFrostBoost: CGFloat = 0 {
+        didSet {
+            if mode == .liquidGlass {
+                blurView.alpha = min(0.9, baseBlurAlpha + scrollFrostBoost)
+            }
+        }
+    }
+    private var baseBlurAlpha: CGFloat {
+        // 10% transparency -> 0.85 frost, 100% -> 0.15 clear core.
+        CGFloat(0.85 - (GlassTransparency.value - 10) / 90 * 0.70)
     }
 
     override func layoutSubviews() {
@@ -176,12 +219,18 @@ final class GlassBackdropView: UIView {
             // Reduce the material's default frost so the bars read
             // clearer, while the rim + parent shadow keep the pill
             // boundary visible on white pages.
-            blurView.alpha = 0.40
+            blurView.alpha = min(0.9, baseBlurAlpha + scrollFrostBoost)
             // Clear core: no grey frost over the blurred page.
             tintOverlay.isHidden = false
-            tintOverlay.alpha = 0.0
-            tintOverlay.backgroundColor = .clear
-            refractionSheenLayer.opacity = 1.0
+            // Denser setting gets a whisper of white tint; the
+            // clearest setting stays fully clear in the core.
+            tintOverlay.alpha = CGFloat(
+                (100 - GlassTransparency.value) / 100 * 0.16)
+            tintOverlay.backgroundColor = .white
+            let rim = Float(0.55 + GlassTransparency.value / 100 * 0.45)
+            refractionSheenLayer.opacity = rim
+            outerRimLayer.opacity = rim
+            verticalRimLayer.opacity = rim
         case .lowPowerScrim:
             // No live blur while video is playing or the device is
             // thermally/power constrained; the rim and shadow keep
@@ -191,6 +240,8 @@ final class GlassBackdropView: UIView {
             tintOverlay.isHidden = false
             tintOverlay.alpha = 1.0
             refractionSheenLayer.opacity = 0.35
+            outerRimLayer.opacity = 1.0
+            verticalRimLayer.opacity = 1.0
             tintOverlay.backgroundColor = UIColor(
                 red: 0.06, green: 0.07, blue: 0.09, alpha: 0.90
             )

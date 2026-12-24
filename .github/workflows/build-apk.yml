@@ -6,6 +6,14 @@ on:
       - 'android/**'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
+    inputs:
+      create_draft_release:
+        description: 'Create GitHub draft pre-release with acceptance APKs'
+        required: false
+        default: 'false'
+        type: boolean
+permissions:
+  contents: write
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -16,14 +24,42 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
+      - name: Install Android NDK 27 & CMake 3.22.1
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Run native C++ RS256 matrix test
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra \
+            android/app/src/main/cpp/rs256_core.cpp \
+            android/app/src/test/cpp/rs256_native_test.cpp \
+            -lcrypto -o /tmp/kinox_rs256_native_test
+          /tmp/kinox_rs256_native_test
+      - name: Run unit tests & build Debug + Release R8 APKs
         working-directory: android
         run: |
           gradle wrapper --gradle-version 8.7
-          ./gradlew assembleDebug --stacktrace
-      - name: Rename APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk KinoX-Android.apk
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+      - name: Stage acceptance APKs
+        run: |
+          mkdir -p dist-apks
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist-apks/KinoX-Android-step4-debug.apk
+          cp android/app/build/outputs/apk/release/app-release.apk dist-apks/KinoX-Android-step4-release-r8.apk
+          sha256sum dist-apks/*.apk > dist-apks/SHA256SUMS.txt
+          cat dist-apks/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: KinoX-Android-apk
-          path: KinoX-Android.apk
+          name: KinoX-Android-step4-acceptance-apks
+          path: dist-apks/
+      - name: Upload to GitHub Draft Pre-Release
+        if: ${{ inputs.create_draft_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "step4-kinox-vip-acceptance-${{ github.run_number }}" \
+            dist-apks/KinoX-Android-step4-release-r8.apk \
+            dist-apks/KinoX-Android-step4-debug.apk \
+            dist-apks/SHA256SUMS.txt \
+            --target "${{ github.ref_name }}" \
+            --draft \
+            --prerelease \
+            --title "Step 4 Acceptance — KinoX Android Shared-Key VIP Gate (Draft)" \
+            --notes "Bản nghiệm thu nội bộ (DRAFT, chưa phát hành công khai) trên nhánh \`${{ github.ref_name }}\` (commit \`${{ github.sha }}\`)."

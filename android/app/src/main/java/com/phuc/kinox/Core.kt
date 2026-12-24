@@ -52,6 +52,31 @@ object Prefs {
     var adBlockWhitelist: Set<String>
         get() = sp.getStringSet("pref_adblock_whitelist_domains", emptySet()) ?: emptySet()
         set(v) = sp.edit().putStringSet("pref_adblock_whitelist_domains", v).apply()
+    /** Độ xuyên thấu kính 10–100 (%), mặc định 68 ≈ mức kính v1.1.3. */
+    var glassTransparency: Int
+        get() = sp.getInt("pref_glass_transparency", 68).coerceIn(10, 100)
+        set(v) = sp.edit().putInt("pref_glass_transparency", v.coerceIn(10, 100)).apply()
+    /** URL danh sách chặn từ xa; trống = chỉ dùng danh sách tích hợp. */
+    var remoteBlocklistUrl: String
+        get() = sp.getString("pref_remote_blocklist_url", "") ?: ""
+        set(v) = sp.edit().putString("pref_remote_blocklist_url", v.trim()).apply()
+    var remoteBlocklistEtag: String
+        get() = sp.getString("pref_remote_blocklist_etag", "") ?: ""
+        set(v) = sp.edit().putString("pref_remote_blocklist_etag", v).apply()
+    var remoteBlocklistCache: String
+        get() = sp.getString("pref_remote_blocklist_cache", "") ?: ""
+        set(v) = sp.edit().putString("pref_remote_blocklist_cache", v).apply()
+    /** Hồ sơ Vượt chặn theo host: "host=MODE". */
+    var proxyHostProfiles: Set<String>
+        get() = sp.getStringSet("pref_proxy_host_profiles", emptySet()) ?: emptySet()
+        set(v) = sp.edit().putStringSet("pref_proxy_host_profiles", v).apply()
+    /** Bộ đếm sessionId Sniffer bền qua khởi động lại: id phiên mới luôn lớn hơn phiên cũ. */
+    var sessionCounter: Long
+        get() = sp.getLong("pref_sniffer_session_counter", 0L)
+        set(v) = sp.edit().putLong("pref_sniffer_session_counter", v).apply()
+    var savedTabsJson: String
+        get() = sp.getString("pref_saved_tabs_json", "") ?: ""
+        set(v) = sp.edit().putString("pref_saved_tabs_json", v).apply()
 }
 
 object Theme {
@@ -92,7 +117,12 @@ fun fmtTime(sec: Double): String {
 
 enum class AdBlockLevel(val label: String) { OFF("Tắt"), LIGHT("Nhẹ"), MEDIUM("Vừa"), STRICT("Mạnh") }
 object AdBlockManager {
-    fun init() { domains.size }
+    fun init() {
+        domains.size
+        runCatching { remoteDomains = RemoteBlocklist.cachedDomains() }
+    }
+    /** Domain từ danh sách chặn từ xa (cache cục bộ), áp cho mọi nấc khác OFF. */
+    @Volatile var remoteDomains: Set<String> = emptySet()
     private val domains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","popads.net","popcash.net","exoclick.com","juicyads.com","propellerads.com","mgid.com","taboola.com","outbrain.com","adsterra.com","clickadu.com","hilltopads.net","tsyndicate.com","acscdn.com","onclkds.com","monetag.com","trafficjunky.com")
     private val patterns = listOf("popads","popcash","adsterra","propellerads","exoclick","clickadu","hilltopads","juicyads","mgid","tsyndicate","acscdn","onclkds","monetag","trafficjunky","doubleclick","googlesyndication","adserver","vast","banner")
     private val cleanDomains = listOf("youtube.com","google.com","facebook.com","x.com","github.com")
@@ -140,6 +170,14 @@ object AdBlockManager {
         val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
         val doms = if (level == AdBlockLevel.LIGHT) lightDomains else domains
         if (doms.any { host == it || host.endsWith(".$it") }) return true
+        if (host.isNotBlank() && remoteDomains.isNotEmpty()) {
+            var h = host
+            while (true) {
+                if (h in remoteDomains) return true
+                val dot = h.indexOf('.'); if (dot < 0) break
+                h = h.substring(dot + 1); if (!h.contains('.')) { if (h in remoteDomains) return true; break }
+            }
+        }
         if (isCleanDomain(url)) return false
         if (level == AdBlockLevel.LIGHT) return false
         if (patterns.any { lower.contains(it) }) return true
@@ -155,6 +193,105 @@ object AdBlockManager {
     }
     fun emptyResponse() = WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     const val CSS_JS = """(function(){var s=document.getElementById('kinox-adblock-css');if(!s){s=document.createElement('style');s.id='kinox-adblock-css';s.textContent='.adsbygoogle,[id^=div-gpt-ad],.ad-banner,.popup-ad,#ad-overlay{display:none!important}';(document.head||document.documentElement).appendChild(s);}})();"""
+}
+
+/**
+ * Danh sách chặn cập nhật từ xa: chỉ fetch khi người dùng tự nhập URL HTTPS
+ * trong Cài đặt (mặc định trống = danh sách tích hợp, không bịa nguồn).
+ * If-None-Match/ETag + cache cục bộ tối đa 5000 domain; offline/304/lỗi giữ cache cũ.
+ */
+object RemoteBlocklist {
+    private const val MAX_DOMAINS = 5000
+    private val domainRegex = Regex("""^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$""")
+    fun cachedDomains(): Set<String> =
+        Prefs.remoteBlocklistCache.split('\n').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+    fun parse(text: String): Set<String> {
+        val out = LinkedHashSet<String>()
+        for (raw in text.lineSequence()) {
+            if (out.size >= MAX_DOMAINS) break
+            var line = raw.trim().lowercase()
+            if (line.isBlank() || line.startsWith("#") || line.startsWith("!") ||
+                line.startsWith("[") || line.contains("##") || line.contains("#@#")) continue
+            // hosts format: 0.0.0.0 domain / 127.0.0.1 domain
+            val parts = line.split(Regex("""\s+"""))
+            if (parts.size >= 2 && parts[0].matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) line = parts[1]
+            // adblock format: ||domain^$options
+            if (line.startsWith("||")) line = line.removePrefix("||")
+            line = line.substringBefore("^").substringBefore("$").substringBefore("/")
+                .substringBefore(":").removePrefix("*.").trim().trim('.')
+            if (line in setOf("localhost", "broadcasthost", "local")) continue
+            if (domainRegex.matches(line)) out.add(line)
+        }
+        return out
+    }
+    /** Trả về số domain sau cập nhật, hoặc null khi lỗi/304 (giữ cache cũ). Chạy trên IO thread. */
+    fun refresh(): Int? {
+        val url = Prefs.remoteBlocklistUrl
+        if (!url.startsWith("https://")) return null
+        return try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 8000; conn.readTimeout = 8000
+            conn.setRequestProperty("User-Agent", "KinoX-Android")
+            val etag = Prefs.remoteBlocklistEtag
+            if (etag.isNotBlank()) conn.setRequestProperty("If-None-Match", etag)
+            when (conn.responseCode) {
+                HttpURLConnection.HTTP_NOT_MODIFIED -> null
+                HttpURLConnection.HTTP_OK -> {
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val domains = parse(text)
+                    if (domains.isEmpty()) return null
+                    Prefs.remoteBlocklistCache = domains.joinToString("\n")
+                    conn.getHeaderField("ETag")?.let { Prefs.remoteBlocklistEtag = it }
+                    AdBlockManager.remoteDomains = domains
+                    domains.size
+                }
+                else -> null
+            }
+        } catch (e: Exception) { null }
+    }
+}
+
+/** Hồ sơ Vượt chặn theo từng host: lưu mode, điều hướng tới host tự áp qua BypassManager. */
+object ProxyProfiles {
+    fun profileFor(url: String?): BypassMode? {
+        val host = AdBlockManager.hostOf(url); if (host.isBlank()) return null
+        for (e in Prefs.proxyHostProfiles) {
+            val h = e.substringBefore("="); val m = e.substringAfter("=", "")
+            if (host == h || host.endsWith(".$h"))
+                return try { BypassMode.valueOf(m) } catch (ex: Exception) { null }
+        }
+        return null
+    }
+    fun save(url: String?, mode: BypassMode) {
+        val host = AdBlockManager.hostOf(url); if (host.isBlank()) return
+        Prefs.proxyHostProfiles =
+            Prefs.proxyHostProfiles.filterNot { it.substringBefore("=") == host }.toMutableSet()
+                .apply { add("$host=${mode.name}") }
+    }
+    fun clear(url: String?) {
+        val host = AdBlockManager.hostOf(url); if (host.isBlank()) return
+        Prefs.proxyHostProfiles =
+            Prefs.proxyHostProfiles.filterNot { it.substringBefore("=") == host }.toSet()
+    }
+}
+
+data class SavedTab(val url: String, val title: String, val scrollY: Int, val homeVisible: Boolean)
+
+/** Khôi phục phiên: lưu tab thường (không ẩn danh) + vị trí cuộn + tab đang mở. */
+object SessionStore {
+    private val gson = Gson()
+    data class Payload(val tabs: List<SavedTab>, val activeIndex: Int)
+    fun save(tabs: List<SavedTab>, activeIndex: Int) {
+        runCatching { Prefs.savedTabsJson = gson.toJson(Payload(tabs, activeIndex)) }
+    }
+    fun load(): Pair<List<SavedTab>, Int> {
+        val json = Prefs.savedTabsJson
+        if (json.isBlank()) return emptyList<SavedTab>() to 0
+        return try {
+            val p = gson.fromJson(json, Payload::class.java)
+            (p?.tabs ?: emptyList()) to (p?.activeIndex ?: 0)
+        } catch (e: Exception) { emptyList<SavedTab>() to 0 }
+    }
 }
 
 data class WatchHistoryItem(val url: String, var title: String, var currentTime: Double, var duration: Double, var updatedAt: Long)

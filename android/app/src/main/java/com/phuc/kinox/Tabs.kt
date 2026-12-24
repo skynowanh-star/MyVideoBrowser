@@ -20,6 +20,9 @@ class BrowserTab(
     var url: String = ""
     var thumbnail: Bitmap? = null
     var homeVisible: Boolean = true
+    /** Vị trí cuộn để khôi phục phiên; restoredScrollY áp 1 lần sau khi trang tải xong. */
+    var scrollY: Int = 0
+    var restoredScrollY: Int = 0
     fun capture() {
         try {
             val w = webView.width; val h = webView.height

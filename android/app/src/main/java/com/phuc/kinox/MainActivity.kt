@@ -115,12 +115,19 @@ class MainActivity : AppCompatActivity() {
     private var autoPlayTimeout: Runnable? = null
     private var lastFallbackUrl = ""
     private var lastSave = 0L
+    private val rimOverlays = mutableListOf<RimOverlayView>()
+    private val antiAdblockHintedHosts = mutableSetOf<String>()
+    private var antiAdblockRunnable: Runnable? = null
+    private var lastProxyProfileHost = ""
+    private var proxyReloadGuardUntil = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); Prefs.init(this)
+        // sessionId Sniffer bền: bắt đầu từ bộ đếm đã lưu, phiên mới không trùng id phiên cũ.
+        playbackSessionId = Prefs.sessionCounter
         WindowCompat.setDecorFitsSystemWindows(window, false)
         root = FrameLayout(this).apply { clipChildren = false; clipToPadding = false
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -131,17 +138,28 @@ class MainActivity : AppCompatActivity() {
         TabManager.tabs.clear(); TabManager.add(firstTab)
         webView = firstTab.webView
         webContainer.addView(webView, FrameLayout.LayoutParams(-1, -1))
+        restoreSavedTabs(firstTab)
         home = ScrollView(this).apply { visibility = View.VISIBLE; setOnScrollChangeListener { _, _, y, _, old -> onPageScroll(y - old) } }
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
         buildAddressBar(); buildToolbar(); buildFloating(); buildSuggest(); buildTheaterOverlay(); refreshBlurState()
+        applyGlassTransparency()
         setContentView(root)
         applyTheme(); layoutBars(); syncAddressChrome()
-        home.visibility = View.VISIBLE; webView.visibility = View.GONE; addressBar.visibility = View.GONE
+        val restored = activeTab()
+        if (restored != null && !restored.homeVisible && restored.url.startsWith("http")) {
+            home.visibility = View.GONE; webView.visibility = View.VISIBLE
+            addressBar.visibility = View.VISIBLE; urlField.setText(restored.url)
+            currentPageUrl = restored.url
+        } else {
+            home.visibility = View.VISIBLE; webView.visibility = View.GONE; addressBar.visibility = View.GONE
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 runCatching { AdBlockManager.init() }
                 WatchHistoryManager.load(); SpeedDialManager.load(); DownloadManager.init(this@MainActivity)
                 if (BypassManager.mode != BypassMode.OFF) BypassManager.apply()
+                if (Prefs.remoteBlocklistUrl.startsWith("https://"))
+                    runCatching { RemoteBlocklist.refresh() }
             } catch (e: Exception) { }
             withContext(Dispatchers.Main) { buildHome(); updateShield(); syncAddressChrome() }
         }
@@ -161,6 +179,43 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(root)
     }
 
+    /** Khôi phục tab thường đã lưu (URL/title/cuộn); tab không active để suspended, chọn mới tải. */
+    private fun restoreSavedTabs(firstTab: BrowserTab) {
+        val (saved, activeIndex) = SessionStore.load()
+        val valid = saved.filter { it.url.startsWith("http") || it.homeVisible }
+        if (valid.isEmpty()) return
+        webContainer.removeView(firstTab.webView)
+        runCatching { firstTab.webView.destroy() }
+        TabManager.tabs.clear()
+        valid.forEach { s ->
+            val tab = BrowserTab(webView = createWebView(incognito = false), isIncognito = false)
+            tab.url = s.url; tab.title = s.title.ifBlank { s.url }
+            tab.homeVisible = s.homeVisible || !s.url.startsWith("http")
+            tab.scrollY = s.scrollY; tab.restoredScrollY = s.scrollY
+            TabManager.tabs.add(tab)
+            webContainer.addView(tab.webView, FrameLayout.LayoutParams(-1, -1))
+        }
+        val active = TabManager.tabs[activeIndex.coerceIn(0, TabManager.tabs.size - 1)]
+        TabManager.activeId = active.id
+        webView = active.webView
+        TabManager.tabs.forEach {
+            it.webView.visibility =
+                if (it.id == active.id && !active.homeVisible) View.VISIBLE else View.GONE
+        }
+        if (!active.homeVisible && active.url.startsWith("http")) webView.loadUrl(active.url)
+    }
+    /** Lưu phiên: tab thường + cuộn + tab đang mở (tab ẩn danh không lưu). */
+    private fun saveSession() {
+        runCatching {
+            activeTab()?.let { it.scrollY = it.webView.scrollY; it.homeVisible = home.visibility == View.VISIBLE }
+            val normal = TabManager.tabs.filter { !it.isIncognito }
+            if (normal.isEmpty()) { SessionStore.save(emptyList(), 0); return }
+            val activeIdx = normal.indexOfFirst { it.id == TabManager.activeId }.coerceAtLeast(0)
+            SessionStore.save(normal.map {
+                SavedTab(it.url, it.title, it.scrollY, it.homeVisible)
+            }, activeIdx)
+        }
+    }
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     /** Kính lỏng xuyên thấu theo mẫu: nền trong suốt + sheen chéo + viền
      *  gradient 1.2dp/viền mảnh 0.5dp + bóng (GlassBackdropView).
@@ -168,11 +223,28 @@ class MainActivity : AppCompatActivity() {
     private fun glassBackdrop(radiusDp: Int): GlassBackdropView = GlassBackdropView(this, Theme.dark(this)).apply {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
+        transparency = Prefs.glassTransparency / 100f
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
-     *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12. */
-    private fun blurOverlayColor(): Int =
-        if (Theme.dark(this)) Color.argb(14, 18, 24, 38) else Color.argb(20, 255, 255, 255)
+     *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12.
+     *  Overlay/radius theo slider xuyên thấu: càng trong overlay càng nhẹ, blur càng sâu. */
+    private fun blurOverlayColor(): Int {
+        val t = Prefs.glassTransparency / 100f
+        return if (Theme.dark(this))
+            Color.argb((40f - t * 34f).toInt().coerceIn(6, 40), 18, 24, 38)
+        else Color.argb((52f - t * 42f).toInt().coerceIn(10, 52), 255, 255, 255)
+    }
+    private fun blurRadiusFor(): Float = 6f + Prefs.glassTransparency / 100f * 12f
+    /** Áp slider kính ngay cho thanh URL + thanh tab đáy (BlurView + viền khúc xạ). */
+    private fun applyGlassTransparency() {
+        val t = Prefs.glassTransparency / 100f
+        listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
+            blur.setOverlayColor(blurOverlayColor())
+            blur.setBlurRadius(blurRadiusFor())
+        }
+        rimOverlays.forEach { it.transparency = t }
+        blurEnabledState = null; refreshBlurState()
+    }
     private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -183,7 +255,7 @@ class MainActivity : AppCompatActivity() {
         elevation = dp(12).toFloat()
         setupWith(webContainer,
             if (Build.VERSION.SDK_INT >= 31) RenderEffectBlur() else RenderScriptBlur(this@MainActivity))
-        setBlurRadius(14f)
+        setBlurRadius(blurRadiusFor())
         setOverlayColor(blurOverlayColor())
     }
     /** Hai vầng sáng radial dịu sau Home (trên sau logo + sát đáy), không chặn chạm. */
@@ -217,7 +289,10 @@ class MainActivity : AppCompatActivity() {
             color = Color.argb(110, 255, 255, 255)
         }
         private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        init { isClickable = false; isFocusable = false }
+        /** Đồng bộ slider xuyên thấu: kính càng trong, viền/khúc xạ càng dịu. */
+        var transparency: Float = Prefs.glassTransparency / 100f
+            set(v) { field = v.coerceIn(0.10f, 1.0f); invalidate() }
+        init { isClickable = false; isFocusable = false; rimOverlays.add(this) }
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             rimPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
@@ -230,6 +305,8 @@ class MainActivity : AppCompatActivity() {
                 floatArrayOf(0f, 0.28f, 0.72f, 1f), Shader.TileMode.CLAMP)
         }
         override fun onDraw(canvas: Canvas) {
+            val edgeAlpha = (255f * (1.34f - transparency * 0.5f)).toInt().coerceIn(90, 255)
+            rimPaint.alpha = edgeAlpha; innerPaint.alpha = edgeAlpha; refractionPaint.alpha = edgeAlpha
             val inset = rimPaint.strokeWidth / 2f
             val r = dp(radiusDp).toFloat()
             val rect = RectF(inset, inset, width - inset, height - inset)
@@ -358,10 +435,12 @@ class MainActivity : AppCompatActivity() {
         webContainer.addView(tab.webView, FrameLayout.LayoutParams(-1, -1))
         switchTab(tab)
         if (!url.isNullOrBlank()) navigate(url) else showHome()
+        saveSession()
         toast(if (incognito) "Tab ẩn danh mới" else "Tab mới")
     }
     private fun switchTab(tab: BrowserTab) {
-        activeTab()?.let { if (it.id != tab.id) { it.capture(); it.homeVisible = home.visibility == View.VISIBLE } }
+        activeTab()?.let { if (it.id != tab.id) { it.capture(); it.homeVisible = home.visibility == View.VISIBLE; it.scrollY = it.webView.scrollY } }
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         TabManager.activeId = tab.id
         webView = tab.webView
         TabManager.tabs.forEach { it.webView.visibility = if (it.id == tab.id && !tab.homeVisible) View.VISIBLE else View.GONE }
@@ -371,7 +450,10 @@ class MainActivity : AppCompatActivity() {
         floatingBtn.visibility = View.GONE
         urlField.setText(tab.url)
         if (tab.homeVisible || tab.url.isBlank()) showHome() else hideHome()
-        layoutBars(); syncAddressChrome()
+        // Tab khôi phục dạng suspended: chọn tới mới tải, cuộn khôi phục ở onPageFinished.
+        if (!tab.homeVisible && tab.url.startsWith("http") && tab.webView.url.isNullOrBlank())
+            tab.webView.loadUrl(tab.url)
+        layoutBars(); syncAddressChrome(); saveSession()
         if (!tab.homeVisible && tab.url.isNotBlank()) scanNextEpisode()
     }
     private fun closeTab(tab: BrowserTab) {
@@ -395,7 +477,7 @@ class MainActivity : AppCompatActivity() {
             switchTab(t); showHome(); return
         }
         if (wasActive) TabManager.active?.let { switchTab(it) }
-        updateTabButton(); syncAddressChrome()
+        updateTabButton(); syncAddressChrome(); saveSession()
     }
     private fun showTabGrid() {
         TabGridDialog(this,
@@ -591,6 +673,17 @@ class MainActivity : AppCompatActivity() {
             if (!hasPage) { toast("Mở trang web rồi chọn nấc chặn QC cho trang đó"); return@row }
             showAdBlockLevelDialog(pageForQc)
         }
+        // Hồ sơ Vượt chặn theo host: lưu mode hiện tại, quay lại host tự áp.
+        val profile = if (hasPage) ProxyProfiles.profileFor(pageForQc) else null
+        row(R.drawable.ic_menu_shield, "Hồ sơ Vượt chặn — Trang này",
+            when {
+                !hasPage -> "Mở trang web để lưu hồ sơ cho trang đó"
+                profile != null -> "Đã lưu: ${profile.name} (chạm để đổi/xóa)"
+                else -> "Chưa lưu — chạm để lưu mode ${BypassManager.mode.name} cho host này"
+            }, profile != null) {
+            if (!hasPage) { toast("Mở trang web rồi lưu hồ sơ Vượt chặn cho trang đó"); return@row }
+            showProxyProfileDialog(pageForQc)
+        }
         val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
         popup = PopupWindow(col, menuWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
             isFocusable = true; isOutsideTouchable = true; elevation = 24f
@@ -620,6 +713,51 @@ class MainActivity : AppCompatActivity() {
                 toast("Chặn QC trang này: ${next.label}")
                 webView.reload()
             }.setNegativeButton("Hủy", null).show()
+    }
+    private fun showProxyProfileDialog(page: String) {
+        val host = AdBlockManager.hostOf(page)
+        val cur = ProxyProfiles.profileFor(page)
+        val labels = arrayOf(
+            "Lưu mode hiện tại (${BypassManager.mode.name}) cho $host",
+            "Xóa hồ sơ của $host")
+        AlertDialog.Builder(this)
+            .setTitle("Hồ sơ Vượt chặn" + if (cur != null) " — đang lưu ${cur.name}" else "")
+            .setItems(labels) { _, i ->
+                if (i == 0) {
+                    ProxyProfiles.save(page, BypassManager.mode)
+                    lastProxyProfileHost = host
+                    toast("Đã lưu hồ sơ ${BypassManager.mode.name} cho $host")
+                } else {
+                    ProxyProfiles.clear(page)
+                    if (lastProxyProfileHost == host) lastProxyProfileHost = ""
+                    toast("Đã xóa hồ sơ Vượt chặn của $host")
+                }
+            }.setNegativeButton("Hủy", null).show()
+    }
+    /** Điều hướng tới host có hồ sơ: tự áp mode qua BypassManager, guard chống reload-loop.
+     *  Đường proxy riêng của Trình phát (ProxyHttpDataSource) đọc BypassManager.currentProxy()
+     *  nên tự đi theo hồ sơ, không sửa luồng phát. */
+    private fun maybeApplyProxyProfile(url: String?) {
+        if (url.isNullOrBlank() || !url.startsWith("http")) return
+        val host = AdBlockManager.hostOf(url); if (host.isBlank()) return
+        val profile = ProxyProfiles.profileFor(url) ?: return
+        if (profile == BypassManager.mode || host == lastProxyProfileHost) return
+        lastProxyProfileHost = host
+        when {
+            profile == BypassMode.AUTO_PROXY && BypassManager.autoHost.isBlank() -> huntProxy()
+            profile == BypassMode.MANUAL_PROXY &&
+                (BypassManager.manualHost.isBlank() || BypassManager.manualPort <= 0) ->
+                toast("Hồ sơ $host cần proxy tay — nhập Host/Port trong Cài đặt")
+            else -> {
+                BypassManager.mode = profile; BypassManager.apply(); updateShield()
+                toast("Đã áp hồ sơ Vượt chặn ${profile.name} cho $host")
+                val now = System.currentTimeMillis()
+                if (now > proxyReloadGuardUntil) {
+                    proxyReloadGuardUntil = now + 8000
+                    handler.postDelayed({ if (!isFinishing && !isDestroyed) webView.reload() }, 350)
+                }
+            }
+        }
     }
     private fun showVideoPicker() {
         val videos = detectedVideos.sortedWith(compareByDescending<DetectedVideo> { it.score }
@@ -805,7 +943,8 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Smart sniffer state (thread-safe) ----------
     private fun resetDetectedVideos() {
-        playbackSessionId++; blobOnlySource = false
+        playbackSessionId++; Prefs.sessionCounter = playbackSessionId
+        blobOnlySource = false
         detectedVideos.clear(); detectedVideoUrl = null
         detectedVideoHeaders = emptyMap(); streamPriority = Int.MAX_VALUE
         bestVideoScore = Int.MIN_VALUE
@@ -1798,9 +1937,11 @@ class MainActivity : AppCompatActivity() {
             if (tab != null && url != null) { tab.url = url }
             if (view !== webView) return
             currentPageUrl = url ?: ""
+            antiAdblockRunnable?.let { handler.removeCallbacks(it) }
             resetDetectedVideos(); nextEpisodeUrl = null
             progress.visibility = View.VISIBLE
             if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
+            maybeApplyProxyProfile(url)
         }
         override fun onPageFinished(view: WebView?, url: String?) {
             val tab = TabManager.tabs.firstOrNull { it.webView === view }
@@ -1824,8 +1965,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Theme.sub(this@MainActivity))
                 scanNextEpisode()
+                scheduleAntiAdblockHint(url)
             }
-            syncAddressChrome()
+            // Khôi phục cuộn 1 lần cho tab vừa tải lại sau khởi động/chọn tab suspended.
+            activeTab()?.let { t ->
+                if (t.restoredScrollY > 0) {
+                    val y = t.restoredScrollY; t.restoredScrollY = 0
+                    handler.postDelayed({ if (!isFinishing && !isDestroyed) webView.scrollTo(0, y) }, 600)
+                }
+            }
+            syncAddressChrome(); saveSession()
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame != true) return
@@ -1841,6 +1990,57 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+    /** Host kẹt anti-adblock: sau ~6s có dấu hiệu Server/player mà không ra
+     *  video/iframe/stream và lọc đang bật -> gợi ý 1 chạm, tối đa 1 lần/host/phiên. */
+    private fun scheduleAntiAdblockHint(url: String) {
+        val host = AdBlockManager.hostOf(url)
+        if (host.isBlank() || host in antiAdblockHintedHosts) return
+        if (AdBlockManager.levelFor(url) == AdBlockLevel.OFF) return
+        if (AdBlockManager.isCleanDomain(url)) return
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            if (isFinishing || isDestroyed || theater || customView != null) return@Runnable
+            if (AdBlockManager.hostOf(currentPageUrl) != host) return@Runnable
+            if (home.visibility == View.VISIBLE) return@Runnable
+            if (detectedVideos.isNotEmpty() || detectedVideoUrl != null ||
+                videoDuration > 0 || blobOnlySource) return@Runnable
+            if (AdBlockManager.levelFor(currentPageUrl) == AdBlockLevel.OFF) return@Runnable
+            webView.evaluateJavascript(
+                """(function(){try{
+                  var sign=/server\s*#?\s*\d|chon server|chọn server|tap\s*\d+\b|tập\s*\d+/i
+                    .test((document.body&&document.body.innerText||'').slice(0,4000))||
+                    !!document.querySelector('.jwplayer,.video-js,.plyr,.art-video-player,.dplayer,#player,.player-container');
+                  if(!sign)return '0';
+                  if(document.querySelector('video'))return '0';
+                  var frames=document.querySelectorAll('iframe');
+                  for(var i=0;i<frames.length;i++){var r=frames[i].getBoundingClientRect();
+                    if(r.width>=300&&r.height>=150)return '0';}
+                  return '1';}catch(e){return '0';}})();"""
+            ) { res -> if (res == "\"1\"") showAntiAdblockHint(host) }
+        }
+        antiAdblockRunnable = r
+        handler.postDelayed(r, 6000)
+    }
+    private fun showAntiAdblockHint(host: String) {
+        if (host in antiAdblockHintedHosts || isFinishing || isDestroyed) return
+        antiAdblockHintedHosts.add(host)
+        val cur = AdBlockManager.levelFor(currentPageUrl)
+        val lower = AdBlockLevel.values()[(cur.ordinal - 1).coerceAtLeast(0)]
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Trang có thể đang chặn trình phát")
+            .setMessage("$host chưa hiện video sau vài giây ở nấc chặn QC ${cur.label}. " +
+                "Hạ nấc hoặc tắt lọc riêng trang này rồi tải lại?")
+            .setPositiveButton("Hạ xuống ${lower.label}") { _, _ ->
+                AdBlockManager.setLevelForHost(currentPageUrl, lower)
+                toast("Chặn QC trang này: ${lower.label}"); webView.reload()
+            }
+            .setNegativeButton("Bỏ qua", null)
+        if (lower != AdBlockLevel.OFF) builder.setNeutralButton("Tắt lọc trang này") { _, _ ->
+            AdBlockManager.setLevelForHost(currentPageUrl, AdBlockLevel.OFF)
+            toast("Đã tắt chặn QC cho $host"); webView.reload()
+        }
+        builder.show()
     }
     private fun huntProxy() {
         toast("DPI không qua, đang săn Proxy Free...")
@@ -1948,6 +2148,115 @@ class MainActivity : AppCompatActivity() {
         }
         wrap.addView(box); return wrap
     }
+    /** Slider độ xuyên thấu kính 10–100% + preset + live preview thanh kính thật trên dải màu. */
+    private fun glassSettingsRow(): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(12)) }
+        val title = label("Độ xuyên thấu kính: ${Prefs.glassTransparency}%", 15f, Theme.text(this))
+        box.addView(title)
+        // Preview: dải màu poster mẫu + viên thuốc GlassBackdropView thật + chữ mẫu.
+        val preview = FrameLayout(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#DB2777"),
+                    Color.parseColor("#F59E0B"))).apply { cornerRadius = dp(14).toFloat() }
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(14).toFloat())
+                }
+            }
+        }
+        val previewGlass = glassBackdrop(22)
+        preview.addView(previewGlass, FrameLayout.LayoutParams(-1, dp(44)).apply {
+            leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10); bottomMargin = dp(10) })
+        preview.addView(label("KinoX  •  thanh kính mẫu", 14f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            setShadowLayer(4f, 0f, 1f, Color.argb(140, 0, 0, 0))
+        }, FrameLayout.LayoutParams(-1, dp(44)).apply {
+            leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10) })
+        box.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(10) })
+        val seek = SeekBar(this).apply {
+            max = 90; progress = Prefs.glassTransparency - 10
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val v = p + 10
+                    Prefs.glassTransparency = v
+                    title.text = "Độ xuyên thấu kính: $v%"
+                    previewGlass.transparency = v / 100f
+                    applyGlassTransparency()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        box.addView(seek, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        val presets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Trong veo" to 90, "Cân bằng" to 68, "Đậm" to 35).forEach { (name, v) ->
+            presets.addView(Button(this).apply {
+                text = name; textSize = 13f
+                background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
+                setTextColor(Theme.text(this@MainActivity))
+                setOnClickListener {
+                    Prefs.glassTransparency = v
+                    seek.progress = v - 10
+                    title.text = "Độ xuyên thấu kính: $v%"
+                    previewGlass.transparency = v / 100f
+                    applyGlassTransparency()
+                }
+            }, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                leftMargin = dp(3); rightMargin = dp(3) })
+        }
+        box.addView(presets, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        return box
+    }
+    /** URL danh sách chặn từ xa (ETag + cache); trống = chỉ danh sách tích hợp. */
+    private fun blocklistSettingsRow(): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(12)) }
+        box.addView(label("Danh sách chặn từ xa", 15f, Theme.text(this)))
+        val status = label(
+            if (AdBlockManager.remoteDomains.isEmpty()) "Đang dùng danh sách tích hợp"
+            else "Cache: ${AdBlockManager.remoteDomains.size} domain",
+            12f, Theme.sub(this))
+        val input = EditText(this).apply {
+            hint = "URL HTTPS (để trống = tích hợp)"
+            setText(Prefs.remoteBlocklistUrl); setTextColor(Theme.text(this@MainActivity))
+            textSize = 13f; inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+        box.addView(input)
+        box.addView(Button(this).apply {
+            text = "Lưu & cập nhật danh sách"
+            background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
+            setTextColor(Theme.text(this@MainActivity))
+            setOnClickListener {
+                val url = input.text.toString().trim()
+                if (url != Prefs.remoteBlocklistUrl) Prefs.remoteBlocklistEtag = ""
+                Prefs.remoteBlocklistUrl = url
+                if (!url.startsWith("https://")) {
+                    toast(if (url.isBlank()) "Đã xóa URL — dùng danh sách tích hợp"
+                          else "URL phải bắt đầu bằng https://")
+                    return@setOnClickListener
+                }
+                status.text = "Đang tải danh sách…"
+                scope.launch {
+                    val n = withContext(Dispatchers.IO) { RemoteBlocklist.refresh() }
+                    if (n != null) {
+                        status.text = "Cache: $n domain"
+                        toast("Đã cập nhật danh sách chặn: $n domain")
+                        if (home.visibility != View.VISIBLE) webView.reload()
+                    } else {
+                        status.text = if (AdBlockManager.remoteDomains.isEmpty())
+                            "Tải lỗi/chưa đổi — đang dùng danh sách tích hợp"
+                        else "Tải lỗi/chưa đổi — giữ cache ${AdBlockManager.remoteDomains.size} domain"
+                        toast("Không tải được danh sách mới, giữ bản cũ")
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(6) })
+        box.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        return box
+    }
     private fun showSettings() {
         val dialog = BottomSheetDialog(this)
         val scroll = ScrollView(this)
@@ -1961,7 +2270,8 @@ class MainActivity : AppCompatActivity() {
             segmentRow("Thanh địa chỉ", listOf("Mép trên", "Mép dưới"), if (Prefs.addressBottom) 1 else 0) {
                 Prefs.addressBottom = it == 1; layoutBars() },
             switchRow("Ép nền tối cho web", Prefs.forceDarkWeb) { setForceDark(it) },
-            switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) }))
+            switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) },
+            glassSettingsRow()))
         col.addView(card("TRẢI NGHIỆM XEM",
             switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlockLevel != AdBlockLevel.OFF) {
                 Prefs.adBlockLevel = if (it) Prefs.adBlockLastLevel else AdBlockLevel.OFF; webView.reload() },
@@ -1972,7 +2282,8 @@ class MainActivity : AppCompatActivity() {
                 if (home.visibility != View.VISIBLE) webView.reload() },
             segmentRow("Nhảy Intro", listOf("60s", "85s", "90s", "120s"),
                 listOf(60, 85, 90, 120).indexOf(Prefs.introSkip).coerceAtLeast(0)) {
-                Prefs.introSkip = listOf(60, 85, 90, 120)[it] }))
+                Prefs.introSkip = listOf(60, 85, 90, 120)[it] },
+            blocklistSettingsRow()))
         val manualBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(6), dp(14), dp(12))
             visibility = if (BypassManager.mode == BypassMode.MANUAL_PROXY) View.VISIBLE else View.GONE }
         val hostIn = EditText(this).apply { hint = "Host"; setText(BypassManager.manualHost); setTextColor(Theme.text(this@MainActivity)) }
@@ -2035,7 +2346,7 @@ class MainActivity : AppCompatActivity() {
         }.setNegativeButton("Hủy", null).show()
     }
     override fun onPause() {
-        super.onPause()
+        super.onPause(); saveSession()
         // Phát nền: KHÔNG webView.onPause() khi đang phát, để tiếng chạy tiếp khi khóa màn hình.
         if (videoDuration > 0 && !isIncognitoActive())
             webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }

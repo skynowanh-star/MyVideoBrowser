@@ -38,6 +38,10 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
     private var blurBitmap: Bitmap? = null
     var fastScrim: Boolean = false
         set(v) { field = v; if (v) blurBitmap = null; invalidate() }
+    /** Độ xuyên thấu 0.10–1.0 (slider Cài đặt, mặc định 0.68 ≈ mức v1.1.3).
+     *  Càng cao càng trong: fill nhẹ đi, rim/sheen dịu lại; fastScrim giữ đục để đọc chữ. */
+    var transparency: Float = 0.68f
+        set(v) { field = v.coerceIn(0.10f, 1.0f); invalidate() }
     fun setBlurBitmap(b: Bitmap?) { if (!fastScrim) { blurBitmap = b; invalidate() } }
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = 205 }
     private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -123,7 +127,12 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
             canvas.drawBitmap(bmp, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), bitmapPaint)
             canvas.restoreToCount(save)
         }
-        fillPaint.alpha = if (fastScrim) 235 else 120; canvas.drawPath(path, fillPaint)
+        val t = transparency
+        fillPaint.alpha = if (fastScrim) 235 else (170f - t * 90f).toInt().coerceIn(60, 200)
+        val edgeAlpha = (255f * (1.34f - t * 0.5f)).toInt().coerceIn(90, 255)
+        sheenPaint.alpha = edgeAlpha; refractionPaint.alpha = edgeAlpha
+        rimPaint.alpha = edgeAlpha; innerPaint.alpha = edgeAlpha; highlightPaint.alpha = edgeAlpha
+        canvas.drawPath(path, fillPaint)
         canvas.drawPath(path, sheenPaint)
         canvas.drawPath(path, refractionPaint)
         drawAgslRefraction(canvas)
@@ -141,17 +150,18 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
         if (fastScrim || Build.VERSION.SDK_INT < 33) return
         runCatching {
             val shader = (agslShader as? RuntimeShader) ?: RuntimeShader(
-                "uniform float2 iResolution; uniform float iPhase;" +
+                "uniform float2 iResolution; uniform float iPhase; uniform float iGlass;" +
                 "half4 main(float2 c) { float x = c.x / iResolution.x;" +
                 " float edge = pow(abs(x - 0.5) * 2.0, 3.0);" +
                 " float wave = 0.5 + 0.5 * sin((x + iPhase) * 6.2831);" +
-                " return half4(1.0, 1.0, 1.0, edge * 0.16 + wave * 0.03); }"
+                " return half4(1.0, 1.0, 1.0, (edge * 0.16 + wave * 0.03) * iGlass); }"
             ).also { agslShader = it }
             val now = System.currentTimeMillis()
             if (now - lastAgslUpdate >= 200L) {
                 lastAgslUpdate = now
                 shader.setFloatUniform("iResolution", width.toFloat(), height.toFloat())
                 shader.setFloatUniform("iPhase", (now % 4000L) / 4000f)
+                shader.setFloatUniform("iGlass", 1.1f - transparency * 0.5f)
             }
             agslPaint.shader = shader
             canvas.drawPath(path, agslPaint)

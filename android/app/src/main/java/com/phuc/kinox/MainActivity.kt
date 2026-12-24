@@ -532,6 +532,11 @@ class MainActivity : AppCompatActivity() {
         addJavascriptInterface(Bridge(), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        // Viewport căn giữa full width: không vệt đen lệch một bên.
+        isHorizontalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+        translationX = 0f; scaleX = 1f; scaleY = 1f
+        setPadding(0, 0, 0, 0)
         setOnScrollChangeListener { _, _, scrollY, _, oldY -> onPageScroll(scrollY - oldY, scrollY) }
         visibility = View.GONE
     }
@@ -546,10 +551,28 @@ class MainActivity : AppCompatActivity() {
             wv.settings.loadWithOverviewMode = true
         } else {
             wv.settings.userAgentString = defaultUa
-            wv.settings.useWideViewPort = false
-            wv.settings.loadWithOverviewMode = false
+            // Wide viewport + overview: trang vừa đúng bề ngang, không dồn lệch/cắt mép.
+            wv.settings.useWideViewPort = true
+            wv.settings.loadWithOverviewMode = true
         }
+        wv.settings.textZoom = 100
+        wv.translationX = 0f; wv.scaleX = 1f; wv.scaleY = 1f
     }
+    /** Chống lệch khung: meta viewport device-width + body không tràn ngang. */
+    private val viewportGuardJs: String =
+        "(function(){try{var m=document.querySelector('meta[name=viewport]');" +
+        "if(!m){m=document.createElement('meta');m.name='viewport';" +
+        "(document.head||document.documentElement).appendChild(m);}" +
+        "if(!/width=device-width/.test(m.content||''))" +
+        "m.content='width=device-width,initial-scale=1,viewport-fit=cover';" +
+        "var st=document.getElementById('kinox-viewport');" +
+        "if(!st){st=document.createElement('style');st.id='kinox-viewport';" +
+        "(document.head||document.documentElement).appendChild(st);" +
+        "st.textContent='html,body{margin:0!important;padding-left:0!important;" +
+        "padding-right:0!important;max-width:100%!important;overflow-x:hidden!important}';}" +
+        "if(document.documentElement.scrollLeft)document.documentElement.scrollLeft=0;" +
+        "if(document.body&&document.body.scrollLeft)document.body.scrollLeft=0;" +
+        "}catch(e){}})();"
     private fun forceDarkJs(): String = if (Prefs.forceDarkWeb && !theater)
         """(function(){var st=document.getElementById('kinox-force-dark');if(!st){st=document.createElement('style');st.id='kinox-force-dark';(document.head||document.documentElement).appendChild(st);}st.textContent='html{filter:invert(90%) hue-rotate(180deg)!important;background:#111!important}img,video,picture,iframe,canvas{filter:invert(100%) hue-rotate(180deg)!important}';})();"""
     else """(function(){var st=document.getElementById('kinox-force-dark');if(st)st.remove();})();"""
@@ -965,8 +988,20 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels) { _, i -> openPlayer(videos[i]) }
             .setNegativeButton("Hủy", null).show()
     }
+    /** YouTube feed/trang chủ: ẩn nút Trình phát, chỉ /watch|/shorts|/live|/embed. */
+    private fun isYouTubeNonWatchPage(): Boolean {
+        val u = runCatching { Uri.parse(webView.url ?: currentPageUrl) }.getOrNull() ?: return false
+        val host = u.host ?: ""; val path = u.path ?: ""
+        return (host == "youtube.com" || host.endsWith(".youtube.com")) &&
+            !path.startsWith("/watch") && !path.startsWith("/shorts") &&
+            !path.startsWith("/live") && !path.startsWith("/embed")
+    }
     /** Debounce hiện 400ms + grace giữ nút 4s khi đổi server/iframe reload. */
     private fun showFloatingBtn() {
+        if (isYouTubeNonWatchPage()) {
+            if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
+            floatingCandidateSince = 0L; return
+        }
         lastVideoSignalAt = System.currentTimeMillis()
         floatingHideRunnable?.let { handler.removeCallbacks(it) }
         floatingHideRunnable = null
@@ -978,6 +1013,7 @@ class MainActivity : AppCompatActivity() {
         if (wait <= 0) { floatingBtn.visibility = View.VISIBLE; return }
         handler.postDelayed({
             if (System.currentTimeMillis() - lastVideoSignalAt < 4000 &&
+                !isYouTubeNonWatchPage() &&
                 home.visibility != View.VISIBLE && !theater && customView == null)
                 floatingBtn.visibility = View.VISIBLE
         }, wait)
@@ -997,6 +1033,9 @@ class MainActivity : AppCompatActivity() {
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
             text = "Trình phát"; setTextColor(Color.WHITE); textSize = 14f
+            isAllCaps = false; isSingleLine = true; includeFontPadding = false
+            minWidth = 0; minimumWidth = 0
+            setPadding(dp(18), 0, dp(18), 0)
             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
             compoundDrawablePadding = dp(6)
             background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
@@ -1005,7 +1044,7 @@ class MainActivity : AppCompatActivity() {
             setOnLongClickListener { showVideoPicker(); true }
         }
         root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.TOP or Gravity.END).apply {
-            rightMargin = dp(14); topMargin = dp(118) })
+            rightMargin = dp(16); topMargin = dp(118) })
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
@@ -1136,7 +1175,23 @@ class MainActivity : AppCompatActivity() {
         }
         val topPad = if (bottom) topSafe + dp(6) else topSafe + dp(56)
         val botPad = if (bottom) navSafe + dp(124) else navSafe + dp(70)
-        TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, 0) }; home.setPadding(0, topPad, 0, botPad)
+        if (::webContainer.isInitialized) {
+            webContainer.setPadding(0, 0, 0, 0)
+            webContainer.translationX = 0f; webContainer.scaleX = 1f; webContainer.scaleY = 1f
+            (webContainer.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                width = -1; height = -1; leftMargin = 0; rightMargin = 0
+                gravity = Gravity.FILL
+            }
+        }
+        TabManager.tabs.forEach {
+            it.webView.setPadding(0, topPad, 0, 0)
+            it.webView.translationX = 0f; it.webView.scaleX = 1f; it.webView.scaleY = 1f
+            (it.webView.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                width = -1; height = -1; leftMargin = 0; rightMargin = 0
+                gravity = Gravity.FILL
+            }
+        }
+        home.setPadding(0, topPad, 0, botPad)
         if (::floatingBtn.isInitialized)
             (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin =
                 navSafe + if (bottom) dp(196) else dp(136)
@@ -2205,7 +2260,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed &&
                             home.visibility != View.VISIBLE && !theater && customView == null) {
-                            floatingBtn.visibility = View.VISIBLE
+                            showFloatingBtn()
                         }
                         if (!isFinishing && !isDestroyed) maybeAutoPlay()
                     }
@@ -2256,6 +2311,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 view?.evaluateJavascript(adBlockJs(url), null)
             }
             view?.evaluateJavascript(forceDarkJs(), null)
+            view?.evaluateJavascript(viewportGuardJs, null)
             if (view !== webView) return
             currentPageUrl = url ?: ""
             progress.visibility = View.GONE
@@ -2286,6 +2342,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 if (!url.isNullOrBlank() && url.startsWith("http")) {
                     currentPageUrl = url
                     scheduleAntiAdblockHint(url)
+                    if (isYouTubeNonWatchPage() && ::floatingBtn.isInitialized)
+                        floatingBtn.visibility = View.GONE
                 }
             }
         }
@@ -2444,7 +2502,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 exitFullscreen(); layoutBars()
                 if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
-                    floatingBtn.visibility = View.VISIBLE
+                    showFloatingBtn()
             }
         }
     }

@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var currentUserAgent = ""
     @Volatile private var blobOnlySource = false
     private var barsHidden = false
+    private var islandSavedUrl: String? = null // v1.2.7 Dynamic Island: giữ URL đầy đủ khi thu gọn
     private var scrollAccum = 0
     private var statusInset = 0
     private var navInset = 0
@@ -439,7 +440,7 @@ class MainActivity : AppCompatActivity() {
         if (::home.isInitialized && home.visibility == View.VISIBLE) {
             if (barsHidden) setBarsHidden(false); scrollAccum = 0; return
         }
-        // v1.2.6: thanh URL tự ẩn sớm khi cuộn xuống đọc trang (feedback cấn mắt),
+        // v1.2.7: cuộn xuống thanh URL thu gọn Dynamic Island (không ẩn hẳn),
         // hiện lại khi cuộn lên hoặc về đầu trang.
         if (scrollY in 0..dp(4) && barsHidden) { scrollAccum = 0; setBarsHidden(false); return }
         scrollAccum += dy
@@ -448,14 +449,56 @@ class MainActivity : AppCompatActivity() {
         else if ((dy > 0 && scrollAccum < 0) || (dy < 0 && scrollAccum > 0)) scrollAccum = dy
         refreshBlurState()
     }
+    // v1.2.7 (Phúc chốt): thanh URL KHÔNG ẩn hẳn — thu gọn kiểu Dynamic Island:
+    // viên thuốc nhỏ giữa trên chỉ hiện domain ngắn, chạm vào bung full để nhập,
+    // cuộn lên đầu trang tự bung lại. Chỉ animate scale/alpha 220ms, không layout
+    // lại liên tục nên không giật/nóng.
     private fun setBarsHidden(hidden: Boolean) {
+        if (barsHidden == hidden && addressBar.scaleX == if (hidden) 0.45f else 1f) return
         barsHidden = hidden
-        val bottom = Prefs.addressBottom
-        addressBar.animate().translationY(if (hidden) (if (bottom) dp(70) else -dp(70)).toFloat() else 0f)
-            .alpha(if (hidden) 0f else 1f).setDuration(220).start()
-        // Thanh đáy luôn hiện: chạm vào là thanh URL hiện lại.
+        if (hidden) {
+            if (::urlField.isInitialized && islandSavedUrl == null) {
+                islandSavedUrl = urlField.text?.toString().orEmpty()
+                urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
+                urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
+                urlField.isFocusable = false; urlField.isFocusableInTouchMode = false
+            }
+            pinBtn.visibility = View.GONE; reloadBtn.visibility = View.GONE
+        } else {
+            islandSavedUrl?.let { saved ->
+                urlField.setText(saved); islandSavedUrl = null
+            }
+            if (::urlField.isInitialized) {
+                urlField.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                urlField.isFocusable = true; urlField.isFocusableInTouchMode = true
+            }
+            syncAddressChrome()
+        }
+        addressBar.pivotX = addressBar.width / 2f
+        addressBar.pivotY = if (Prefs.addressBottom) addressBar.height.toFloat() else 0f
+        addressBar.animate()
+            .scaleX(if (hidden) 0.45f else 1f)
+            .scaleY(if (hidden) 0.8f else 1f)
+            .translationY(0f).alpha(1f)
+            .setDuration(220).start()
+        // Thanh đáy luôn hiện.
         if (::toolbarWrap.isInitialized) toolbarWrap.animate()
             .translationY(0f).alpha(1f).setDuration(220).start()
+    }
+    private fun shortDomain(raw: String): String {
+        val host = runCatching { android.net.Uri.parse(
+            if (raw.contains("://")) raw else "https://$raw").host }.getOrNull()
+        return host?.removePrefix("www.")?.takeIf { it.isNotBlank() } ?: raw.take(24)
+    }
+    // Chạm viên thuốc thu gọn -> bung full + focus nhập URL.
+    private fun expandIslandForEdit() {
+        if (!barsHidden) return
+        scrollAccum = 0; setBarsHidden(false)
+        urlField.post {
+            urlField.requestFocus(); urlField.selectAll()
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .showSoftInput(urlField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }
     }
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(incognito: Boolean = false): WebView = WebView(this).apply {
@@ -650,6 +693,7 @@ class MainActivity : AppCompatActivity() {
             setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+            setOnClickListener { expandIslandForEdit() }
             setOnEditorActionListener { _, _, _ -> navigate(urlField.text.toString()); true }
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -680,6 +724,7 @@ class MainActivity : AppCompatActivity() {
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE }
         addressBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
+        addressBar.setOnClickListener { expandIslandForEdit() }
         root.addView(addressBar, FrameLayout.LayoutParams(-1, -2).apply { leftMargin = dp(16); rightMargin = dp(16) })
     }
     private fun navIconBtn(iconRes: Int, desc: String, click: () -> Unit) = ImageButton(this).apply {
@@ -1162,7 +1207,7 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
                 .hideSoftInputFromWindow(urlField.windowToken, 0)
         }
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
         addressBar.visibility = View.GONE
         toolbarWrap.animate().cancel(); toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f
         toolbarWrap.visibility = View.VISIBLE
@@ -1173,7 +1218,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun hideHome() {
         home.visibility = View.GONE; homeGlow?.visibility = View.GONE; webView.visibility = View.VISIBLE
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
         addressBar.visibility = View.VISIBLE
         activeTab()?.homeVisible = false
         syncAddressChrome()

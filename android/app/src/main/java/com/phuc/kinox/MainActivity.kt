@@ -461,12 +461,10 @@ class MainActivity : AppCompatActivity() {
         lastIslandToggleAt = now
         barsHidden = hidden
         glassBackdrops.forEach { it.scrollingFreeze = true } // kính tĩnh khi chuyển trạng thái
-        handler.postDelayed({ if (!isScrolling) { glassBackdrops.forEach { it.scrollingFreeze = false; it.invalidate() }; refreshBlurState() } }, 300)
+        handler.postDelayed({ if (!isScrolling) { glassBackdrops.forEach { it.scrollingFreeze = false }; refreshBlurState() } }, 300)
         if (hidden) {
             if (::urlField.isInitialized && islandSavedUrl == null) {
                 islandSavedUrl = urlField.text?.toString().orEmpty()
-                urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
-                urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
                 urlField.isFocusable = false; urlField.isFocusableInTouchMode = false
             }
             pinBtn.visibility = View.GONE; reloadBtn.visibility = View.GONE
@@ -482,11 +480,19 @@ class MainActivity : AppCompatActivity() {
         }
         addressBar.pivotX = addressBar.width / 2f
         addressBar.pivotY = if (Prefs.addressBottom) addressBar.height.toFloat() else 0f
+        addressBar.setLayerType(View.LAYER_TYPE_HARDWARE, null) // 60fps, không vẽ lại kính mỗi frame
         addressBar.animate()
             .scaleX(if (hidden) 0.55f else 1f)
             .scaleY(if (hidden) 0.95f else 1f)
             .translationY(0f).alpha(1f)
-            .setDuration(180).start()
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+            .setDuration(180)
+            .withEndAction {
+                if (barsHidden && islandSavedUrl != null) {
+                    urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
+                    urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
+                }
+            }.start()
         // Thanh đáy luôn hiện.
         if (::toolbarWrap.isInitialized) toolbarWrap.animate()
             .translationY(0f).alpha(1f).setDuration(220).start()

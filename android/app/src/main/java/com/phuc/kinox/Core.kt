@@ -132,6 +132,11 @@ object AdBlockManager {
     }
     fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
     fun levelFor(url: String?): AdBlockLevel {
+        val raw = rawLevelFor(url)
+        val canFull = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlock() == true
+        return com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
+    }
+    fun rawLevelFor(url: String?): AdBlockLevel {
         val host = hostOf(url)
         if (host.isNotBlank()) {
             for (e in Prefs.adBlockHostLevels) {
@@ -170,7 +175,10 @@ object AdBlockManager {
         val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
         val doms = if (level == AdBlockLevel.LIGHT) lightDomains else domains
         if (doms.any { host == it || host.endsWith(".$it") }) return true
-        if (host.isNotBlank() && remoteDomains.isNotEmpty()) {
+        val canRemote = com.phuc.kinox.license.KinoXVipGate.allowRemoteBlocklist(
+            com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlock() == true
+        )
+        if (canRemote && host.isNotBlank() && remoteDomains.isNotEmpty()) {
             var h = host
             while (true) {
                 if (h in remoteDomains) return true
@@ -357,8 +365,14 @@ object BypassManager {
     var manualUser: String get() = Prefs.sp.getString("bypass_manual_user", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_user", v).apply()
     var manualPass: String get() = Prefs.sp.getString("bypass_manual_pass", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_pass", v).apply()
 
+    /** Mode hiệu lực sau VIP gate bit12: Free chỉ dùng OFF/DPI cơ bản, VIP mở Auto/Manual Proxy. */
+    fun effectiveMode(): BypassMode {
+        val canVip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true
+        return com.phuc.kinox.license.KinoXVipGate.effectiveBypassMode(mode, canVip)
+    }
+
     /** Proxy java.net cho ExoPlayer đi xuyên cùng cấu hình Vượt chặn; null khi tắt/thiếu endpoint. */
-    fun currentProxy(): Proxy? = when (mode) {
+    fun currentProxy(): Proxy? = when (effectiveMode()) {
         BypassMode.OFF -> null
         BypassMode.DPI -> if (LocalDpiProxy.port > 0)
             Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", LocalDpiProxy.port)) else null
@@ -368,8 +382,16 @@ object BypassManager {
             Proxy(if (manualType == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP,
                 InetSocketAddress(manualHost, manualPort)) else null
     }
+
+    /** Proxy/relay riêng cho Trình phát ExoPlayer (cần VIP bit12); Free trả null để phát trực tiếp êm ái. */
+    fun currentProxyForPlayer(): Proxy? {
+        val canVip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true
+        if (!com.phuc.kinox.license.KinoXVipGate.allowPlayerProxyRelay(canVip)) return null
+        return currentProxy()
+    }
+
     fun installProxyAuthenticator() {
-        if (mode != BypassMode.MANUAL_PROXY || manualUser.isBlank()) return
+        if (effectiveMode() != BypassMode.MANUAL_PROXY || manualUser.isBlank()) return
         Authenticator.setDefault(object : Authenticator() {
             override fun getPasswordAuthentication(): PasswordAuthentication? =
                 if (requestingHost == manualHost) PasswordAuthentication(manualUser, manualPass.toCharArray()) else null
@@ -379,7 +401,7 @@ object BypassManager {
         LocalDpiProxy.clearDnsCache()
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
         val exec = Executors.newSingleThreadExecutor()
-        when (mode) {
+        when (effectiveMode()) {
             BypassMode.OFF -> { LocalDpiProxy.stop(); ProxyController.getInstance().clearProxyOverride(exec) {} }
             BypassMode.DPI -> { val port = LocalDpiProxy.start(); if (port > 0) setProxy("127.0.0.1", port, exec) }
             BypassMode.AUTO_PROXY -> { LocalDpiProxy.stop(); if (autoHost.isNotBlank() && autoPort > 0) setProxy(autoHost, autoPort, exec) }
@@ -387,7 +409,7 @@ object BypassManager {
         }
     }
     private fun setProxy(host: String, port: Int, exec: java.util.concurrent.Executor) {
-        val scheme = if (mode == BypassMode.MANUAL_PROXY && manualType == "SOCKS5") "socks5" else "http"
+        val scheme = if (effectiveMode() == BypassMode.MANUAL_PROXY && manualType == "SOCKS5") "socks5" else "http"
         val builder = ProxyConfig.Builder().addProxyRule("$scheme://$host:$port")
         ProxyController.getInstance().setProxyOverride(builder.build(), exec) {}
     }

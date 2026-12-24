@@ -15,6 +15,9 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,6 +35,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.phuc.kinox.license.KinoXFeature
+import com.phuc.kinox.license.KinoXVipGate
+import com.phuc.kinox.license.LicenseManager
+import com.phuc.kinox.license.VipLicenseSheet
 import kotlinx.coroutines.*
 import com.google.gson.Gson
 import com.google.gson.JsonParser
@@ -127,10 +134,55 @@ class MainActivity : AppCompatActivity() {
     private var proxyReloadGuardUntil = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private lateinit var licenseManager: LicenseManager
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastOnlineReverifyMs = 0L
+
+    private fun effectiveGlassTransparency(): Int =
+        KinoXVipGate.effectiveGlassTransparency(
+            Prefs.glassTransparency,
+            if (::licenseManager.isInitialized) licenseManager.hasGlassTransparency() else false
+        )
+
+    private fun effectiveIntroSkip(): Int =
+        KinoXVipGate.effectiveIntroSkipSeconds(
+            Prefs.introSkip,
+            if (::licenseManager.isInitialized) licenseManager.hasIntroSkip() else false
+        )
+
+    private fun openVipSheet(feature: KinoXFeature? = null) {
+        VipLicenseSheet.show(this, scope, highlightFeature = feature) {
+            applyEffectiveVipState()
+        }
+    }
+
+    /** Áp lại trạng thái Free/VIP êm ái, không làm kẹt Theater hoặc Sniffer đang chạy. */
+    private fun applyEffectiveVipState() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            runCatching { applyGlassTransparency() }
+            runCatching { glassBackdrops.forEach { it.transparency = effectiveGlassTransparency() / 100f } }
+            runCatching { BypassManager.apply() }
+            runCatching { updateShield() }
+        }
+    }
+
+    private fun triggerBackgroundOnlineRecovery(force: Boolean = false) {
+        if (!::licenseManager.isInitialized || !licenseManager.hasSavedKey()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastOnlineReverifyMs < 30_000L) return
+        lastOnlineReverifyMs = now
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { licenseManager.reverifyOnline() }
+            applyEffectiveVipState()
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); Prefs.init(this)
+        licenseManager = LicenseManager.getInstance(this)
+        licenseManager.onTierChanged = { applyEffectiveVipState() }
         // sessionId Sniffer bền: bắt đầu từ bộ đếm đã lưu, phiên mới không trùng id phiên cũ.
         playbackSessionId = Prefs.sessionCounter
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -162,11 +214,16 @@ class MainActivity : AppCompatActivity() {
             try {
                 runCatching { AdBlockManager.init() }
                 WatchHistoryManager.load(); SpeedDialManager.load(); DownloadManager.init(this@MainActivity)
-                if (BypassManager.mode != BypassMode.OFF) BypassManager.apply()
-                if (Prefs.remoteBlocklistUrl.startsWith("https://"))
+                if (BypassManager.effectiveMode() != BypassMode.OFF) BypassManager.apply()
+                if (licenseManager.hasFullAdBlock() && Prefs.remoteBlocklistUrl.startsWith("https://"))
                     runCatching { RemoteBlocklist.refresh() }
+                if (licenseManager.hasSavedKey()) {
+                    runCatching { licenseManager.reverifyOnline() }
+                }
             } catch (e: Exception) { }
-            withContext(Dispatchers.Main) { buildHome(); updateShield(); syncAddressChrome() }
+            withContext(Dispatchers.Main) {
+                applyGlassTransparency(); buildHome(); updateShield(); syncAddressChrome()
+            }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -228,22 +285,22 @@ class MainActivity : AppCompatActivity() {
     private fun glassBackdrop(radiusDp: Int): GlassBackdropView = GlassBackdropView(this, Theme.dark(this)).apply {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
-        transparency = Prefs.glassTransparency / 100f
+        transparency = effectiveGlassTransparency() / 100f
         glassBackdrops.add(this)
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
      *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12.
      *  Overlay/radius theo slider xuyên thấu: càng trong overlay càng nhẹ, blur càng sâu. */
     private fun blurOverlayColor(): Int {
-        val t = Prefs.glassTransparency / 100f
+        val t = effectiveGlassTransparency() / 100f
         return if (Theme.dark(this))
             Color.argb((40f - t * 34f).toInt().coerceIn(6, 40), 18, 24, 38)
         else Color.argb((52f - t * 42f).toInt().coerceIn(10, 52), 255, 255, 255)
     }
-    private fun blurRadiusFor(): Float = 6f + Prefs.glassTransparency / 100f * 12f
+    private fun blurRadiusFor(): Float = 6f + effectiveGlassTransparency() / 100f * 12f
     /** Áp slider kính ngay cho thanh URL + thanh tab đáy (BlurView + viền khúc xạ). */
     private fun applyGlassTransparency() {
-        val t = Prefs.glassTransparency / 100f
+        val t = effectiveGlassTransparency() / 100f
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
             blur.setOverlayColor(blurOverlayColor())
             blur.setBlurRadius(blurRadiusFor())
@@ -685,11 +742,16 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(dp(18), dp(18)))
             col.addView(r)
         }
-        // Thứ tự đúng iOS: Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
+        // Thứ tự đúng iOS: KinoX VIP / Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
+        val vipNow = licenseManager.state.value.isVip
+        row(R.drawable.ic_menu_shield, "KinoX VIP",
+            if (vipNow) "VIP đang hoạt động" else "Bản Free — chạm để nhập mã VIP", vipNow) {
+            openVipSheet()
+        }
         row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
         row(R.drawable.ic_menu_moon, "Ép nền tối web", null, Prefs.forceDarkWeb) { setForceDark(!Prefs.forceDarkWeb) }
         row(R.drawable.ic_menu_desktop, "Chế độ Máy tính", null, Prefs.desktopSite) { setDesktopSite(!Prefs.desktopSite) }
-        val bypassState = when (BypassManager.mode) {
+        val bypassState = when (BypassManager.effectiveMode()) {
             BypassMode.OFF -> "Tắt"; BypassMode.DPI -> "DPI"; else -> "Proxy" }
         row(R.drawable.ic_menu_shield, "Vượt chặn mạng", bypassState) { showSettings() }
         row(R.drawable.ic_menu_download, "Phim đã tải") {
@@ -698,22 +760,28 @@ class MainActivity : AppCompatActivity() {
         // Chặn QC 3 nấc + OFF, nhớ theo host; luôn hiện kể cả ở Home.
         val pageForQc = webView.url ?: currentPageUrl
         val hasPage = pageForQc.startsWith("http") && home.visibility != View.VISIBLE
-        val qcLevel = if (hasPage) AdBlockManager.levelFor(pageForQc) else Prefs.adBlockLevel
+        val qcLevel = if (hasPage) AdBlockManager.levelFor(pageForQc) else
+            KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLevel, licenseManager.hasFullAdBlock())
         row(R.drawable.ic_menu_shield, "Chặn quảng cáo — Trang này",
             if (hasPage) "Nấc: ${qcLevel.label} (chạm để đổi)" else "Mở trang web để chọn nấc cho trang đó",
             qcLevel != AdBlockLevel.OFF) {
             if (!hasPage) { toast("Mở trang web rồi chọn nấc chặn QC cho trang đó"); return@row }
             showAdBlockLevelDialog(pageForQc)
         }
-        // Hồ sơ Vượt chặn theo host: lưu mode hiện tại, quay lại host tự áp.
+        // Hồ sơ Vượt chặn theo host: lưu mode hiện tại, quay lại host tự áp (VIP bit12).
         val profile = if (hasPage) ProxyProfiles.profileFor(pageForQc) else null
         row(R.drawable.ic_menu_shield, "Hồ sơ Vượt chặn — Trang này",
             when {
                 !hasPage -> "Mở trang web để lưu hồ sơ cho trang đó"
+                !licenseManager.hasBypassProxyRelay() -> "VIP — lưu hồ sơ vượt chặn theo trang"
                 profile != null -> "Đã lưu: ${profile.name} (chạm để đổi/xóa)"
-                else -> "Chưa lưu — chạm để lưu mode ${BypassManager.mode.name} cho host này"
-            }, profile != null) {
+                else -> "Chưa lưu — chạm để lưu mode ${BypassManager.effectiveMode().name} cho host này"
+            }, profile != null && licenseManager.hasBypassProxyRelay()) {
             if (!hasPage) { toast("Mở trang web rồi lưu hồ sơ Vượt chặn cho trang đó"); return@row }
+            if (!licenseManager.hasBypassProxyRelay()) {
+                openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+                return@row
+            }
             showProxyProfileDialog(pageForQc)
         }
         val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
@@ -729,17 +797,23 @@ class MainActivity : AppCompatActivity() {
     }
     private fun showAdBlockLevelDialog(page: String) {
         val cur = AdBlockManager.levelFor(page)
+        val hasFull = licenseManager.hasFullAdBlock()
+        val vipSuffix = if (hasFull) "" else " [VIP]"
         val labels = arrayOf(
             "Tắt cho trang này (anti-adblock)", "Nhẹ — tracker/quảng cáo cơ bản",
-            "Vừa — thêm pop-under & lớp phủ", "Mạnh — thêm banner fixed/GIF",
-            if (cur == AdBlockLevel.OFF) "Bật nhanh lại nấc ${Prefs.adBlockLastLevel.label}"
+            "Vừa — thêm pop-under & lớp phủ$vipSuffix", "Mạnh — thêm banner fixed/GIF$vipSuffix",
+            if (cur == AdBlockLevel.OFF) "Bật nhanh lại nấc ${KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLastLevel, hasFull).label}"
             else "Tắt nhanh chặn QC trang này")
         AlertDialog.Builder(this).setTitle("Chặn quảng cáo — nấc ${cur.label}")
             .setItems(labels) { _, i ->
                 val next = when (i) {
                     0 -> AdBlockLevel.OFF; 1 -> AdBlockLevel.LIGHT
                     2 -> AdBlockLevel.MEDIUM; 3 -> AdBlockLevel.STRICT
-                    else -> if (cur == AdBlockLevel.OFF) Prefs.adBlockLastLevel else AdBlockLevel.OFF
+                    else -> if (cur == AdBlockLevel.OFF) KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLastLevel, hasFull) else AdBlockLevel.OFF
+                }
+                if (next.ordinal > AdBlockLevel.LIGHT.ordinal && !hasFull) {
+                    openVipSheet(KinoXFeature.FULL_ADBLOCK)
+                    return@setItems
                 }
                 AdBlockManager.setLevelForHost(page, next)
                 toast("Chặn QC trang này: ${next.label}")
@@ -747,18 +821,22 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("Hủy", null).show()
     }
     private fun showProxyProfileDialog(page: String) {
+        if (!licenseManager.hasBypassProxyRelay()) {
+            openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+            return
+        }
         val host = AdBlockManager.hostOf(page)
         val cur = ProxyProfiles.profileFor(page)
         val labels = arrayOf(
-            "Lưu mode hiện tại (${BypassManager.mode.name}) cho $host",
+            "Lưu mode hiện tại (${BypassManager.effectiveMode().name}) cho $host",
             "Xóa hồ sơ của $host")
         AlertDialog.Builder(this)
             .setTitle("Hồ sơ Vượt chặn" + if (cur != null) " — đang lưu ${cur.name}" else "")
             .setItems(labels) { _, i ->
                 if (i == 0) {
-                    ProxyProfiles.save(page, BypassManager.mode)
+                    ProxyProfiles.save(page, BypassManager.effectiveMode())
                     lastProxyProfileHost = host
-                    toast("Đã lưu hồ sơ ${BypassManager.mode.name} cho $host")
+                    toast("Đã lưu hồ sơ ${BypassManager.effectiveMode().name} cho $host")
                 } else {
                     ProxyProfiles.clear(page)
                     if (lastProxyProfileHost == host) lastProxyProfileHost = ""
@@ -767,13 +845,14 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("Hủy", null).show()
     }
     /** Điều hướng tới host có hồ sơ: tự áp mode qua BypassManager, guard chống reload-loop.
-     *  Đường proxy riêng của Trình phát (ProxyHttpDataSource) đọc BypassManager.currentProxy()
+     *  Đường proxy riêng của Trình phát (ProxyHttpDataSource) đọc BypassManager.currentProxyForPlayer()
      *  nên tự đi theo hồ sơ, không sửa luồng phát. */
     private fun maybeApplyProxyProfile(url: String?) {
+        if (!licenseManager.hasBypassProxyRelay()) return
         if (url.isNullOrBlank() || !url.startsWith("http")) return
         val host = AdBlockManager.hostOf(url); if (host.isBlank()) return
         val profile = ProxyProfiles.profileFor(url) ?: return
-        if (profile == BypassManager.mode || host == lastProxyProfileHost) return
+        if (profile == BypassManager.effectiveMode() || host == lastProxyProfileHost) return
         lastProxyProfileHost = host
         when {
             profile == BypassMode.AUTO_PROXY && BypassManager.autoHost.isBlank() -> huntProxy()
@@ -959,7 +1038,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun updateShield() {
         if (!::bypassDot.isInitialized) return
-        when (BypassManager.mode) {
+        when (BypassManager.effectiveMode()) {
             BypassMode.OFF -> bypassDot.visibility = View.GONE
             BypassMode.DPI -> {
                 bypassDot.visibility = View.VISIBLE
@@ -1277,7 +1356,7 @@ class MainActivity : AppCompatActivity() {
         theaterContainer.setPadding(0, 0, 0, 0)
         theaterContainer.visibility = View.VISIBLE
         enterFullscreen()
-        theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+        theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
         theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
         theaterOverlay.update(videoTime, videoDuration, false)
         runCatching { webView.evaluateJavascript(forceDarkJs(), null) }
@@ -2082,7 +2161,7 @@ class MainActivity : AppCompatActivity() {
                 val url = request.url.toString()
                 if (BypassManager.mode == BypassMode.DPI && lastFallbackUrl != url) {
                     lastFallbackUrl = url
-                    if (BypassManager.autoFallback) huntProxy()
+                    if (BypassManager.autoFallback && licenseManager.hasBypassProxyRelay()) huntProxy()
                     else AlertDialog.Builder(this@MainActivity).setTitle("Trang bị chặn sâu?")
                         .setPositiveButton("Săn Proxy Free") { _, _ -> huntProxy() }
                         .setNegativeButton("Bỏ qua", null).show()
@@ -2167,6 +2246,10 @@ class MainActivity : AppCompatActivity() {
         builder.show()
     }
     private fun huntProxy() {
+        if (!licenseManager.hasBypassProxyRelay()) {
+            openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+            return
+        }
         toast("DPI không qua, đang săn Proxy Free...")
         scope.launch {
             val found = FreeProxyHunter.findFastest()
@@ -2207,7 +2290,7 @@ class MainActivity : AppCompatActivity() {
             enterFullscreen()
             if (!theater) {
                 theater = true
-                theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+                theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
                 webView.evaluateJavascript(theaterJs(0.0), null)
             }
             theaterOverlay.bringToFront()
@@ -2272,11 +2355,16 @@ class MainActivity : AppCompatActivity() {
         }
         wrap.addView(box); return wrap
     }
-    /** Slider độ xuyên thấu kính 10–100% + preset + live preview thanh kính thật trên dải màu. */
+    /** Slider độ xuyên thấu kính 10–100% + preset + live preview thanh kính thật trên dải màu (VIP bit13). */
     private fun glassSettingsRow(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12)) }
-        val title = label("Độ xuyên thấu kính: ${Prefs.glassTransparency}%", 15f, Theme.text(this))
+        val hasGlassVip = licenseManager.hasGlassTransparency()
+        val effGlass = effectiveGlassTransparency()
+        val title = label(
+            if (hasGlassVip) "Độ xuyên thấu kính: $effGlass%"
+            else "Độ xuyên thấu kính: $effGlass% (Free cố định • VIP để tùy chỉnh)",
+            15f, Theme.text(this))
         box.addView(title)
         // Preview: dải màu poster mẫu + viên thuốc GlassBackdropView thật + chữ mẫu.
         val preview = FrameLayout(this).apply {
@@ -2300,10 +2388,15 @@ class MainActivity : AppCompatActivity() {
             leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10) })
         box.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(10) })
         val seek = SeekBar(this).apply {
-            max = 90; progress = Prefs.glassTransparency - 10
+            max = 90; progress = effGlass - 10
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
+                    if (!licenseManager.hasGlassTransparency()) {
+                        sb?.progress = effectiveGlassTransparency() - 10
+                        openVipSheet(KinoXFeature.GLASS_TRANSPARENCY)
+                        return
+                    }
                     val v = p + 10
                     Prefs.glassTransparency = v
                     title.text = "Độ xuyên thấu kính: $v%"
@@ -2318,10 +2411,14 @@ class MainActivity : AppCompatActivity() {
         val presets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf("Trong veo" to 90, "Cân bằng" to 68, "Đậm" to 35).forEach { (name, v) ->
             presets.addView(Button(this).apply {
-                text = name; textSize = 13f
+                text = if (!hasGlassVip && v != 68) "$name 🔒" else name; textSize = 13f
                 background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
                 setTextColor(Theme.text(this@MainActivity))
                 setOnClickListener {
+                    if (v != 68 && !licenseManager.hasGlassTransparency()) {
+                        openVipSheet(KinoXFeature.GLASS_TRANSPARENCY)
+                        return@setOnClickListener
+                    }
                     Prefs.glassTransparency = v
                     seek.progress = v - 10
                     title.text = "Độ xuyên thấu kính: $v%"
@@ -2334,14 +2431,20 @@ class MainActivity : AppCompatActivity() {
         box.addView(presets, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return box
     }
-    /** URL danh sách chặn từ xa (ETag + cache); trống = chỉ danh sách tích hợp. */
+    /** URL danh sách chặn từ xa (ETag + cache); trống = chỉ danh sách tích hợp (VIP bit14). */
     private fun blocklistSettingsRow(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12)) }
-        box.addView(label("Danh sách chặn từ xa", 15f, Theme.text(this)))
+        val hasFullAdBlock = licenseManager.hasFullAdBlock()
+        box.addView(label(
+            if (hasFullAdBlock) "Danh sách chặn từ xa" else "Danh sách chặn từ xa 🔒 VIP",
+            15f, Theme.text(this)))
         val status = label(
-            if (AdBlockManager.remoteDomains.isEmpty()) "Đang dùng danh sách tích hợp"
-            else "Cache: ${AdBlockManager.remoteDomains.size} domain",
+            when {
+                !hasFullAdBlock -> "Bản Free dùng danh sách chặn cơ bản tích hợp"
+                AdBlockManager.remoteDomains.isEmpty() -> "Đang dùng danh sách tích hợp"
+                else -> "Cache: ${AdBlockManager.remoteDomains.size} domain"
+            },
             12f, Theme.sub(this))
         val input = EditText(this).apply {
             hint = "URL HTTPS (để trống = tích hợp)"
@@ -2354,6 +2457,10 @@ class MainActivity : AppCompatActivity() {
             background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
             setTextColor(Theme.text(this@MainActivity))
             setOnClickListener {
+                if (!licenseManager.hasFullAdBlock()) {
+                    openVipSheet(KinoXFeature.FULL_ADBLOCK)
+                    return@setOnClickListener
+                }
                 val url = input.text.toString().trim()
                 if (url != Prefs.remoteBlocklistUrl) Prefs.remoteBlocklistEtag = ""
                 Prefs.remoteBlocklistUrl = url
@@ -2387,6 +2494,22 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
         col.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER })
+
+        val licState = licenseManager.state.value
+        val vipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setOnClickListener { dialog.dismiss(); openVipSheet() }
+        }
+        val vipTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        vipTexts.addView(label(
+            if (licState.isVip) "★  KinoX VIP đang hoạt động" else "★  KinoX VIP (Bản Free)",
+            15f, if (licState.isVip) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"), true))
+        vipTexts.addView(label(licState.statusMessage, 12f, Theme.sub(this)))
+        vipRow.addView(vipTexts, LinearLayout.LayoutParams(0, -2, 1f))
+        vipRow.addView(label("›", 18f, Theme.sub(this)))
+        col.addView(card("BẢN QUYỀN KINOX VIP", vipRow))
+
         col.addView(card("GIAO DIỆN",
             segmentRow("Chế độ hiển thị", listOf("Tối", "Sáng", "Hệ thống"),
                 listOf("dark", "light", "system").indexOf(Prefs.theme).coerceAtLeast(0)) {
@@ -2396,20 +2519,39 @@ class MainActivity : AppCompatActivity() {
             switchRow("Ép nền tối cho web", Prefs.forceDarkWeb) { setForceDark(it) },
             switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) },
             glassSettingsRow()))
+
+        val hasFullAdBlock = licenseManager.hasFullAdBlock()
+        val effAdLevel = KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLevel, hasFullAdBlock)
+        val hasIntroVip = licenseManager.hasIntroSkip()
+        val effIntro = effectiveIntroSkip()
         col.addView(card("TRẢI NGHIỆM XEM",
-            switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlockLevel != AdBlockLevel.OFF) {
-                Prefs.adBlockLevel = if (it) Prefs.adBlockLastLevel else AdBlockLevel.OFF; webView.reload() },
-            segmentRow("Nấc chặn QC", listOf("Tắt", "Nhẹ", "Vừa", "Mạnh"),
-                Prefs.adBlockLevel.ordinal) { i ->
-                val lv = AdBlockLevel.values()[i]; Prefs.adBlockLevel = lv
+            switchRow("Chặn quảng cáo & Pop-up", effAdLevel != AdBlockLevel.OFF) {
+                val target = if (it) KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLastLevel, hasFullAdBlock) else AdBlockLevel.OFF
+                Prefs.adBlockLevel = target; webView.reload() },
+            segmentRow("Nấc chặn QC",
+                if (hasFullAdBlock) listOf("Tắt", "Nhẹ", "Vừa", "Mạnh") else listOf("Tắt", "Nhẹ", "Vừa🔒", "Mạnh🔒"),
+                effAdLevel.ordinal) { i ->
+                val lv = AdBlockLevel.values()[i]
+                if (lv.ordinal > AdBlockLevel.LIGHT.ordinal && !licenseManager.hasFullAdBlock()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.FULL_ADBLOCK); return@segmentRow
+                }
+                Prefs.adBlockLevel = lv
                 if (lv != AdBlockLevel.OFF) Prefs.adBlockLastLevel = lv
                 if (home.visibility != View.VISIBLE) webView.reload() },
-            segmentRow("Nhảy Intro", listOf("60s", "85s", "90s", "120s"),
-                listOf(60, 85, 90, 120).indexOf(Prefs.introSkip).coerceAtLeast(0)) {
-                Prefs.introSkip = listOf(60, 85, 90, 120)[it] },
+            segmentRow("Nhảy Intro",
+                if (hasIntroVip) listOf("60s", "85s", "90s", "120s") else listOf("60s", "85s🔒", "90s🔒", "120s🔒"),
+                listOf(60, 85, 90, 120).indexOf(effIntro).coerceAtLeast(0)) { i ->
+                val secs = listOf(60, 85, 90, 120)[i]
+                if (secs != 60 && !licenseManager.hasIntroSkip()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.INTRO_SKIP); return@segmentRow
+                }
+                Prefs.introSkip = secs },
             blocklistSettingsRow()))
+
+        val hasBypassVip = licenseManager.hasBypassProxyRelay()
+        val effBypass = BypassManager.effectiveMode()
         val manualBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(6), dp(14), dp(12))
-            visibility = if (BypassManager.mode == BypassMode.MANUAL_PROXY) View.VISIBLE else View.GONE }
+            visibility = if (effBypass == BypassMode.MANUAL_PROXY) View.VISIBLE else View.GONE }
         val hostIn = EditText(this).apply { hint = "Host"; setText(BypassManager.manualHost); setTextColor(Theme.text(this@MainActivity)) }
         val portIn = EditText(this).apply { hint = "Port"; setText(BypassManager.manualPort.takeIf { it > 0 }?.toString() ?: "")
             inputType = android.text.InputType.TYPE_CLASS_NUMBER; setTextColor(Theme.text(this@MainActivity)) }
@@ -2420,22 +2562,38 @@ class MainActivity : AppCompatActivity() {
         manualBox.addView(hostIn); manualBox.addView(portIn); manualBox.addView(userIn); manualBox.addView(passIn)
         manualBox.addView(Button(this).apply { text = "Lưu & kết nối"
             setOnClickListener {
+                if (!licenseManager.hasBypassProxyRelay()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY); return@setOnClickListener
+                }
                 BypassManager.manualHost = hostIn.text.toString().trim()
                 BypassManager.manualPort = portIn.text.toString().toIntOrNull() ?: 0
                 BypassManager.manualUser = userIn.text.toString(); BypassManager.manualPass = passIn.text.toString()
                 BypassManager.mode = BypassMode.MANUAL_PROXY; BypassManager.apply(); updateShield(); webView.reload() } })
         val changeProxy = Button(this).apply { text = "Đổi Proxy Free khác"; background = null
             setTextColor(Theme.accent(this@MainActivity))
-            visibility = if (BypassManager.mode == BypassMode.AUTO_PROXY) View.VISIBLE else View.GONE
+            visibility = if (effBypass == BypassMode.AUTO_PROXY) View.VISIBLE else View.GONE
             setOnClickListener { huntProxy() } }
         col.addView(card("VƯỢT CHẶN MẠNG",
-            segmentRow("Chế độ", listOf("Tắt", "DPI", "Proxy", "Tay"), BypassManager.mode.ordinal) { i ->
+            segmentRow("Chế độ",
+                if (hasBypassVip) listOf("Tắt", "DPI", "Proxy", "Tay") else listOf("Tắt", "DPI", "Proxy🔒", "Tay🔒"),
+                effBypass.ordinal) { i ->
+                if (i >= 2 && !licenseManager.hasBypassProxyRelay()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY); return@segmentRow
+                }
                 BypassManager.mode = BypassMode.values()[i]
                 manualBox.visibility = if (i == 3) View.VISIBLE else View.GONE
                 changeProxy.visibility = if (i == 2) View.VISIBLE else View.GONE
                 if (i == 2 && BypassManager.autoHost.isBlank()) huntProxy()
                 else { BypassManager.apply(); updateShield(); if (home.visibility != View.VISIBLE) webView.reload() } },
-            switchRow("Tự săn Proxy khi DPI lỗi", BypassManager.autoFallback) { BypassManager.autoFallback = it },
+            switchRow(
+                if (hasBypassVip) "Tự săn Proxy khi DPI lỗi" else "Tự săn Proxy khi DPI lỗi 🔒",
+                hasBypassVip && BypassManager.autoFallback) {
+                if (it && !licenseManager.hasBypassProxyRelay()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+                } else {
+                    BypassManager.autoFallback = it
+                }
+            },
             changeProxy, manualBox))
         val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14)); setOnClickListener { showDeleteData() } }
@@ -2477,6 +2635,13 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onStop() {
         super.onStop(); stoppedAt = System.currentTimeMillis()
+        networkCallback?.let { cb ->
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(cb)
+            }
+            networkCallback = null
+        }
         if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
     override fun onStart() {
@@ -2485,6 +2650,27 @@ class MainActivity : AppCompatActivity() {
         if (Prefs.appLock && awayLong && ::root.isInitialized) {
             AppLockManager.unlockedThisSession = false
             AppLockManager.lockAndPrompt(this, root)
+        }
+        if (::licenseManager.isInitialized) {
+            licenseManager.refreshOfflineState()
+            applyEffectiveVipState()
+            // Tự động khôi phục VIP ngay khi có mạng trở lại
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val caps = cm.getNetworkCapabilities(network)
+                        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
+                            triggerBackgroundOnlineRecovery(force = false)
+                        }
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                networkCallback = cb
+            }
+            if (!licenseManager.state.value.isVip && licenseManager.hasSavedKey()) {
+                triggerBackgroundOnlineRecovery(force = true)
+            }
         }
     }
     override fun onDestroy() {

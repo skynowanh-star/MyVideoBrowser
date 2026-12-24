@@ -114,7 +114,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         baseHeaders = headers
         BypassManager.installProxyAuthenticator()
-        usingProxy = !offline && BypassManager.currentProxy() != null
+        usingProxy = !offline && BypassManager.currentProxyForPlayer() != null
         val httpFactory = makeHttpFactory(headers, usingProxy)
         val dsFactory: androidx.media3.datasource.DataSource.Factory =
             if (offline && stream.contains(".m3u8")) {
@@ -279,7 +279,9 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
-        overlay.show(pageTitle, Prefs.introSkip)
+        val canIntroVip = com.phuc.kinox.license.LicenseManager.getInstance(this).hasIntroSkip()
+        val effectiveIntro = com.phuc.kinox.license.KinoXVipGate.effectiveIntroSkipSeconds(Prefs.introSkip, canIntroVip)
+        overlay.show(pageTitle, effectiveIntro)
         overlay.setNextEpisodeAvailable(!intent.getStringExtra("nextEpisodeUrl").isNullOrBlank())
         overlay.update(startAt, 0.0, false)
         setContentView(root)
@@ -287,7 +289,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun makeHttpFactory(headers: Map<String, String>, useProxy: Boolean): DataSource.Factory {
-        val proxy = if (useProxy) BypassManager.currentProxy() else null
+        val proxy = if (useProxy) BypassManager.currentProxyForPlayer() else null
         if (proxy != null) return ProxyHttpDataSource.Factory(headers, proxy)
         val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: ""
         return DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)

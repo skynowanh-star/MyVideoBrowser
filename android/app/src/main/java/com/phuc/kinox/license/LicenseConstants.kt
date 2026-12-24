@@ -1,0 +1,108 @@
+package com.phuc.kinox.license
+
+import com.phuc.kinox.AdBlockLevel
+import com.phuc.kinox.BypassMode
+
+object LicenseConstants {
+    const val APP_ID = "kinox_android"
+
+    // Feature mask for KinoX: bits 12..17 (4096 + 8192 + 16384 + 32768 + 65536 + 131072 = 258048)
+    const val KINOX_MASK = 258048
+    const val COMBO_MASK = 262143
+
+    const val BIT_BYPASS_PROXY_RELAY = 1 shl 12   // 4096: vượt chặn mạng / proxy / relay Trình phát
+    const val BIT_GLASS_TRANSPARENCY = 1 shl 13   // 8192: độ xuyên thấu kính
+    const val BIT_FULL_ADBLOCK = 1 shl 14         // 16384: mức chặn quảng cáo đầy đủ
+    const val BIT_INTRO_SKIP = 1 shl 15           // 32768: nhảy intro tùy chỉnh
+
+    // Offline grace ceiling: 3 days
+    const val OFFLINE_GRACE_MAX_SEC = 3L * 24L * 3600L // 259,200s
+    const val CLOCK_ROLLBACK_TOLERANCE_SEC = 300L      // 5 minutes
+
+    // Free-tier basic defaults
+    const val FREE_GLASS_TRANSPARENCY = 68
+    const val FREE_INTRO_SKIP_SECONDS = 60
+
+    // Native verify status codes (mirrors rs256_core.h)
+    const val NATIVE_STATUS_UNACTIVATED = 0
+    const val NATIVE_STATUS_ACTIVE = 1
+    const val NATIVE_STATUS_EXPIRED = 2
+    const val NATIVE_STATUS_LOCKED = 3
+    const val NATIVE_STATUS_TAMPERED = 4
+    const val NATIVE_STATUS_WRONG_APP = 5
+    const val NATIVE_STATUS_DEVICE_MISMATCH = 6
+    const val NATIVE_STATUS_OFFLINE_EXPIRED = 7
+    const val NATIVE_STATUS_INVALID_SIG = 8
+    const val NATIVE_STATUS_MALFORMED = 9
+}
+
+enum class KinoXFeature(
+    val bitMask: Int,
+    val bitIndex: Int,
+    val title: String,
+    val freeSummary: String,
+    val vipSummary: String
+) {
+    BYPASS_PROXY_RELAY(
+        bitMask = LicenseConstants.BIT_BYPASS_PROXY_RELAY,
+        bitIndex = 12,
+        title = "Vượt chặn mạng / Proxy / Relay Trình phát",
+        freeSummary = "Free: chế độ DPI cơ bản trên trình duyệt",
+        vipSummary = "VIP: Auto Proxy, Proxy tay HTTP/SOCKS5, hồ sơ theo trang & relay Trình phát"
+    ),
+    GLASS_TRANSPARENCY(
+        bitMask = LicenseConstants.BIT_GLASS_TRANSPARENCY,
+        bitIndex = 13,
+        title = "Độ xuyên thấu kính",
+        freeSummary = "Free: mức kính cân bằng mặc định (68%)",
+        vipSummary = "VIP: tùy chỉnh tự do 10%–100% & mọi preset (Trong veo / Cân bằng / Đậm)"
+    ),
+    FULL_ADBLOCK(
+        bitMask = LicenseConstants.BIT_FULL_ADBLOCK,
+        bitIndex = 14,
+        title = "Chặn quảng cáo đầy đủ",
+        freeSummary = "Free: chặn cơ bản mức Nhẹ (tracker & quảng cáo chính)",
+        vipSummary = "VIP: mở mức Vừa / Mạnh, pop-under, banner fixed & danh sách chặn từ xa"
+    ),
+    INTRO_SKIP(
+        bitMask = LicenseConstants.BIT_INTRO_SKIP,
+        bitIndex = 15,
+        title = "Nhảy Intro tùy chỉnh",
+        freeSummary = "Free: nhảy Intro cơ bản +60s",
+        vipSummary = "VIP: tùy chọn linh hoạt 60s / 85s / 90s / 120s cho Theater & Trình phát"
+    )
+}
+
+/**
+ * Pure policy functions mapping requested settings to effective Free/VIP values.
+ * Guarantees graceful downgrade to Free basic levels without breaking Theater/Sniffer/ExoPlayer.
+ */
+object KinoXVipGate {
+    fun effectiveBypassMode(requested: BypassMode, canBypassVip: Boolean): BypassMode {
+        if (canBypassVip) return requested
+        return when (requested) {
+            BypassMode.OFF, BypassMode.DPI -> requested
+            BypassMode.AUTO_PROXY, BypassMode.MANUAL_PROXY -> BypassMode.OFF
+        }
+    }
+
+    fun allowPlayerProxyRelay(canBypassVip: Boolean): Boolean = canBypassVip
+
+    fun allowAutoProxyFallback(canBypassVip: Boolean): Boolean = canBypassVip
+
+    fun effectiveGlassTransparency(savedPercent: Int, canGlassVip: Boolean): Int {
+        return if (canGlassVip) savedPercent.coerceIn(10, 100) else LicenseConstants.FREE_GLASS_TRANSPARENCY
+    }
+
+    fun effectiveAdBlockLevel(requested: AdBlockLevel, canFullAdBlockVip: Boolean): AdBlockLevel {
+        if (canFullAdBlockVip) return requested
+        return if (requested.ordinal > AdBlockLevel.LIGHT.ordinal) AdBlockLevel.LIGHT else requested
+    }
+
+    fun allowRemoteBlocklist(canFullAdBlockVip: Boolean): Boolean = canFullAdBlockVip
+
+    fun effectiveIntroSkipSeconds(savedSeconds: Int, canIntroVip: Boolean): Int {
+        if (canIntroVip) return savedSeconds.coerceIn(15, 300)
+        return LicenseConstants.FREE_INTRO_SKIP_SECONDS
+    }
+}

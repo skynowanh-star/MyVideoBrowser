@@ -83,6 +83,9 @@ object KinoXVipGate {
         return if (canBypassVip) requested else BypassMode.OFF
     }
 
+    /** Helper đồng bộ MainActivity/LocalDpiProxy/PlayerActivity: chỉ VIP bit12. */
+    fun canUseDpiOrProxy(canBypassVip: Boolean): Boolean = canBypassVip
+
     fun allowPlayerProxyRelay(canBypassVip: Boolean): Boolean = canBypassVip
 
     fun allowAutoProxyFallback(canBypassVip: Boolean): Boolean = canBypassVip

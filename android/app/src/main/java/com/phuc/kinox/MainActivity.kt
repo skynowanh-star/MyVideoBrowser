@@ -1824,6 +1824,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    /** Quét nền delta: LIGHT/OFF 5000ms, Vừa/Mạnh 4000ms (luôn >=2500ms). */
+    private fun scanIntervalJs(): String {
+        val lv = AdBlockManager.levelFor(currentPageUrl)
+        val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 5000 else 4000
+        return "window.__kinoxScanMs=$ms;"
+    }
     private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxScan)window.__kinoxScan();return;}window.__kinox=1;
         try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
         Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
@@ -1940,7 +1946,7 @@ class MainActivity : AppCompatActivity() {
           history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
           history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
         }catch(e){}
-        scan(true);setInterval(function(){scan(false);},4000);})();"""
+        scan(true);setInterval(function(){scan(false);},window.__kinoxScanMs||4000);})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {
@@ -2138,7 +2144,7 @@ class MainActivity : AppCompatActivity() {
                 tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
             }
             currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
-            view?.evaluateJavascript(bridgeJs, null)
+            view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
             val lv = AdBlockManager.levelFor(url)
             if (lv != AdBlockLevel.OFF) {
                 view?.evaluateJavascript(AdBlockManager.cssJs(lv), null)
@@ -2170,7 +2176,7 @@ class MainActivity : AppCompatActivity() {
             // SPA (YouTube) đổi trang không qua onPageFinished: inject lại
             // bridgeJs, guard trong JS biến lần inject này thành re-scan.
             if (view === webView) {
-                view?.evaluateJavascript(bridgeJs, null)
+                view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
                 // Đổi route SPA: reset timer anti-adblock theo trang mới.
                 if (!url.isNullOrBlank() && url.startsWith("http")) {
                     currentPageUrl = url
@@ -2180,7 +2186,7 @@ class MainActivity : AppCompatActivity() {
         }
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
-            if (view === webView) view?.evaluateJavascript(bridgeJs, null)
+            if (view === webView) view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame != true) return
@@ -2659,12 +2665,16 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onPause() {
         super.onPause(); saveSession()
+        scrollStopRunnable?.let { handler.removeCallbacks(it) }
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         // Phát nền: KHÔNG webView.onPause() khi đang phát, để tiếng chạy tiếp khi khóa màn hình.
         if (videoDuration > 0 && !isIncognitoActive())
             webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
     }
     override fun onStop() {
         super.onStop(); stoppedAt = System.currentTimeMillis()
+        scrollStopRunnable?.let { handler.removeCallbacks(it) }
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         networkCallback?.let { cb ->
             runCatching {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -2704,6 +2714,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         scope.cancel(); destroyTheaterWebView()
         PlaybackControl.stop(this)
         TabManager.tabs.forEach { runCatching { it.webView.destroy() } }

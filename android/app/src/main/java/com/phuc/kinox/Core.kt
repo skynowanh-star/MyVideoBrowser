@@ -366,6 +366,13 @@ object BypassManager {
     var manualPass: String get() = Prefs.sp.getString("bypass_manual_pass", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_pass", v).apply()
 
     /** Mode hiệu lực sau VIP gate bit12: Free luôn OFF, VIP mở DPI/Auto/Manual Proxy. */
+    fun canUseDpiOrProxy(): Boolean =
+        com.phuc.kinox.license.KinoXVipGate.canUseDpiOrProxy(
+            com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true)
+
+    /** Free ép false: không start LocalDpiProxy, kết nối/phát trực tiếp. */
+    val dpiEnabled: Boolean get() = canUseDpiOrProxy() && effectiveMode() == BypassMode.DPI
+
     fun effectiveMode(): BypassMode {
         val canVip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true
         return com.phuc.kinox.license.KinoXVipGate.effectiveBypassMode(mode, canVip)
@@ -422,6 +429,7 @@ object LocalDpiProxy {
     private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
     fun clearDnsCache() { dnsCache.clear() }
     fun start(): Int {
+        if (!BypassManager.canUseDpiOrProxy()) { stop(); return 0 }
         if (server != null && !server!!.isClosed) return port
         return try {
             val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")); server = s; port = s.localPort

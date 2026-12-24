@@ -115,7 +115,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         baseHeaders = headers
         BypassManager.installProxyAuthenticator()
-        usingProxy = !offline && BypassManager.currentProxyForPlayer() != null
+        usingProxy = !offline && BypassManager.canUseDpiOrProxy() && BypassManager.currentProxyForPlayer() != null
         val httpFactory = makeHttpFactory(headers, usingProxy)
         val dsFactory: androidx.media3.datasource.DataSource.Factory =
             if (offline && stream.contains(".m3u8")) {

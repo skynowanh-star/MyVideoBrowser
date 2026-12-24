@@ -14,7 +14,10 @@ import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.*
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.session.MediaSession
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -112,7 +115,7 @@ class PlayerActivity : AppCompatActivity() {
         baseHeaders = headers
         BypassManager.installProxyAuthenticator()
         usingProxy = !offline && BypassManager.currentProxy() != null
-        val httpFactory = httpFactory(headers, usingProxy)
+        val httpFactory = makeHttpFactory(headers, usingProxy)
         val dsFactory: androidx.media3.datasource.DataSource.Factory =
             if (offline && stream.contains(".m3u8")) {
                 CacheDataSource.Factory()
@@ -283,15 +286,114 @@ class PlayerActivity : AppCompatActivity() {
         handler.post(ticker)
     }
 
-    private fun httpFactory(headers: Map<String, String>, useProxy: Boolean): DefaultHttpDataSource.Factory {
+    private fun makeHttpFactory(headers: Map<String, String>, useProxy: Boolean): DataSource.Factory {
+        val proxy = if (useProxy) BypassManager.currentProxy() else null
+        if (proxy != null) return ProxyHttpDataSource.Factory(headers, proxy)
         val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: ""
         return DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
             .apply {
                 if (ua.isNotBlank()) setUserAgent(ua)
                 setDefaultRequestProperties(headers)
-                if (useProxy) BypassManager.currentProxy()?.let { setProxy(it) }
             }
+    }
+
+    /** DataSource qua HttpURLConnection + java.net.Proxy (media3 1.4.1 DefaultHttpDataSource không có setProxy). */
+    private class ProxyHttpDataSource(
+        private val defaultHeaders: Map<String, String>,
+        private val proxy: java.net.Proxy
+    ) : DataSource {
+        class Factory(
+            private val headers: Map<String, String>,
+            private val proxy: java.net.Proxy
+        ) : DataSource.Factory {
+            override fun createDataSource(): DataSource = ProxyHttpDataSource(headers, proxy)
+        }
+        private var connection: java.net.HttpURLConnection? = null
+        private var input: java.io.InputStream? = null
+        private var openedUri: Uri? = null
+        private var responseHeaders: Map<String, List<String>> = emptyMap()
+        private var remaining: Long = C.LENGTH_UNSET.toLong()
+        private var listener: TransferListener? = null
+        private var spec: DataSpec? = null
+
+        override fun addTransferListener(transferListener: TransferListener) { listener = transferListener }
+        override fun getUri(): Uri? = openedUri
+        override fun getResponseHeaders(): Map<String, List<String>> = responseHeaders
+
+        override fun open(dataSpec: DataSpec): Long {
+            spec = dataSpec
+            listener?.onTransferInitializing(this, dataSpec, true)
+            var url = java.net.URL(dataSpec.uri.toString())
+            var redirects = 0
+            while (true) {
+                val conn = url.openConnection(proxy) as java.net.HttpURLConnection
+                conn.connectTimeout = 8000; conn.readTimeout = 8000
+                conn.instanceFollowRedirects = false
+                conn.requestMethod = "GET"
+                defaultHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                dataSpec.httpRequestHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                if (dataSpec.position > 0 || dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                    val end = if (dataSpec.length != C.LENGTH_UNSET.toLong())
+                        (dataSpec.position + dataSpec.length - 1).toString() else ""
+                    conn.setRequestProperty("Range", "bytes=${dataSpec.position}-$end")
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (loc.isNullOrBlank() || ++redirects > 5) throw java.io.IOException("Redirect lỗi HTTP $code")
+                    url = java.net.URL(url, loc); continue
+                }
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    throw java.io.IOException("HTTP $code khi tải luồng qua proxy")
+                }
+                connection = conn
+                openedUri = Uri.parse(url.toString())
+                responseHeaders = conn.headerFields.filterKeys { it != null }
+                val stream = conn.inputStream
+                input = stream
+                var available = conn.contentLengthLong
+                if (code == 200 && dataSpec.position > 0) {
+                    var toSkip = dataSpec.position
+                    while (toSkip > 0) {
+                        val skipped = stream.skip(toSkip)
+                        if (skipped <= 0) {
+                            if (stream.read() == -1) break else toSkip--
+                        } else toSkip -= skipped
+                    }
+                    if (available != -1L) available -= dataSpec.position
+                }
+                remaining = when {
+                    dataSpec.length != C.LENGTH_UNSET.toLong() ->
+                        if (available == -1L) dataSpec.length else minOf(available, dataSpec.length)
+                    else -> available
+                }
+                listener?.onTransferStart(this, dataSpec, true)
+                return remaining
+            }
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (remaining == 0L) return C.RESULT_END_OF_INPUT
+            val toRead = if (remaining == C.LENGTH_UNSET.toLong()) length
+                else minOf(length.toLong(), remaining).toInt()
+            val read = input?.read(buffer, offset, toRead) ?: C.RESULT_END_OF_INPUT
+            if (read > 0) {
+                if (remaining != C.LENGTH_UNSET.toLong()) remaining -= read
+                spec?.let { listener?.onBytesTransferred(this, it, true, read) }
+            }
+            return read
+        }
+
+        override fun close() {
+            runCatching { input?.close() }; input = null
+            runCatching { connection?.disconnect() }; connection = null
+            spec?.let { listener?.onTransferEnd(this, it, true) }
+            openedUri = null; remaining = C.LENGTH_UNSET.toLong()
+        }
     }
     private fun retryStream(stream: String, headers: Map<String, String>, useProxy: Boolean) {
         val mySession = sessionId
@@ -301,7 +403,7 @@ class PlayerActivity : AppCompatActivity() {
         }.build()
         val pos = if (::player.isInitialized) player.currentPosition else (startAtSec * 1000).toLong()
         player.setMediaSource(DefaultMediaSourceFactory(this)
-            .setDataSourceFactory(httpFactory(headers, useProxy)).createMediaSource(item))
+            .setDataSourceFactory(makeHttpFactory(headers, useProxy)).createMediaSource(item))
         player.prepare(); if (pos > 0) player.seekTo(pos); player.playWhenReady = true
         fallbackJob?.cancel()
         fallbackJob = lifecycleScope.launch {

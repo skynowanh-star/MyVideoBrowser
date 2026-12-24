@@ -12,8 +12,14 @@ on:
         required: false
         default: 'false'
         type: boolean
+      run_emulator_verify:
+        description: 'Run 7-point emulator verification (screenshots, upgrade, re-sign block, license API)'
+        required: false
+        default: 'true'
+        type: boolean
 permissions:
   contents: write
+  actions: read
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -43,11 +49,15 @@ jobs:
             android/app/src/test/cpp/rs256_native_test.cpp \
             -lcrypto -o /tmp/kinox_rs256_native_test
           /tmp/kinox_rs256_native_test
-      - name: Decode KinoX test keystore & verify cert matches single source
+      - name: Decode KinoX dedicated keystore & verify cert matches single source
         env:
           KINOX_KEYSTORE_BASE64: ${{ secrets.KINOX_KEYSTORE_BASE64 }}
           KINOX_KEYSTORE_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
         run: |
+          if [ -z "$KINOX_KEYSTORE_BASE64" ] || [ -z "$KINOX_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Missing KINOX_KEYSTORE_BASE64 or KINOX_KEYSTORE_PASSWORD secret"
+            exit 1
+          fi
           printf '%s' "$KINOX_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/kinox-test.jks"
           KS_PASS=$(printf '%s' "$KINOX_KEYSTORE_PASSWORD" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
           KS_CERT=$(keytool -list -v -keystore "$RUNNER_TEMP/kinox-test.jks" -storepass "$KS_PASS" -alias kinox-test | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':[:space:]' | tr 'A-F' 'a-f')
@@ -56,7 +66,7 @@ jobs:
             echo "::error::Keystore cert SHA-256 ($KS_CERT) does not match gradle.properties ($KINOX_EXPECTED_CERT_SHA256)"
             exit 1
           fi
-      - name: Run unit tests & build Debug + Release R8 APKs
+      - name: Run unit tests & build Debug + Release R8 APKs (fail-closed signing)
         env:
           KINOX_KEYSTORE_PATH: ${{ runner.temp }}/kinox-test.jks
           KINOX_KEYSTORE_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
@@ -65,39 +75,134 @@ jobs:
         working-directory: android
         run: |
           gradle wrapper --gradle-version 8.7
-          ./gradlew testDebugUnitTest assembleDebug assembleRelease -PkinoxExpectedCertSha256="$KINOX_EXPECTED_CERT_SHA256" --stacktrace
-      - name: Remove KinoX test keystore
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease \
+            -PkinoxExpectedCertSha256="$KINOX_EXPECTED_CERT_SHA256" \
+            -PkinoxRequireSigning=true \
+            --stacktrace
+      - name: Remove KinoX keystore from runner temp
         if: always()
         run: rm -f "$RUNNER_TEMP/kinox-test.jks"
-      - name: Stage acceptance APKs & verify with apksigner + anti-leak check
+      - name: Stage APKs, verify version/apksigner/anti-leak, auto-generate SHA256SUMS & manifest.json
         run: |
           mkdir -p dist-apks
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist-apks/KinoX-Android-step4-debug.apk
-          cp android/app/build/outputs/apk/release/app-release.apk dist-apks/KinoX-Android-step4-release-r8.apk
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          for apk in dist-apks/KinoX-Android-step4-debug.apk dist-apks/KinoX-Android-step4-release-r8.apk; do
-            echo "=== apksigner verify: $apk ==="
+          cp android/app/build/outputs/apk/release/app-release.apk dist-apks/KinoX-v1.3.5-release.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist-apks/KinoX-v1.3.5-debug.apk
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+
+          : > dist-apks/apksigner-verify.txt
+          for apk in dist-apks/KinoX-v1.3.5-release.apk dist-apks/KinoX-v1.3.5-debug.apk; do
+            echo "=== aapt2 badging: $apk ==="
+            BADGING=$("$AAPT2" dump badging "$apk")
+            PKG_LINE=$(echo "$BADGING" | head -n 1)
+            echo "$PKG_LINE"
+            echo "$PKG_LINE" | grep -q "name='com.phuc.kinox'" || { echo "::error::Wrong package name in $apk"; exit 1; }
+            echo "$PKG_LINE" | grep -q "versionName='1.3.5'" || { echo "::error::versionName != 1.3.5 in $apk"; exit 1; }
+            echo "$PKG_LINE" | grep -q "versionCode='432'" || { echo "::error::versionCode != 432 in $apk"; exit 1; }
+
+            echo "=== apksigner verify: $apk ===" | tee -a dist-apks/apksigner-verify.txt
             OUT=$("$APKSIGNER" verify --verbose --print-certs "$apk")
-            echo "$OUT"
+            echo "$OUT" | tee -a dist-apks/apksigner-verify.txt
             ACTUAL=$(echo "$OUT" | grep -m1 'certificate SHA-256 digest:' | awk '{print $NF}' | tr 'A-F' 'a-f')
             if [ "$ACTUAL" != "$KINOX_EXPECTED_CERT_SHA256" ]; then
               echo "::error::APK cert SHA-256 ($ACTUAL) != expected ($KINOX_EXPECTED_CERT_SHA256) for $apk"
               exit 1
             fi
-            echo "MATCH OK: $ACTUAL == $KINOX_EXPECTED_CERT_SHA256"
+            echo "MATCH OK: $ACTUAL == $KINOX_EXPECTED_CERT_SHA256" | tee -a dist-apks/apksigner-verify.txt
           done
+
           # Anti-crack binary check: ensure no PEM/private key/plaintext cert hash in release native .so
-          unzip -p dist-apks/KinoX-Android-step4-release-r8.apk lib/arm64-v8a/libkinox_license.so > /tmp/libkinox_license.so
-          if strings /tmp/libkinox_license.so | grep -qiE "BEGIN PUBLIC KEY|PRIVATE KEY|$KINOX_EXPECTED_CERT_SHA256"; then
-            echo "::error::Plaintext key or cert hash leaked in libkinox_license.so!"
-            exit 1
-          fi
-          rm -f /tmp/libkinox_license.so
-          sha256sum dist-apks/*.apk > dist-apks/SHA256SUMS.txt
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -p dist-apks/KinoX-v1.3.5-release.apk "lib/$abi/libkinox_license.so" > "/tmp/libkinox_license_${abi}.so"
+            if strings "/tmp/libkinox_license_${abi}.so" | grep -qiE "BEGIN PUBLIC KEY|PRIVATE KEY|$KINOX_EXPECTED_CERT_SHA256"; then
+              echo "::error::Plaintext key or cert hash leaked in lib/$abi/libkinox_license.so!"
+              exit 1
+            fi
+            rm -f "/tmp/libkinox_license_${abi}.so"
+          done
+
+          # Auto-generate SHA256SUMS.txt directly from final artifacts
+          (cd dist-apks && sha256sum KinoX-v1.3.5-release.apk KinoX-v1.3.5-debug.apk > SHA256SUMS.txt)
+
+          # Auto-generate manifest.json directly from final artifacts (zero hand-written hashes)
+          python3 - "$BUILD_TOOLS_DIR" "$KINOX_EXPECTED_CERT_SHA256" "${{ github.sha }}" "${{ github.ref_name }}" <<'PY'
+          import datetime, hashlib, json, os, re, subprocess, sys
+
+          build_tools, expected_cert, git_sha, git_ref = sys.argv[1:5]
+          apksigner = os.path.join(build_tools, "apksigner")
+          aapt2 = os.path.join(build_tools, "aapt2")
+
+          def inspect_apk(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              sha256 = h.hexdigest()
+              size = os.path.getsize(path)
+              badging = subprocess.check_output([aapt2, "dump", "badging", path], text=True)
+              m_pkg = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging)
+              m_min = re.search(r"sdkVersion:'(\d+)'|minSdkVersion:'(\d+)'", badging)
+              m_tgt = re.search(r"targetSdkVersion:'(\d+)'", badging)
+              sig_out = subprocess.check_output([apksigner, "verify", "--verbose", "--print-certs", path], text=True)
+              m_dn = re.search(r"certificate DN:\s*(.+)", sig_out)
+              m_cert = re.search(r"certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", sig_out)
+              cert_sha256 = m_cert.group(1).lower()
+              assert cert_sha256 == expected_cert, f"Cert mismatch: {cert_sha256} != {expected_cert}"
+              return {
+                  "file": os.path.basename(path),
+                  "size_bytes": size,
+                  "sha256": sha256,
+                  "package_name": m_pkg.group(1),
+                  "version_code": int(m_pkg.group(2)),
+                  "version_name": m_pkg.group(3),
+                  "min_sdk": int(m_min.group(1) or m_min.group(2)) if m_min else None,
+                  "target_sdk": int(m_tgt.group(1)) if m_tgt else None,
+                  "signer_dn": m_dn.group(1).strip() if m_dn else "",
+                  "cert_sha256": cert_sha256,
+                  "cert_pinned_match": cert_sha256 == expected_cert,
+              }
+
+          rel_info = inspect_apk("dist-apks/KinoX-v1.3.5-release.apk")
+          dbg_info = inspect_apk("dist-apks/KinoX-v1.3.5-debug.apk")
+          manifest = {
+              "schema_version": 1,
+              "app": "KinoX Android",
+              "package_name": rel_info["package_name"],
+              "version_name": rel_info["version_name"],
+              "version_code": rel_info["version_code"],
+              "branch": git_ref,
+              "commit_sha": git_sha,
+              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "signing_key_policy": "dedicated_kinox_keystore_fail_closed",
+              "pinned_cert_sha256": expected_cert,
+              "sha256sums_file": "SHA256SUMS.txt",
+              "release_apk": rel_info,
+              "artifacts": [rel_info, dbg_info],
+          }
+          with open("dist-apks/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+
+          # Self-verify SHA256SUMS.txt and manifest.json against final files
+          (cd dist-apks && sha256sum -c SHA256SUMS.txt)
+          python3 - <<'PY'
+          import hashlib, json
+          with open("dist-apks/manifest.json", "r", encoding="utf-8") as f:
+              m = json.load(f)
+          for art in m["artifacts"]:
+              p = "dist-apks/" + art["file"]
+              actual = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              assert actual == art["sha256"], f"manifest mismatch for {p}"
+          print("manifest.json & SHA256SUMS.txt verified OK!")
+          PY
           cat dist-apks/SHA256SUMS.txt
+          cat dist-apks/manifest.json
       - uses: actions/upload-artifact@v4
         with:
-          name: KinoX-Android-step4-acceptance-apks
+          name: KinoX-v1.3.5-release-bundle
           path: dist-apks/
       - name: Upload to GitHub Draft Pre-Release
         if: ${{ inputs.create_draft_release == true }}
@@ -105,11 +210,230 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "step4-kinox-vip-acceptance-${{ github.run_number }}" \
-            dist-apks/KinoX-Android-step4-release-r8.apk \
-            dist-apks/KinoX-Android-step4-debug.apk \
+            dist-apks/KinoX-v1.3.5-release.apk \
+            dist-apks/KinoX-v1.3.5-debug.apk \
+            dist-apks/manifest.json \
             dist-apks/SHA256SUMS.txt \
             --target "${{ github.ref_name }}" \
             --draft \
             --prerelease \
-            --title "Step 4 Acceptance — KinoX Android Shared-Key VIP Gate (Draft)" \
-            --notes "Bản nghiệm thu nội bộ (DRAFT, chưa phát hành công khai) trên nhánh \`${{ github.ref_name }}\` (commit \`${{ github.sha }}\`)."
+            --title "Step 4 Acceptance — KinoX Android v1.3.5 (Draft)" \
+            --notes "Bản nghiệm thu nội bộ (DRAFT) trên nhánh \`${{ github.ref_name }}\` (commit \`${{ github.sha }}\`)."
+
+  emulator-verify:
+    needs: build-apk
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_emulator_verify == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: KinoX-v1.3.5-release-bundle
+          path: dist-apks
+      - name: Prepare old v1.3.4 APK & re-signed tamper APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p old-apk tamper verify-out
+          EXPECTED_CERT=$(grep -E '^kinox\.expectedCertSha256=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]:' | tr 'A-F' 'a-f')
+          echo "KINOX_EXPECTED_CERT_SHA256=$EXPECTED_CERT" >> "$GITHUB_ENV"
+
+          # Verify Check #2 on downloaded bundle
+          (cd dist-apks && sha256sum -c SHA256SUMS.txt)
+
+          # Download previous real KinoX v1.3.4 Release APK (signed with same KinoX key) for Check #5
+          gh run download 51615118009 -n KinoX-Android-step4-acceptance-apks -D old-apk
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          OLD_BADGE=$("$AAPT2" dump badging old-apk/KinoX-Android-step4-release-r8.apk | head -n 1)
+          echo "Old APK badging: $OLD_BADGE"
+          echo "$OLD_BADGE" | grep -q "versionName='1.3.4'"
+          OLD_CERT=$("$APKSIGNER" verify --print-certs old-apk/KinoX-Android-step4-release-r8.apk | grep -m1 'certificate SHA-256 digest:' | awk '{print $NF}' | tr 'A-F' 'a-f')
+          echo "Old APK cert: $OLD_CERT"
+          [ "$OLD_CERT" = "$EXPECTED_CERT" ] || { echo "::error::Old v1.3.4 APK cert mismatch"; exit 1; }
+
+          # Create throwaway attacker keystore & re-sign copy of v1.3.5 for Check #6
+          keytool -genkeypair -v \
+            -keystore /tmp/tamper-attacker.jks \
+            -storepass tamperpass123 \
+            -keypass tamperpass123 \
+            -alias attacker \
+            -keyalg RSA -keysize 2048 -validity 30 \
+            -dname "CN=Unauthorized Resigner, O=Untrusted, C=XX"
+          cp dist-apks/KinoX-v1.3.5-release.apk tamper/KinoX-v1.3.5-resigned-tamper.apk
+          "$APKSIGNER" sign \
+            --ks /tmp/tamper-attacker.jks \
+            --ks-pass pass:tamperpass123 \
+            --key-pass pass:tamperpass123 \
+            --ks-key-alias attacker \
+            tamper/KinoX-v1.3.5-resigned-tamper.apk
+          rm -f /tmp/tamper-attacker.jks
+
+          TAMPER_OUT=$("$APKSIGNER" verify --verbose --print-certs tamper/KinoX-v1.3.5-resigned-tamper.apk)
+          echo "$TAMPER_OUT" | tee verify-out/resigned-apksigner.txt
+          TAMPER_CERT=$(echo "$TAMPER_OUT" | grep -m1 'certificate SHA-256 digest:' | awk '{print $NF}' | tr 'A-F' 'a-f')
+          echo "Tamper APK cert: $TAMPER_CERT"
+          [ "$TAMPER_CERT" != "$EXPECTED_CERT" ] || { echo "::error::Tamper cert unexpectedly matched pinned cert"; exit 1; }
+      - name: Check #7 — Verify live KinoX License Backend connector
+        run: |
+          python3 - <<'PY' | tee verify-out/license-connector-check.txt
+          import json, re, urllib.request
+
+          with open("android/app/src/main/cpp/kinox_keys_obf.h", "r", encoding="utf-8") as f:
+              src = f.read()
+          seed = int(re.search(r"kApiUrlSeed\s*=\s*(0x[0-9a-fA-F]+)u", src).group(1), 16)
+          arr = re.search(r"kApiUrlEncoded\[\]\s*=\s*\{([^}]+)\}", src).group(1)
+          vals = [int(x.strip(), 16) for x in arr.split(",") if x.strip()]
+          url = "".join(chr(v ^ (((seed + i * 31) & 0xFF) ^ 0xA5)) for i, v in enumerate(vals))
+
+          nonce = "ci7verify20261224a"
+          body = json.dumps({
+              "action": "verify",
+              "key": "KINOX-HEALTHCHECK-NONEXISTENT",
+              "device_id": "000000000000000000000000",
+              "nonce": nonce,
+              "app_id": "kinox_android",
+              "package_name": "com.phuc.kinox",
+              "token_format": "canonical_v1",
+          }).encode("utf-8")
+          req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "Accept": "application/json"})
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              code = resp.status
+              text = resp.read().decode("utf-8", errors="replace")
+          print(f"HTTP_STATUS={code}")
+          print(f"RESPONSE={text}")
+          assert code == 200, f"Unexpected HTTP status {code}"
+          data = json.loads(text)
+          assert data.get("nonce") == nonce, f"Nonce mismatch: {data}"
+          assert data.get("app_id") == "kinox_android", f"Unexpected app_id: {data}"
+          assert data.get("status") in ("NOT_FOUND", "INVALID_KEY", "INVALID"), f"Unexpected status: {data}"
+          print("LICENSE_CONNECTOR_CHECK=PASS")
+          PY
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run Emulator Checks #4 (screenshot), #5 (upgrade keep data), #6 (re-sign blocked)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          script: |
+            set -euo pipefail
+            exec > >(tee verify-out/emulator-verify-report.txt) 2>&1
+
+            adb root || true
+            adb wait-for-device
+            sleep 3
+            echo "=== Emulator Device ==="
+            adb shell getprop ro.build.version.release
+            adb shell getprop ro.build.version.sdk
+
+            echo "=== CHECK 5: Install v1.3.4, seed persistent app data, upgrade to v1.3.5 with adb install -r ==="
+            adb install old-apk/KinoX-Android-step4-release-r8.apk
+            adb shell am start -n com.phuc.kinox/.MainActivity
+            sleep 7
+            OLD_PKG=$(adb shell dumpsys package com.phuc.kinox | grep -E 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)
+            echo "--- Before upgrade (v1.3.4) ---"
+            echo "$OLD_PKG"
+            echo "$OLD_PKG" | grep -q "versionName=1.3.4"
+
+            adb shell am force-stop com.phuc.kinox
+            sleep 1
+            APP_UID=$(adb shell stat -c '%u:%g' /data/data/com.phuc.kinox | tr -d '\r')
+            echo "App data owner UID:GID = $APP_UID"
+            adb shell "mkdir -p /data/data/com.phuc.kinox/files /data/data/com.phuc.kinox/shared_prefs"
+            printf 'KINOX_UPGRADE_PERSISTENCE_OK_v134_TO_v135\n' > /tmp/upgrade_sentinel.txt
+            printf '%s\n' \
+              "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>" \
+              "<map>" \
+              "    <string name=\"sentinel_marker\">kinox_keep_data_ok</string>" \
+              "    <int name=\"from_version_code\" value=\"431\" />" \
+              "</map>" > /tmp/kinox_upgrade_sentinel.xml
+            adb push /tmp/upgrade_sentinel.txt /data/data/com.phuc.kinox/files/upgrade_sentinel.txt
+            adb push /tmp/kinox_upgrade_sentinel.xml /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml
+            adb shell "chown $APP_UID /data/data/com.phuc.kinox/files/upgrade_sentinel.txt /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml"
+            adb shell "chmod 660 /data/data/com.phuc.kinox/files/upgrade_sentinel.txt /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml"
+            PRE_FILES=$(adb shell ls -la /data/data/com.phuc.kinox/shared_prefs /data/data/com.phuc.kinox/files)
+            echo "--- Pre-upgrade data files ---"
+            echo "$PRE_FILES"
+
+            echo "--- Running adb install -r KinoX-v1.3.5-release.apk (NO uninstall) ---"
+            adb logcat -c
+            adb install -r dist-apks/KinoX-v1.3.5-release.apk
+            adb shell am start -W -n com.phuc.kinox/.MainActivity
+            sleep 8
+
+            NEW_PKG=$(adb shell dumpsys package com.phuc.kinox | grep -E 'versionCode=|versionName=|firstInstallTime=|lastUpdateTime=' || true)
+            echo "--- After upgrade (v1.3.5) ---"
+            echo "$NEW_PKG"
+            echo "$NEW_PKG" | grep -q "versionName=1.3.5"
+            echo "$NEW_PKG" | grep -q "versionCode=432"
+
+            NEW_UID=$(adb shell stat -c '%u:%g' /data/data/com.phuc.kinox | tr -d '\r')
+            echo "Post-upgrade UID:GID = $NEW_UID"
+            [ "$NEW_UID" = "$APP_UID" ] || { echo "ERROR: UID changed across upgrade!"; exit 1; }
+
+            POST_SENTINEL=$(adb shell cat /data/data/com.phuc.kinox/files/upgrade_sentinel.txt | tr -d '\r')
+            POST_PREF=$(adb shell cat /data/data/com.phuc.kinox/shared_prefs/kinox_upgrade_sentinel.xml | tr -d '\r')
+            echo "Post-upgrade sentinel file: $POST_SENTINEL"
+            echo "Post-upgrade sentinel pref: $POST_PREF"
+            echo "$POST_SENTINEL" | grep -q "KINOX_UPGRADE_PERSISTENCE_OK_v134_TO_v135"
+            echo "$POST_PREF" | grep -q "kinox_keep_data_ok"
+
+            adb logcat -d KinoXCertGuard:V '*:S' | tee verify-out/official-v1.3.5-logcat.txt
+            grep -q "APK_SIGNATURE_VERIFIED:TRUSTED" verify-out/official-v1.3.5-logcat.txt
+            echo "CHECK_5_UPGRADE_KEEP_DATA=PASS"
+
+            echo "=== CHECK 4: Emulator screenshots of running official KinoX v1.3.5 ==="
+            adb exec-out screencap -p > verify-out/kinox-v1.3.5-home.png
+            adb shell uiautomator dump /sdcard/home_ui.xml
+            adb pull /sdcard/home_ui.xml verify-out/kinox-v1.3.5-home-ui.xml
+            adb shell dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' | tee verify-out/official-v1.3.5-window.txt || true
+            if grep -q "Chữ ký APK không hợp lệ" verify-out/kinox-v1.3.5-home-ui.xml; then
+              echo "ERROR: Official v1.3.5 APK unexpectedly flagged as tampered!"
+              exit 1
+            fi
+            SIZE=$(adb shell wm size | tr -d '\r' | sed 's/.*: //'); W=${SIZE%x*}; H=${SIZE#*x}; X=$((W * 9 / 10)); Y=$((H - 160))
+            echo "Tap menu $X $Y (size $SIZE)"
+            adb shell input tap $X $Y
+            sleep 2
+            adb exec-out screencap -p > verify-out/kinox-v1.3.5-menu.png
+            echo "CHECK_4_EMULATOR_SCREENSHOT=PASS"
+
+            echo "=== CHECK 6: Re-signed APK with different key MUST BE BLOCKED ==="
+            echo "--- 6a: Attempting adb install -r resigned APK over official v1.3.5 ---"
+            set +e
+            RESIGN_INSTALL_OUT=$(adb install -r tamper/KinoX-v1.3.5-resigned-tamper.apk 2>&1)
+            RESIGN_INSTALL_RC=$?
+            set -e
+            echo "adb install -r rc=$RESIGN_INSTALL_RC"
+            echo "$RESIGN_INSTALL_OUT" | tee verify-out/resigned-install-over.txt
+            if [ "$RESIGN_INSTALL_RC" -eq 0 ]; then
+              echo "ERROR: Re-signed APK was NOT blocked on install-over!"
+              exit 1
+            fi
+            echo "$RESIGN_INSTALL_OUT" | grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+
+            echo "--- 6b: Clean-install re-signed APK and verify native cert guard fails closed ---"
+            adb uninstall com.phuc.kinox
+            adb install tamper/KinoX-v1.3.5-resigned-tamper.apk
+            adb logcat -c
+            adb shell am start -W -n com.phuc.kinox/.MainActivity
+            sleep 8
+            adb exec-out screencap -p > verify-out/kinox-v1.3.5-resigned-blocked.png
+            adb shell uiautomator dump /sdcard/resigned_ui.xml
+            adb pull /sdcard/resigned_ui.xml verify-out/kinox-v1.3.5-resigned-ui.xml
+            adb logcat -d KinoXCertGuard:V '*:S' | tee verify-out/resigned-logcat.txt
+            grep -q "APK_SIGNATURE_BLOCKED:TAMPERED_RESIGNED" verify-out/resigned-logcat.txt
+            grep -q "Chữ ký APK không hợp lệ" verify-out/kinox-v1.3.5-resigned-ui.xml
+            echo "CHECK_6_RESIGN_BLOCKED=PASS"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: KinoX-v1.3.5-emulator-verification
+          path: verify-out/

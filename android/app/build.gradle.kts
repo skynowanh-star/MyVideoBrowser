@@ -1,9 +1,23 @@
+import org.gradle.api.GradleException
 import java.util.Locale
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Dedicated KinoX signing key ONLY (never P2M/P2MDEX keys, never committed or logged).
+// Fail-closed: release builds (and CI builds with -PkinoxRequireSigning=true) MUST NOT
+// fall back to Android's default debug keystore.
+val ksPath = System.getenv("KINOX_KEYSTORE_PATH")?.trim().orEmpty()
+val ksPass = System.getenv("KINOX_KEYSTORE_PASSWORD")?.trim().orEmpty()
+val ksAlias = (System.getenv("KINOX_KEY_ALIAS") ?: "kinox-test").trim()
+val ksKeyPass = (System.getenv("KINOX_KEY_PASSWORD") ?: ksPass).trim()
+val hasValidKinoxKeystore = ksPath.isNotEmpty() && file(ksPath).isFile &&
+    ksPass.isNotEmpty() && ksAlias.isNotEmpty() && ksKeyPass.isNotEmpty()
+val requireSigningProp = (project.findProperty("kinoxRequireSigning") as String?)
+    ?.equals("true", ignoreCase = true) == true
+
 android {
     namespace = "com.phuc.kinox"
     compileSdk = 34
@@ -45,17 +59,19 @@ android {
         }
     }
 
-    // v1.3.4: fixed signing key from CI secrets (env), never committed.
-    // Local builds without env keep the default debug keystore.
-    val ksPath = System.getenv("KINOX_KEYSTORE_PATH")
     signingConfigs {
-        if (!ksPath.isNullOrBlank()) {
+        if (hasValidKinoxKeystore) {
+            create("kinox") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
             getByName("debug") {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("KINOX_KEYSTORE_PASSWORD")?.trim()
-                keyAlias = (System.getenv("KINOX_KEY_ALIAS") ?: "kinox-test").trim()
-                keyPassword = (System.getenv("KINOX_KEY_PASSWORD")
-                    ?: System.getenv("KINOX_KEYSTORE_PASSWORD"))?.trim()
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
             }
         }
     }
@@ -68,8 +84,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Same fixed key as debug/test so updates install over previous builds.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("kinox")
         }
     }
 
@@ -79,6 +94,23 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
+}
+
+tasks.configureEach {
+    val isReleasePackageTask = name.contains("Release") &&
+        (name.startsWith("assemble") || name.startsWith("package") || name.startsWith("bundle"))
+    val isDebugPackageTask = requireSigningProp && name.contains("Debug") &&
+        (name.startsWith("assemble") || name.startsWith("package") || name.startsWith("bundle"))
+    if (isReleasePackageTask || isDebugPackageTask) {
+        doFirst {
+            if (!hasValidKinoxKeystore) {
+                throw GradleException(
+                    "FAIL-CLOSED: Missing valid KinoX signing keystore (KINOX_KEYSTORE_PATH / KINOX_KEYSTORE_PASSWORD). " +
+                        "Refusing to fall back to default debug keystore."
+                )
+            }
+        }
+    }
 }
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")

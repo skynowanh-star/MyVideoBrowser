@@ -5,6 +5,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(KINOX_EXPECTED_CERT_SHA256 "" CACHE STRING "Expected APK signing cert SHA-256 (64 lowercase hex chars)")
+if(NOT KINOX_EXPECTED_CERT_SHA256 MATCHES "^[0-9a-f]{64}$")
+    message(FATAL_ERROR "FAIL-CLOSED: KINOX_EXPECTED_CERT_SHA256 must be 64 lowercase hex chars.")
+endif()
 
 add_library(kinox_license SHARED
     rs256_core.cpp

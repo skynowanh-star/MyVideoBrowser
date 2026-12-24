@@ -167,6 +167,9 @@ class LicenseManager(
         val trusted = verifier.verifyAppSignature(context, expectedCertSha256)
         if (!trusted) {
             // Resigned / tampered / unpinned APK: fail-closed, drop VIP cleanly without crashing
+            runCatching {
+                android.util.Log.w("KinoXCertGuard", "APK_SIGNATURE_BLOCKED:TAMPERED_RESIGNED")
+            }
             verifier.resetState()
             updateState(
                 _state.value.copy(
@@ -181,6 +184,9 @@ class LicenseManager(
                 )
             )
             return
+        }
+        runCatching {
+            android.util.Log.i("KinoXCertGuard", "APK_SIGNATURE_VERIFIED:TRUSTED")
         }
         refreshOfflineState()
     }

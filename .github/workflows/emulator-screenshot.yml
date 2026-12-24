@@ -15,11 +15,36 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
+      - name: Install Android NDK 27 & CMake 3.22.1
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Load single-source expected cert & decode KinoX keystore
+        env:
+          KINOX_KEYSTORE_BASE64: ${{ secrets.KINOX_KEYSTORE_BASE64 }}
+          KINOX_KEYSTORE_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
+        run: |
+          EXPECTED_CERT=$(grep -E '^kinox\.expectedCertSha256=' android/gradle.properties | cut -d= -f2- | tr -d '[:space:]:' | tr 'A-F' 'a-f')
+          [[ "$EXPECTED_CERT" =~ ^[0-9a-f]{64}$ ]]
+          echo "KINOX_EXPECTED_CERT_SHA256=$EXPECTED_CERT" >> "$GITHUB_ENV"
+          printf '%s' "$KINOX_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/kinox-test.jks"
+          KS_PASS=$(printf '%s' "$KINOX_KEYSTORE_PASSWORD" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          KS_CERT=$(keytool -list -v -keystore "$RUNNER_TEMP/kinox-test.jks" -storepass "$KS_PASS" -alias kinox-test | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':[:space:]' | tr 'A-F' 'a-f')
+          [ "$KS_CERT" = "$EXPECTED_CERT" ]
+      - name: Build signed Release APK with KinoX key
+        env:
+          KINOX_KEYSTORE_PATH: ${{ runner.temp }}/kinox-test.jks
+          KINOX_KEYSTORE_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
+          KINOX_KEY_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
+          KINOX_KEY_ALIAS: kinox-test
         working-directory: android
         run: |
           gradle wrapper --gradle-version 8.7
-          ./gradlew assembleDebug --stacktrace
+          ./gradlew assembleRelease \
+            -PkinoxExpectedCertSha256="$KINOX_EXPECTED_CERT_SHA256" \
+            -PkinoxRequireSigning=true \
+            --stacktrace
+      - name: Remove KinoX keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kinox-test.jks"
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -32,7 +57,7 @@ jobs:
           arch: x86_64
           profile: pixel_6
           script: |
-            adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+            adb install -r android/app/build/outputs/apk/release/app-release.apk
             adb shell am start -n com.phuc.kinox/.MainActivity
             sleep 8
             adb exec-out screencap -p > kinox-home.png

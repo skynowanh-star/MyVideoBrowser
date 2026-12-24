@@ -150,11 +150,34 @@ bool IsVipCurrentlyActiveLocked(int64_t now_epoch_sec, int64_t elapsed_ms_since_
     return true;
 }
 
+int GetAndroidSdkInt(JNIEnv* env) {
+    jclass ver_cls = env->FindClass("android/os/Build$VERSION");
+    if (!ver_cls || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    jfieldID sdk_fid = env->GetStaticFieldID(ver_cls, "SDK_INT", "I");
+    if (!sdk_fid || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    jint sdk = env->GetStaticIntField(ver_cls, sdk_fid);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    return static_cast<int>(sdk);
+}
+
 // Reads raw X.509 DER bytes of the APK signing certificate via PackageManager JNI without crashing.
-// Requires exactly 1 active APK signer to prevent dual-signing bypasses.
+// Fail-closed: verifies exact package name, uses SigningInfo exclusively on API 28+ (no fallback to
+// legacy GET_SIGNATURES), rejects multiple signers, and requires exactly 1 active APK signer.
 bool ExtractApkSigningCertDer(JNIEnv* env, jobject context, std::vector<uint8_t>& out_der) {
     out_der.clear();
     if (!context) return false;
+    const int sdk_int = GetAndroidSdkInt(env);
+    if (sdk_int < 26) return false;
+
     jclass ctx_cls = env->GetObjectClass(context);
     if (!ctx_cls) return false;
 
@@ -172,6 +195,11 @@ bool ExtractApkSigningCertDer(JNIEnv* env, jobject context, std::vector<uint8_t>
         return false;
     }
 
+    // Fail-closed against repackaging under a different applicationId
+    if (JStringToStd(env, pkg) != "com.phuc.kinox") {
+        return false;
+    }
+
     jclass pm_cls = env->GetObjectClass(pm);
     jmethodID get_pkg_info = env->GetMethodID(
         pm_cls, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
@@ -180,40 +208,61 @@ bool ExtractApkSigningCertDer(JNIEnv* env, jobject context, std::vector<uint8_t>
         return false;
     }
 
-    // Try GET_SIGNING_CERTIFICATES (0x08000000, API 28+) first, fallback to GET_SIGNATURES (0x40) on API 26-27
-    jobject pkg_info = env->CallObjectMethod(pm, get_pkg_info, pkg, static_cast<jint>(0x08000000));
-    if (env->ExceptionCheck() || !pkg_info) {
-        env->ExceptionClear();
-        pkg_info = env->CallObjectMethod(pm, get_pkg_info, pkg, static_cast<jint>(0x00000040));
-    }
-    if (env->ExceptionCheck() || !pkg_info) {
-        env->ExceptionClear();
-        return false;
-    }
-
-    jclass pi_cls = env->GetObjectClass(pkg_info);
     jobjectArray sig_array = nullptr;
-
-    jfieldID signing_info_fid = env->GetFieldID(pi_cls, "signingInfo", "Landroid/content/pm/SigningInfo;");
-    if (signing_info_fid) {
+    if (sdk_int >= 28) {
+        // API 28+: strictly use GET_SIGNING_CERTIFICATES (0x08000000) — NO fallback to legacy GET_SIGNATURES.
+        jobject pkg_info = env->CallObjectMethod(pm, get_pkg_info, pkg, static_cast<jint>(0x08000000));
+        if (env->ExceptionCheck() || !pkg_info) {
+            env->ExceptionClear();
+            return false;
+        }
+        jclass pi_cls = env->GetObjectClass(pkg_info);
+        jfieldID signing_info_fid = env->GetFieldID(pi_cls, "signingInfo", "Landroid/content/pm/SigningInfo;");
+        if (!signing_info_fid || env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
         jobject signing_info = env->GetObjectField(pkg_info, signing_info_fid);
-        if (signing_info) {
-            jclass si_cls = env->GetObjectClass(signing_info);
-            jmethodID get_signers = env->GetMethodID(
-                si_cls, "getApkContentsSigners", "()[Landroid/content/pm/Signature;");
-            if (get_signers) {
-                sig_array = static_cast<jobjectArray>(env->CallObjectMethod(signing_info, get_signers));
-            }
+        if (!signing_info || env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
         }
-    }
-    env->ExceptionClear();
-
-    if (!sig_array) {
+        jclass si_cls = env->GetObjectClass(signing_info);
+        jmethodID has_multi = env->GetMethodID(si_cls, "hasMultipleSigners", "()Z");
+        jmethodID get_signers = env->GetMethodID(
+            si_cls, "getApkContentsSigners", "()[Landroid/content/pm/Signature;");
+        if (!has_multi || !get_signers || env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        jboolean multi = env->CallBooleanMethod(signing_info, has_multi);
+        if (env->ExceptionCheck() || multi == JNI_TRUE) {
+            env->ExceptionClear();
+            return false;
+        }
+        sig_array = static_cast<jobjectArray>(env->CallObjectMethod(signing_info, get_signers));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+    } else {
+        // API 26-27 only: GET_SIGNATURES (0x40)
+        jobject pkg_info = env->CallObjectMethod(pm, get_pkg_info, pkg, static_cast<jint>(0x00000040));
+        if (env->ExceptionCheck() || !pkg_info) {
+            env->ExceptionClear();
+            return false;
+        }
+        jclass pi_cls = env->GetObjectClass(pkg_info);
         jfieldID sigs_fid = env->GetFieldID(pi_cls, "signatures", "[Landroid/content/pm/Signature;");
-        if (sigs_fid) {
-            sig_array = static_cast<jobjectArray>(env->GetObjectField(pkg_info, sigs_fid));
+        if (!sigs_fid || env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
         }
-        env->ExceptionClear();
+        sig_array = static_cast<jobjectArray>(env->GetObjectField(pkg_info, sigs_fid));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
     }
 
     // Strictly require exactly 1 signer certificate

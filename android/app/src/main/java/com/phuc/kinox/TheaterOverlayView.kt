@@ -102,7 +102,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         typeface = Typeface.MONOSPACE; fontFeatureSettings = "tnum"; text = "0:00"
     }
     private val hud = TextView(context).apply {
-        setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+        setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER; maxLines = 3
+        ellipsize = android.text.TextUtils.TruncateAt.END
         background = glass(16); setPadding(dp(20), dp(12), dp(20), dp(12))
         visibility = View.GONE
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -139,6 +140,10 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     private val hideRunnable = Runnable { setControlsVisible(false) }
     private val hudRunnable = Runnable { hud.visibility = View.GONE }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        requestLayout(); invalidate()
+    }
 
     init {
         Prefs.init(context)
@@ -284,7 +289,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         addView(pillRow, LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(16); bottomMargin = dp(12 + 48 + 12) })
 
-        addView(hud, LayoutParams(-2, -2, Gravity.CENTER).apply { bottomMargin = dp(120) })
+        addView(hud, LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(72); leftMargin = dp(24); rightMargin = dp(24) })
         addView(boostPill, LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = dp(72) })
 

@@ -286,6 +286,7 @@ class MainActivity : AppCompatActivity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
         transparency = effectiveGlassTransparency() / 100f
+        agslEnabled = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         glassBackdrops.add(this)
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
@@ -614,7 +615,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildAddressBar() {
         addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false; clipToPadding = false; translationZ = dp(10).toFloat() }
         val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            elevation = dp(2).toFloat(); translationZ = dp(2).toFloat()
+            elevation = dp(4).toFloat(); translationZ = dp(4).toFloat()
             setPadding(dp(14), 0, dp(6), 0) }
         addressPill = pill
         bypassDot = View(this).apply {
@@ -718,6 +719,7 @@ class MainActivity : AppCompatActivity() {
         updateShield()
     }
     private fun showUtilityMenu() {
+        markScrolling() // dong bang kinh khi mo menu, refresh sau 300ms
         // PopupWindow kính mờ chuẩn iOS: neo ngay trên góc phải nút •••, dùng cả ở Home lẫn WebView.
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
@@ -953,6 +955,12 @@ class MainActivity : AppCompatActivity() {
                 .setAspectRatio(android.util.Rational(16, 9)).build())
         } catch (e: Exception) { toast("Thiết bị không hỗ trợ PiP") }
     }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        runCatching { layoutBars() }
+        if (::theaterOverlay.isInitialized) { theaterOverlay.requestLayout(); theaterOverlay.invalidate() }
+        if (::floatingBtn.isInitialized) floatingBtn.requestLayout()
+    }
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean,
                                                newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
@@ -1023,7 +1031,7 @@ class MainActivity : AppCompatActivity() {
         TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, 0) }; home.setPadding(0, topPad, 0, botPad)
         if (::floatingBtn.isInitialized)
             (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin =
-                navSafe + if (bottom) dp(138) else dp(78)
+                navSafe + if (bottom) dp(196) else dp(136)
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1144,6 +1152,9 @@ class MainActivity : AppCompatActivity() {
         val fakeSearch = FrameLayout(this).apply {
             isClickable = true; contentDescription = "Tìm kiếm hoặc nhập URL"
             elevation = dp(6).toFloat()
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat()
+                setColor(Color.argb(215, 18, 24, 38))
+                setStroke(1, Color.argb(90, 255, 255, 255)) }
             setOnClickListener {
                 homeHeaderGroup?.visibility = View.INVISIBLE
                 addressBar.visibility = View.VISIBLE
@@ -1161,9 +1172,9 @@ class MainActivity : AppCompatActivity() {
         }
         fakeRow.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_nav_search)
-            setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm"
+            setColorFilter(Color.WHITE); contentDescription = "Tìm kiếm"
         }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
-        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Theme.sub(this)),
+        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Color.WHITE),
             LinearLayout.LayoutParams(0, -2, 1f))
         fakeSearch.addView(fakeRow, FrameLayout.LayoutParams(-1, -1))
         header.addView(fakeSearch, LinearLayout.LayoutParams(-1, dp(48)).apply { bottomMargin = dp(28) })
@@ -2098,6 +2109,7 @@ class MainActivity : AppCompatActivity() {
             if (tab != null && url != null) { tab.url = url }
             if (view !== webView) return
             currentPageUrl = url ?: ""
+            markScrolling() // chuyen trang: scrim tinh, refresh sau 300ms
             antiAdblockRunnable?.let { handler.removeCallbacks(it) }
             resetDetectedVideos(); nextEpisodeUrl = null
             progress.visibility = View.VISIBLE

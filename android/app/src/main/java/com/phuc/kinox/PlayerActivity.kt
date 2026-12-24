@@ -55,6 +55,7 @@ class PlayerActivity : AppCompatActivity() {
     private var lastSave = 0L
     private var sessionId = 0L
     private var retriedNoOrigin = false
+    private var retriedParentReferer = false
     private var usingProxy = false
     private var fellBackDirect = false
     private var firstFrame = false
@@ -139,7 +140,34 @@ class PlayerActivity : AppCompatActivity() {
         player.setSeekParameters(androidx.media3.exoplayer.SeekParameters(500_000L, 500_000L))
         runCatching { mediaSession = MediaSession.Builder(this, player).build() }
         registerPlaybackControl()
-        player.setMediaItem(item); player.prepare()
+        player.setMediaItem(item)
+        if (!offline && stream.contains(".m3u8")) {
+            // Kiem tra manifest truoc ExoPlayer: HTML/iframe-only thi Theater ngay,
+            // khong ep parse gay ERROR_CODE_PARSING_MANIFEST_MALFORMED man den.
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                val ok = runCatching {
+                    val proxy = if (usingProxy) BypassManager.currentProxyForPlayer() else null
+                    val conn = (if (proxy != null) java.net.URL(stream).openConnection(proxy)
+                        else java.net.URL(stream).openConnection()) as java.net.HttpURLConnection
+                    conn.connectTimeout = 6000; conn.readTimeout = 6000
+                    conn.instanceFollowRedirects = true
+                    headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                    val ct = (conn.contentType ?: "").lowercase()
+                    val body = conn.inputStream.bufferedReader().use { it.readText().take(4096) }
+                    conn.disconnect()
+                    body.contains("#EXTM3U") || ct.contains("mpegurl") || ct.contains("x-mpegurl")
+                }.getOrDefault(false)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (isFinishing || playerReleased) return@withContext
+                    if (ok) { player.prepare(); player.playWhenReady = true }
+                    else {
+                        Toast.makeText(this@PlayerActivity,
+                            "Nguồn chỉ phát trong khung web, chuyển Theater", Toast.LENGTH_SHORT).show()
+                        triggerTheaterFallback()
+                    }
+                }
+            }
+        } else player.prepare()
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 firstFrame = true; playerReady = true; fallbackJob?.cancel()
@@ -172,6 +200,14 @@ class PlayerActivity : AppCompatActivity() {
                         "Lỗi phát (${error.errorCodeName}), đang thử lại…", Toast.LENGTH_SHORT).show()
                     retryStream(stream,
                         baseHeaders.filterKeys { !it.equals("Origin", true) }.toMutableMap(), usingProxy)
+                } else if (!retriedParentReferer && !offline && pageUrl.isNotBlank() &&
+                    baseHeaders.entries.none { it.key.equals("Referer", true) && it.value == pageUrl }) {
+                    retriedParentReferer = true
+                    val h = HashMap(baseHeaders)
+                    h["Referer"] = pageUrl; h["Origin"] = originOf(pageUrl)
+                    Toast.makeText(this@PlayerActivity,
+                        "Lỗi phát (${error.errorCodeName}), thử Referer trang chính…", Toast.LENGTH_SHORT).show()
+                    retryStream(stream, h, usingProxy)
                 } else {
                     Toast.makeText(this@PlayerActivity,
                         "Không phát được (${error.errorCodeName}), chuyển Theater", Toast.LENGTH_SHORT).show()
@@ -181,7 +217,7 @@ class PlayerActivity : AppCompatActivity() {
         })
         player.playWhenReady = true
         fallbackJob = lifecycleScope.launch {
-            delay(5000)
+            delay(9000)
             if (!firstFrame || player.duration <= 0) {
                 if (usingProxy && !fellBackDirect && !offline) {
                     fellBackDirect = true; usingProxy = false
@@ -198,8 +234,8 @@ class PlayerActivity : AppCompatActivity() {
 
         banner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(28, 12, 28, 12); background = glassBg(20f); visibility = View.GONE }
-        root.addView(banner, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            .apply { bottomMargin = 260 })
+        root.addView(banner, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            .apply { topMargin = 180; leftMargin = 48; rightMargin = 48 })
 
         // Lớp phủ kính mờ dùng chung Theater: vector trắng, scrim, center controls.
         overlay = TheaterOverlayView(this).apply {
@@ -514,6 +550,11 @@ class PlayerActivity : AppCompatActivity() {
             Toast.makeText(this, "Đợi video tải xong để bật PiP", Toast.LENGTH_SHORT).show(); return
         }
         try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (e: Exception) {}
+    }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::overlay.isInitialized) { overlay.requestLayout(); overlay.invalidate() }
+        if (::banner.isInitialized) banner.requestLayout()
     }
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)

@@ -38,6 +38,8 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
     private var blurBitmap: Bitmap? = null
     /** v1.2.2: dang cuon thi dong bang AGSL, dung cuon moi ve lai. */
     var scrollingFreeze: Boolean = false
+    /** bit13=0 (Free): tat AGSL, chi scrim tinh cho nhe may. */
+    var agslEnabled: Boolean = false
     var fastScrim: Boolean = false
         set(v) { field = v; if (v) blurBitmap = null; invalidate() }
     /** Độ xuyên thấu 0.10–1.0 (slider Cài đặt, mặc định 0.68 ≈ mức v1.1.3).
@@ -151,7 +153,7 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
     /** AGSL API 33+: khúc xạ/sheen nhẹ trên lớp kính, cập nhật throttled 200ms,
      *  không capture bitmap nền mỗi frame (BlurView lo backdrop thật); lỗi -> bỏ qua. */
     private fun drawAgslRefraction(canvas: Canvas) {
-        if (fastScrim || scrollingFreeze || Build.VERSION.SDK_INT < 33) return
+        if (!agslEnabled || fastScrim || scrollingFreeze || Build.VERSION.SDK_INT < 33) return
         runCatching {
             val shader = (agslShader as? RuntimeShader) ?: RuntimeShader(
                 "uniform float2 iResolution; uniform float iPhase; uniform float iGlass;" +

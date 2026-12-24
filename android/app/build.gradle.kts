@@ -38,10 +38,10 @@ android {
         if (!ksPath.isNullOrBlank()) {
             getByName("debug") {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("KINOX_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KINOX_KEY_ALIAS") ?: "kinox-test"
-                keyPassword = System.getenv("KINOX_KEY_PASSWORD")
-                    ?: System.getenv("KINOX_KEYSTORE_PASSWORD")
+                storePassword = System.getenv("KINOX_KEYSTORE_PASSWORD")?.trim()
+                keyAlias = (System.getenv("KINOX_KEY_ALIAS") ?: "kinox-test").trim()
+                keyPassword = (System.getenv("KINOX_KEY_PASSWORD")
+                    ?: System.getenv("KINOX_KEYSTORE_PASSWORD"))?.trim()
             }
         }
     }

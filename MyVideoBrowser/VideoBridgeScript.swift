@@ -1151,6 +1151,13 @@ enum VideoBridgeScript {
           mkBtn('<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span>Trình phát</span>', 'Mở Trình phát KinoX', 'launch')
         );
         shadow.appendChild(pill);
+        // Thu mờ sau 3.5s như Android: chỉ còn icon tròn mờ,
+        // chạm vẫn mở Trình phát; hiện lại đủ chữ khi pill mới gắn.
+        pill.style.transition = 'opacity .25s, transform .25s';
+        setTimeout(() => {
+          pill.querySelectorAll('span').forEach(el => { el.style.display = 'none'; });
+          pill.style.opacity = '0.55';
+        }, 3500);
         document.documentElement.appendChild(host);
       }
       function collectTargets(includeShadow) {

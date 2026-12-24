@@ -49,6 +49,8 @@ final class BrowserViewController: UIViewController {
     private let menuButton = UIButton(type: .system)
     private let bypassDot = UIView()
     private var pinWidthConstraint: NSLayoutConstraint?
+    private var islandWidthConstraint: NSLayoutConstraint?
+    private var islandExpanded = false
     private var reloadWidthConstraint: NSLayoutConstraint?
     private let webContainer = UIView()
     private var nextEpisodeURL: URL?
@@ -786,6 +788,23 @@ final class BrowserViewController: UIViewController {
     }
 
     /// Pin / reload / clear buttons inside the URL pill.
+    /// Dynamic Island: nhỏ cố định giữa trên khi vào web, chạm mới
+    /// bung full + selectAll; Home giữ 1 ô tìm kiếm của SpeedDial.
+    private func setIslandExpanded(_ expanded: Bool, animated: Bool = true) {
+        islandExpanded = expanded
+        let full = max(280, view.bounds.width - 32)
+        islandWidthConstraint?.constant = expanded ? full : 152
+        pinButton.isHidden = !expanded || urlTextField.isFirstResponder
+        reloadButton.isHidden = !expanded
+        urlTextField.textAlignment = expanded ? .left : .center
+        if !expanded, let host = webView?.url?.host {
+            urlTextField.text = host.replacingOccurrences(of: "www.", with: "")
+        }
+        UIView.animate(withDuration: animated ? 0.2 : 0) {
+            self.view.layoutIfNeeded()
+        }
+    }
+
     private func updatePillButtons() {
         let editing = urlTextField.isFirstResponder
         let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
@@ -1181,6 +1200,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func hideSpeedDial() {
+        setIslandExpanded(false, animated: false)
         barsController?.isAutoHideEnabled = !isTheaterActive
         speedDialView.isHidden = true
         if !isTheaterActive {
@@ -1222,12 +1242,7 @@ final class BrowserViewController: UIViewController {
             urlPill.topAnchor.constraint(
                 equalTo: addressContainer.topAnchor, constant: 8
             ),
-            urlPill.leadingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16
-            ),
-            urlPill.trailingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16
-            ),
+            urlPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             urlPill.heightAnchor.constraint(equalToConstant: 44),
             urlPill.bottomAnchor.constraint(
                 equalTo: addressContainer.bottomAnchor, constant: -8
@@ -1296,6 +1311,8 @@ final class BrowserViewController: UIViewController {
             overlayView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
+        islandWidthConstraint = urlPill.widthAnchor.constraint(equalToConstant: 152)
+        islandWidthConstraint?.isActive = true
         pinWidthConstraint = pinButton.widthAnchor.constraint(equalToConstant: 34)
         reloadWidthConstraint = reloadButton.widthAnchor.constraint(equalToConstant: 34)
         NSLayoutConstraint.activate([
@@ -2557,6 +2574,11 @@ final class BrowserViewController: UIViewController {
 
 extension BrowserViewController: UITextFieldDelegate {
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        if let url = webView?.url?.absoluteString, !url.isEmpty {
+            urlTextField.text = url
+        }
+        setIslandExpanded(true)
+        DispatchQueue.main.async { textField.selectAll(nil) }
         barsController?.isAutoHideEnabled = false
         if !speedDialView.isHidden {
             speedDialView.setSearchActive(true)
@@ -2569,6 +2591,7 @@ extension BrowserViewController: UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
+        if speedDialView.isHidden { setIslandExpanded(false) }
         barsController?.isAutoHideEnabled =
             speedDialView.isHidden && !isTheaterActive
         if !speedDialView.isHidden {

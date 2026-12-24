@@ -33,11 +33,23 @@ jobs:
             android/app/src/test/cpp/rs256_native_test.cpp \
             -lcrypto -o /tmp/kinox_rs256_native_test
           /tmp/kinox_rs256_native_test
+      - name: Decode KinoX test keystore
+        env:
+          KINOX_KEYSTORE_BASE64: ${{ secrets.KINOX_KEYSTORE_BASE64 }}
+        run: printf '%s' "$KINOX_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/kinox-test.jks"
       - name: Run unit tests & build Debug + Release R8 APKs
+        env:
+          KINOX_KEYSTORE_PATH: ${{ runner.temp }}/kinox-test.jks
+          KINOX_KEYSTORE_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
+          KINOX_KEY_PASSWORD: ${{ secrets.KINOX_KEYSTORE_PASSWORD }}
+          KINOX_KEY_ALIAS: kinox-test
         working-directory: android
         run: |
           gradle wrapper --gradle-version 8.7
           ./gradlew testDebugUnitTest assembleDebug assembleRelease --stacktrace
+      - name: Remove KinoX test keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kinox-test.jks"
       - name: Stage acceptance APKs
         run: |
           mkdir -p dist-apks

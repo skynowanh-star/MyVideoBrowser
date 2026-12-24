@@ -172,7 +172,7 @@ class MainActivity : AppCompatActivity() {
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
      *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12. */
     private fun blurOverlayColor(): Int =
-        if (Theme.dark(this)) Color.argb(18, 18, 24, 38) else Color.argb(24, 255, 255, 255)
+        if (Theme.dark(this)) Color.argb(14, 18, 24, 38) else Color.argb(20, 255, 255, 255)
     private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -209,8 +209,14 @@ class MainActivity : AppCompatActivity() {
     private inner class RimOverlayView(private val radiusDp: Int) : View(this@MainActivity) {
         private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = maxOf(1f, resources.displayMetrics.density)
+            strokeWidth = 1.2f * resources.displayMetrics.density
         }
+        private val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 0.5f * resources.displayMetrics.density
+            color = Color.argb(110, 255, 255, 255)
+        }
+        private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         init { isClickable = false; isFocusable = false }
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
@@ -218,11 +224,19 @@ class MainActivity : AppCompatActivity() {
                 intArrayOf(Color.argb(210, 255, 255, 255), Color.argb(65, 255, 255, 255),
                     Color.argb(140, 255, 255, 255)),
                 floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+            refractionPaint.shader = LinearGradient(0f, 0f, w.toFloat(), 0f,
+                intArrayOf(Color.argb(52, 255, 255, 255), Color.TRANSPARENT,
+                    Color.TRANSPARENT, Color.argb(52, 255, 255, 255)),
+                floatArrayOf(0f, 0.28f, 0.72f, 1f), Shader.TileMode.CLAMP)
         }
         override fun onDraw(canvas: Canvas) {
             val inset = rimPaint.strokeWidth / 2f
             val r = dp(radiusDp).toFloat()
-            canvas.drawRoundRect(RectF(inset, inset, width - inset, height - inset), r, r, rimPaint)
+            val rect = RectF(inset, inset, width - inset, height - inset)
+            canvas.drawRoundRect(rect, r, r, refractionPaint)
+            canvas.drawRoundRect(rect, r, r, rimPaint)
+            val ii = inset + 2.2f * resources.displayMetrics.density
+            canvas.drawRoundRect(RectF(ii, ii, width - ii, height - ii), r, r, innerPaint)
         }
     }
     /** Tắt blur khi video đang phát/máy yếu để tránh rớt FPS/đen video; overlay giữ nguyên. */
@@ -446,6 +460,7 @@ class MainActivity : AppCompatActivity() {
         urlField = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
             setTextColor(Theme.text(this@MainActivity)); background = null; textSize = 15f
+            setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
             setOnEditorActionListener { _, _, _ -> navigate(urlField.text.toString()); true }
@@ -486,6 +501,7 @@ class MainActivity : AppCompatActivity() {
         val pad = dp(14); setPadding(pad, pad, pad, pad)
         background = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
         contentDescription = desc
+        elevation = dp(4).toFloat()
         setOnClickListener { click() }
         layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
     }
@@ -516,6 +532,7 @@ class MainActivity : AppCompatActivity() {
             text = TabManager.tabs.size.toString(); textSize = 12f
             setTextColor(Theme.text(this@MainActivity)); gravity = Gravity.CENTER
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
         }
         tabSquare.addView(tabCountLabel, FrameLayout.LayoutParams(-1, -1))
         tabBtn.addView(tabSquare, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
@@ -564,17 +581,15 @@ class MainActivity : AppCompatActivity() {
         row(R.drawable.ic_menu_download, "Phim đã tải") {
             startActivity(Intent(this, DownloadsActivity::class.java)) }
         row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
-        // Luôn hiện toggle kể cả ở Home (trước đây Home không có URL nên menu thiếu mục này).
+        // Chặn QC 3 nấc + OFF, nhớ theo host; luôn hiện kể cả ở Home.
         val pageForQc = webView.url ?: currentPageUrl
         val hasPage = pageForQc.startsWith("http") && home.visibility != View.VISIBLE
-        val off = hasPage && AdBlockManager.isWhitelisted(pageForQc)
-        row(R.drawable.ic_menu_shield, "Tắt chặn QC — Trang này",
-            if (hasPage) (if (off) "Đang tắt cho trang này" else "Đang bật chặn") else "Mở trang web để tắt cho trang đó",
-            off) {
-            if (!hasPage) { toast("Mở trang web rồi tắt chặn QC cho trang đó"); return@row }
-            AdBlockManager.setWhitelisted(pageForQc, !off)
-            toast(if (!off) "Đã tắt chặn QC cho trang này" else "Đã bật chặn QC cho trang này")
-            webView.reload()
+        val qcLevel = if (hasPage) AdBlockManager.levelFor(pageForQc) else Prefs.adBlockLevel
+        row(R.drawable.ic_menu_shield, "Chặn quảng cáo — Trang này",
+            if (hasPage) "Nấc: ${qcLevel.label} (chạm để đổi)" else "Mở trang web để chọn nấc cho trang đó",
+            qcLevel != AdBlockLevel.OFF) {
+            if (!hasPage) { toast("Mở trang web rồi chọn nấc chặn QC cho trang đó"); return@row }
+            showAdBlockLevelDialog(pageForQc)
         }
         val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
         popup = PopupWindow(col, menuWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
@@ -586,6 +601,25 @@ class MainActivity : AppCompatActivity() {
         val xOff = btnMoreMenu.width - menuWidth + dp(24)
         val yOff = -(col.measuredHeight + btnMoreMenu.height + dp(8))
         popup.showAsDropDown(btnMoreMenu, xOff, yOff)
+    }
+    private fun showAdBlockLevelDialog(page: String) {
+        val cur = AdBlockManager.levelFor(page)
+        val labels = arrayOf(
+            "Tắt cho trang này (anti-adblock)", "Nhẹ — tracker/quảng cáo cơ bản",
+            "Vừa — thêm pop-under & lớp phủ", "Mạnh — thêm banner fixed/GIF",
+            if (cur == AdBlockLevel.OFF) "Bật nhanh lại nấc ${Prefs.adBlockLastLevel.label}"
+            else "Tắt nhanh chặn QC trang này")
+        AlertDialog.Builder(this).setTitle("Chặn quảng cáo — nấc ${cur.label}")
+            .setItems(labels) { _, i ->
+                val next = when (i) {
+                    0 -> AdBlockLevel.OFF; 1 -> AdBlockLevel.LIGHT
+                    2 -> AdBlockLevel.MEDIUM; 3 -> AdBlockLevel.STRICT
+                    else -> if (cur == AdBlockLevel.OFF) Prefs.adBlockLastLevel else AdBlockLevel.OFF
+                }
+                AdBlockManager.setLevelForHost(page, next)
+                toast("Chặn QC trang này: ${next.label}")
+                webView.reload()
+            }.setNegativeButton("Hủy", null).show()
     }
     private fun showVideoPicker() {
         val videos = detectedVideos.sortedWith(compareByDescending<DetectedVideo> { it.score }
@@ -1021,13 +1055,14 @@ class MainActivity : AppCompatActivity() {
         val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
         val streamUrl = selected?.url ?: detectedVideoUrl
-        if (streamUrl == null && blobOnlySource && BypassManager.mode == BypassMode.OFF &&
+        if (streamUrl == null && blobOnlySource &&
             !page.contains("youtube.com") && !page.contains("facebook.com")) {
             toast("Nguồn này chỉ phát được trên web"); enterTheater(startAt); return
         }
         if (streamUrl == null && videoDuration <= 0) { toast("Chạm Play trên web 1 lần để nạp nguồn"); return }
         val session = ++playbackSessionId
-        val useTheater = BypassManager.mode != BypassMode.OFF || streamUrl == null ||
+        // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
+        val useTheater = streamUrl == null ||
             page.contains("youtube.com") || page.contains("facebook.com")
         if (useTheater) enterTheater(startAt)
         else {
@@ -1122,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                     try {
                         val url = request?.url?.toString()
-                        if (url != null && AdBlockManager.isAdUrl(url)) {
+                        if (url != null && AdBlockManager.isAdUrl(url, currentPageUrl)) {
                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                     } catch (_: Throwable) { }
@@ -1130,8 +1165,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun onPageFinished(view: WebView?, url: String?) {
                     view?.evaluateJavascript(theaterWebJs(startAt), null)
-                    if (Prefs.adBlock) {
-                        view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+                    val lv = AdBlockManager.levelFor(url)
+                    if (lv != AdBlockLevel.OFF) {
+                        view?.evaluateJavascript(AdBlockManager.cssJs(lv), null)
                         view?.evaluateJavascript(adBlockJs(url), null)
                     }
                 }
@@ -1581,8 +1617,11 @@ class MainActivity : AppCompatActivity() {
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {
-        if (!Prefs.adBlock || AdBlockManager.isWhitelisted(pageUrl) || AdBlockManager.isCleanDomain(pageUrl)) return ""
+        val level = AdBlockManager.levelFor(pageUrl)
+        if (level < AdBlockLevel.MEDIUM || AdBlockManager.isCleanDomain(pageUrl)) return ""
+        val lvl = level.ordinal
         return """(function(){if(window.__kinoxAdGuard)return;window.__kinoxAdGuard=1;
+        var LEVEL=$lvl;
         try{window.open=function(){return null;};}catch(e){}
         var lastTouch=0;
         document.addEventListener('pointerdown',function(){lastTouch=Date.now();},true);
@@ -1622,8 +1661,19 @@ class MainActivity : AppCompatActivity() {
         function cleanup(){
           try{
             var mainVideo=window.__kinoxBestVideo||window.__kinoxLastPlayedVideo;
+            function protectedEl(el){
+              try{
+                if(el.querySelector&&el.querySelector('video,iframe'))return true;
+                if(el.closest&&el.closest('header,nav,[role="navigation"],[role="dialog"],form'))return true;
+                if(el.querySelector&&el.querySelector('input,textarea,select'))return true;
+                var t=(el.textContent||'').trim();
+                if(/server\s*#?\s*\d/i.test(t)&&t.length<80)return true;
+              }catch(e){}
+              return false;
+            }
             document.querySelectorAll('body *').forEach(function(el){
               if(mainVideo&&(el===mainVideo||el.contains(mainVideo)))return;
+              if(protectedEl(el))return;
               var cs=getComputedStyle(el);
               if(cs.position!=='fixed'&&cs.position!=='sticky')return;
               var z=parseInt(cs.zIndex||'0',10)||0;
@@ -1638,7 +1688,7 @@ class MainActivity : AppCompatActivity() {
               var emptyCover=r.width>=window.innerWidth*0.7&&r.height>=window.innerHeight*0.5&&
                 cs.position==='fixed'&&!(el.querySelector&&el.querySelector('video'))&&
                 !(el.textContent||'').trim();
-              if(emptyCover||(z>=99&&(linkOut||gif||bannerVid||keyHit))){
+              if(emptyCover||(z>=(LEVEL>=3?10:99)&&(linkOut||gif||bannerVid||keyHit))){
                 el.style.setProperty('display','none','important');
                 el.style.setProperty('pointer-events','none','important');
                 if(el.remove)el.remove();
@@ -1646,12 +1696,27 @@ class MainActivity : AppCompatActivity() {
             });
           }catch(e){}
         }
-        cleanup();
+        function cleanupStacked(){
+          if(LEVEL<3)return;
+          try{
+            document.querySelectorAll('div,section,center,footer').forEach(function(el){
+              if(protectedEl(el))return;
+              var links=el.querySelectorAll?el.querySelectorAll('a[target="_blank"] img'):[];
+              if(links.length>=2){
+                var out=false;
+                el.querySelectorAll('a[href]').forEach(function(a){
+                  if(a.hostname&&location.hostname&&a.hostname!==location.hostname)out=true;});
+                if(out){el.style.setProperty('display','none','important');}
+              }
+            });
+          }catch(e){}
+        }
+        cleanup();cleanupStacked();
         var timer=null;
         try{
           new MutationObserver(function(){
             if(timer)clearTimeout(timer);
-            timer=setTimeout(cleanup,300);
+            timer=setTimeout(function(){cleanup();cleanupStacked();},300);
           }).observe(document.documentElement,{childList:true,subtree:true});
         }catch(e){}
         })();"""
@@ -1661,13 +1726,13 @@ class MainActivity : AppCompatActivity() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             try {
                 val url = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
-                if (!AdBlockManager.isWhitelisted(currentPageUrl) && AdBlockManager.isAdUrl(url)) {
+                if (AdBlockManager.isAdUrl(url, currentPageUrl)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 val lower = url.lowercase()
                 val isStream = (lower.contains(".m3u8") || lower.contains(".mp4") ||
                     lower.contains("mpegurl") || lower.contains("muxed") || lower.contains("playlist")) &&
-                    !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url) &&
+                    !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url, currentPageUrl) &&
                     !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower) &&
                     !isAdVideoUrl(url) &&
                     !Regex("""(trailer|thumb|poster|/ads?/|ad[-_]|analytics|favicon)""").containsMatchIn(lower)
@@ -1720,11 +1785,11 @@ class MainActivity : AppCompatActivity() {
         }
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val url = request?.url?.toString() ?: return false
-            if (Prefs.adBlock && request?.isForMainFrame == true) {
+            if (AdBlockManager.levelFor(view?.url) >= AdBlockLevel.MEDIUM && request?.isForMainFrame == true) {
                 val cur = mainDomain(Uri.parse(view?.url ?: "").host)
                 val next = mainDomain(request.url.host)
                 if (cur.isNotBlank() && next.isNotBlank() && cur != next &&
-                    AdBlockManager.shouldBlock(url)) { toast("Đã chặn 1 trang quảng cáo"); return true }
+                    AdBlockManager.shouldBlock(url, view?.url)) { toast("Đã chặn 1 trang quảng cáo"); return true }
             }
             return false
         }
@@ -1744,8 +1809,9 @@ class MainActivity : AppCompatActivity() {
             }
             currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
             view?.evaluateJavascript(bridgeJs, null)
-            if (Prefs.adBlock && !AdBlockManager.isWhitelisted(url)) {
-                view?.evaluateJavascript(AdBlockManager.CSS_JS, null)
+            val lv = AdBlockManager.levelFor(url)
+            if (lv != AdBlockLevel.OFF) {
+                view?.evaluateJavascript(AdBlockManager.cssJs(lv), null)
                 view?.evaluateJavascript(adBlockJs(url), null)
             }
             view?.evaluateJavascript(forceDarkJs(), null)
@@ -1793,7 +1859,7 @@ class MainActivity : AppCompatActivity() {
         }
         override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
             val href = view?.hitTestResult?.extra
-            if (Prefs.adBlock && href != null) {
+            if (AdBlockManager.levelFor(webView.url) >= AdBlockLevel.MEDIUM && href != null) {
                 val cur = mainDomain(Uri.parse(webView.url ?: "").host)
                 val next = mainDomain(Uri.parse(href).host)
                 if (cur.isNotBlank() && next.isNotBlank() && cur != next) {
@@ -1897,7 +1963,13 @@ class MainActivity : AppCompatActivity() {
             switchRow("Ép nền tối cho web", Prefs.forceDarkWeb) { setForceDark(it) },
             switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) }))
         col.addView(card("TRẢI NGHIỆM XEM",
-            switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlock) { Prefs.adBlock = it; webView.reload() },
+            switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlockLevel != AdBlockLevel.OFF) {
+                Prefs.adBlockLevel = if (it) Prefs.adBlockLastLevel else AdBlockLevel.OFF; webView.reload() },
+            segmentRow("Nấc chặn QC", listOf("Tắt", "Nhẹ", "Vừa", "Mạnh"),
+                Prefs.adBlockLevel.ordinal) { i ->
+                val lv = AdBlockLevel.values()[i]; Prefs.adBlockLevel = lv
+                if (lv != AdBlockLevel.OFF) Prefs.adBlockLastLevel = lv
+                if (home.visibility != View.VISIBLE) webView.reload() },
             segmentRow("Nhảy Intro", listOf("60s", "85s", "90s", "120s"),
                 listOf(60, 85, 90, 120).indexOf(Prefs.introSkip).coerceAtLeast(0)) {
                 Prefs.introSkip = listOf(60, 85, 90, 120)[it] }))

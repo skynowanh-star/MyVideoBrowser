@@ -15,6 +15,7 @@ import org.json.JSONObject
 import java.io.*
 import java.net.*
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
@@ -39,6 +40,15 @@ object Prefs {
     var forceDarkWeb: Boolean get() = sp.getBoolean("pref_force_dark_web", false); set(v) = sp.edit().putBoolean("pref_force_dark_web", v).apply()
     var desktopSite: Boolean get() = sp.getBoolean("pref_desktop_site", false); set(v) = sp.edit().putBoolean("pref_desktop_site", v).apply()
     var appLock: Boolean get() = sp.getBoolean("pref_app_lock_biometric", false); set(v) = sp.edit().putBoolean("pref_app_lock_biometric", v).apply()
+    var adBlockLevel: AdBlockLevel
+        get() = try { AdBlockLevel.valueOf(sp.getString("pref_adblock_level", null) ?: if (adBlock) "MEDIUM" else "OFF") } catch (e: Exception) { AdBlockLevel.MEDIUM }
+        set(v) { sp.edit().putString("pref_adblock_level", v.name).apply(); adBlock = v != AdBlockLevel.OFF }
+    var adBlockLastLevel: AdBlockLevel
+        get() = try { AdBlockLevel.valueOf(sp.getString("pref_adblock_last_level", "MEDIUM") ?: "MEDIUM") } catch (e: Exception) { AdBlockLevel.MEDIUM }
+        set(v) = sp.edit().putString("pref_adblock_last_level", v.name).apply()
+    var adBlockHostLevels: Set<String>
+        get() = sp.getStringSet("pref_adblock_host_levels", emptySet()) ?: emptySet()
+        set(v) = sp.edit().putStringSet("pref_adblock_host_levels", v).apply()
     var adBlockWhitelist: Set<String>
         get() = sp.getStringSet("pref_adblock_whitelist_domains", emptySet()) ?: emptySet()
         set(v) = sp.edit().putStringSet("pref_adblock_whitelist_domains", v).apply()
@@ -80,6 +90,7 @@ fun fmtTime(sec: Double): String {
     val s = sec.toInt(); return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s % 3600) / 60, s % 60) else "%02d:%02d".format(s / 60, s % 60)
 }
 
+enum class AdBlockLevel(val label: String) { OFF("Tắt"), LIGHT("Nhẹ"), MEDIUM("Vừa"), STRICT("Mạnh") }
 object AdBlockManager {
     fun init() { domains.size }
     private val domains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","popads.net","popcash.net","exoclick.com","juicyads.com","propellerads.com","mgid.com","taboola.com","outbrain.com","adsterra.com","clickadu.com","hilltopads.net","tsyndicate.com","acscdn.com","onclkds.com","monetag.com","trafficjunky.com")
@@ -90,25 +101,57 @@ object AdBlockManager {
         return cleanDomains.any { host == it || host.endsWith(".$it") }
     }
     fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
-    fun isWhitelisted(url: String?): Boolean {
-        val host = hostOf(url); if (host.isBlank()) return false
-        return Prefs.adBlockWhitelist.any { host == it || host.endsWith(".$it") }
+    fun levelFor(url: String?): AdBlockLevel {
+        val host = hostOf(url)
+        if (host.isNotBlank()) {
+            for (e in Prefs.adBlockHostLevels) {
+                val h = e.substringBefore("="); val lv = e.substringAfter("=", "")
+                if (host == h || host.endsWith(".$h"))
+                    return try { AdBlockLevel.valueOf(lv) } catch (ex: Exception) { Prefs.adBlockLevel }
+            }
+            if (Prefs.adBlockWhitelist.any { host == it || host.endsWith(".$it") }) return AdBlockLevel.OFF
+        }
+        return Prefs.adBlockLevel
     }
-    fun setWhitelisted(url: String?, off: Boolean) {
+    fun setLevelForHost(url: String?, level: AdBlockLevel?) {
         val host = hostOf(url); if (host.isBlank()) return
-        val next = Prefs.adBlockWhitelist.toMutableSet()
-        if (off) next.add(host) else next.remove(host)
-        Prefs.adBlockWhitelist = next
+        val next = Prefs.adBlockHostLevels.filterNot { it.substringBefore("=") == host }.toMutableSet()
+        if (level != null) next.add("$host=${level.name}")
+        Prefs.adBlockHostLevels = next
+        val wl = Prefs.adBlockWhitelist.toMutableSet()
+        if (level == AdBlockLevel.OFF) wl.add(host) else wl.remove(host)
+        Prefs.adBlockWhitelist = wl
+        if (level != null && level != AdBlockLevel.OFF) Prefs.adBlockLastLevel = level
     }
-    fun isAdUrl(url: String?): Boolean = shouldBlock(url)
-    fun shouldBlock(url: String?): Boolean {
-        if (!Prefs.adBlock || url.isNullOrBlank() || isWhitelisted(url)) return false
+    fun isWhitelisted(url: String?): Boolean = levelFor(url) == AdBlockLevel.OFF
+    fun setWhitelisted(url: String?, off: Boolean) =
+        setLevelForHost(url, if (off) AdBlockLevel.OFF else Prefs.adBlockLastLevel)
+    private val lightDomains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","google-analytics.com","googletagmanager.com","connect.facebook.net")
+    private val strictPatterns = listOf("catfish","sticky-ad","balloon","quangcao","ad-banner","banner-ad","popup-ad")
+    private fun isStreamUrl(lower: String): Boolean =
+        listOf(".m3u8", ".mp4", ".ts", ".m4s").any { lower.contains(it) }
+    fun isAdUrl(url: String?, pageUrl: String? = null): Boolean = shouldBlock(url, pageUrl)
+    fun shouldBlock(url: String?, pageUrl: String? = null): Boolean {
+        if (url.isNullOrBlank()) return false
+        val level = levelFor(pageUrl ?: url)
+        if (level == AdBlockLevel.OFF) return false
         val lower = url.lowercase()
+        if (isStreamUrl(lower)) return false
         val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        if (domains.any { host == it || host.endsWith(".$it") }) return true
-        // Mẫu quảng cáo trong host/path; tránh chặn trang chính domain sạch chỉ vì chữ banner trong query.
+        val doms = if (level == AdBlockLevel.LIGHT) lightDomains else domains
+        if (doms.any { host == it || host.endsWith(".$it") }) return true
         if (isCleanDomain(url)) return false
-        return patterns.any { lower.contains(it) }
+        if (level == AdBlockLevel.LIGHT) return false
+        if (patterns.any { lower.contains(it) }) return true
+        return level == AdBlockLevel.STRICT && strictPatterns.any { lower.contains(it) }
+    }
+    fun cssJs(level: AdBlockLevel): String = when (level) {
+        AdBlockLevel.OFF -> ""
+        AdBlockLevel.LIGHT -> CSS_JS
+        AdBlockLevel.MEDIUM -> CSS_JS.replace("display:none!important}",
+            "display:none!important}.ad-banner,.banner-ad,.popup-ad,.popunder{display:none!important}")
+        AdBlockLevel.STRICT -> CSS_JS.replace("display:none!important}",
+            "display:none!important}.ad-banner,.banner-ad,.popup-ad,.popunder,.catfish,.sticky-ad,.balloon-ad,[class*=quangcao]{display:none!important}")
     }
     fun emptyResponse() = WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     const val CSS_JS = """(function(){var s=document.getElementById('kinox-adblock-css');if(!s){s=document.createElement('style');s.id='kinox-adblock-css';s.textContent='.adsbygoogle,[id^=div-gpt-ad],.ad-banner,.popup-ad,#ad-overlay{display:none!important}';(document.head||document.documentElement).appendChild(s);}})();"""
@@ -177,7 +220,26 @@ object BypassManager {
     var manualUser: String get() = Prefs.sp.getString("bypass_manual_user", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_user", v).apply()
     var manualPass: String get() = Prefs.sp.getString("bypass_manual_pass", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_pass", v).apply()
 
+    /** Proxy java.net cho ExoPlayer đi xuyên cùng cấu hình Vượt chặn; null khi tắt/thiếu endpoint. */
+    fun currentProxy(): Proxy? = when (mode) {
+        BypassMode.OFF -> null
+        BypassMode.DPI -> if (LocalDpiProxy.port > 0)
+            Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", LocalDpiProxy.port)) else null
+        BypassMode.AUTO_PROXY -> if (autoHost.isNotBlank() && autoPort > 0)
+            Proxy(Proxy.Type.HTTP, InetSocketAddress(autoHost, autoPort)) else null
+        BypassMode.MANUAL_PROXY -> if (manualHost.isNotBlank() && manualPort > 0)
+            Proxy(if (manualType == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP,
+                InetSocketAddress(manualHost, manualPort)) else null
+    }
+    fun installProxyAuthenticator() {
+        if (mode != BypassMode.MANUAL_PROXY || manualUser.isBlank()) return
+        Authenticator.setDefault(object : Authenticator() {
+            override fun getPasswordAuthentication(): PasswordAuthentication? =
+                if (requestingHost == manualHost) PasswordAuthentication(manualUser, manualPass.toCharArray()) else null
+        })
+    }
     fun apply() {
+        LocalDpiProxy.clearDnsCache()
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
         val exec = Executors.newSingleThreadExecutor()
         when (mode) {
@@ -198,6 +260,8 @@ object LocalDpiProxy {
     private var server: ServerSocket? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile var port: Int = 0; private set
+    private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    fun clearDnsCache() { dnsCache.clear() }
     fun start(): Int {
         if (server != null && !server!!.isClosed) return port
         return try {
@@ -206,16 +270,21 @@ object LocalDpiProxy {
             port
         } catch (e: Exception) { 0 }
     }
-    fun stop() { try { server?.close() } catch (e: Exception) {}; server = null; port = 0 }
+    fun stop() { try { server?.close() } catch (e: Exception) {}; server = null; port = 0; clearDnsCache() }
     private suspend fun doh(host: String): String = withContext(Dispatchers.IO) {
         if (host.matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) return@withContext host
+        dnsCache[host]?.let { (ip, at) -> if (System.currentTimeMillis() - at < 5 * 60_000L) return@withContext ip }
         try {
             val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
             conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
             val text = conn.inputStream.bufferedReader().readText()
             val answers = JSONObject(text).optJSONArray("Answer")
             if (answers != null) for (i in 0 until answers.length()) {
-                val a = answers.getJSONObject(i); if (a.optInt("type") == 1) return@withContext a.optString("data", host)
+                val a = answers.getJSONObject(i); if (a.optInt("type") == 1) {
+                    val ip = a.optString("data", host)
+                    if (ip.isNotBlank()) dnsCache[host] = ip to System.currentTimeMillis()
+                    return@withContext ip
+                }
             }
             host
         } catch (e: Exception) { host }

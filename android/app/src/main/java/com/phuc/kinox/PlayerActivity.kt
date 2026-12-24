@@ -17,6 +17,7 @@ import androidx.media3.common.*
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.session.MediaSession
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -51,6 +52,8 @@ class PlayerActivity : AppCompatActivity() {
     private var lastSave = 0L
     private var sessionId = 0L
     private var retriedNoOrigin = false
+    private var usingProxy = false
+    private var fellBackDirect = false
     private var firstFrame = false
     private lateinit var baseHeaders: MutableMap<String, String>
     private val handler = Handler(Looper.getMainLooper())
@@ -107,9 +110,9 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
         baseHeaders = headers
-        val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
-            .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
+        BypassManager.installProxyAuthenticator()
+        usingProxy = !offline && BypassManager.currentProxy() != null
+        val httpFactory = httpFactory(headers, usingProxy)
         val dsFactory: androidx.media3.datasource.DataSource.Factory =
             if (offline && stream.contains(".m3u8")) {
                 CacheDataSource.Factory()
@@ -125,6 +128,8 @@ class PlayerActivity : AppCompatActivity() {
                 setMediaMetadata(MediaMetadata.Builder().setTitle(pageTitle).build())
             }.build()
         player = ExoPlayer.Builder(this)
+            .setLoadControl(DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15000, 45000, 1500, 2500).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build(); playerView.player = player
@@ -152,12 +157,18 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("KinoX",
                     "ExoPlayer error session=$sessionId code=${error.errorCode} ${error.errorCodeName}", error)
-                if (!retriedNoOrigin && !offline &&
+                if (usingProxy && !fellBackDirect && !offline) {
+                    fellBackDirect = true; usingProxy = false
+                    Toast.makeText(this@PlayerActivity,
+                        "Proxy không qua được luồng, thử phát trực tiếp…", Toast.LENGTH_SHORT).show()
+                    retryStream(stream, baseHeaders, false)
+                } else if (!retriedNoOrigin && !offline &&
                     baseHeaders.keys.any { it.equals("Origin", true) }) {
                     retriedNoOrigin = true
                     Toast.makeText(this@PlayerActivity,
                         "Lỗi phát (${error.errorCodeName}), đang thử lại…", Toast.LENGTH_SHORT).show()
-                    retryWithoutOrigin(stream)
+                    retryStream(stream,
+                        baseHeaders.filterKeys { !it.equals("Origin", true) }.toMutableMap(), usingProxy)
                 } else {
                     Toast.makeText(this@PlayerActivity,
                         "Không phát được (${error.errorCodeName}), chuyển Theater", Toast.LENGTH_SHORT).show()
@@ -168,7 +179,14 @@ class PlayerActivity : AppCompatActivity() {
         player.playWhenReady = true
         fallbackJob = lifecycleScope.launch {
             delay(5000)
-            if (!firstFrame || player.duration <= 0) triggerTheaterFallback()
+            if (!firstFrame || player.duration <= 0) {
+                if (usingProxy && !fellBackDirect && !offline) {
+                    fellBackDirect = true; usingProxy = false
+                    Toast.makeText(this@PlayerActivity,
+                        "Proxy chậm, thử phát trực tiếp…", Toast.LENGTH_SHORT).show()
+                    retryStream(stream, baseHeaders, false)
+                } else triggerTheaterFallback()
+            }
         }
 
         hud = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f; setPadding(28, 14, 28, 14)
@@ -265,20 +283,25 @@ class PlayerActivity : AppCompatActivity() {
         handler.post(ticker)
     }
 
-    private fun retryWithoutOrigin(stream: String) {
-        val mySession = sessionId
-        val headers = baseHeaders.filterKeys { !it.equals("Origin", true) }.toMutableMap()
+    private fun httpFactory(headers: Map<String, String>, useProxy: Boolean): DefaultHttpDataSource.Factory {
         val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: ""
-        val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+        return DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
-            .apply { if (ua.isNotBlank()) setUserAgent(ua); setDefaultRequestProperties(headers) }
+            .apply {
+                if (ua.isNotBlank()) setUserAgent(ua)
+                setDefaultRequestProperties(headers)
+                if (useProxy) BypassManager.currentProxy()?.let { setProxy(it) }
+            }
+    }
+    private fun retryStream(stream: String, headers: Map<String, String>, useProxy: Boolean) {
+        val mySession = sessionId
         val item = MediaItem.Builder().setUri(Uri.parse(stream)).apply {
             if (stream.contains(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8)
             setMediaMetadata(MediaMetadata.Builder().setTitle(pageTitle).build())
         }.build()
         val pos = if (::player.isInitialized) player.currentPosition else (startAtSec * 1000).toLong()
-        player.setMediaSource(
-            DefaultMediaSourceFactory(this).setDataSourceFactory(httpFactory).createMediaSource(item))
+        player.setMediaSource(DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(httpFactory(headers, useProxy)).createMediaSource(item))
         player.prepare(); if (pos > 0) player.seekTo(pos); player.playWhenReady = true
         fallbackJob?.cancel()
         fallbackJob = lifecycleScope.launch {

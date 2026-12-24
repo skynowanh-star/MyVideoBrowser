@@ -11,8 +11,8 @@ android {
         applicationId = "com.phuc.kinox"
         minSdk = 26
         targetSdk = 34
-        versionCode = 430
-        versionName = "1.3.3"
+        versionCode = 431
+        versionName = "1.3.4"
 
         externalNativeBuild {
             cmake {
@@ -31,6 +31,21 @@ android {
         }
     }
 
+    // v1.3.4: fixed signing key from CI secrets (env), never committed.
+    // Local builds without env keep the default debug keystore.
+    val ksPath = System.getenv("KINOX_KEYSTORE_PATH")
+    signingConfigs {
+        if (!ksPath.isNullOrBlank()) {
+            getByName("debug") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("KINOX_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KINOX_KEY_ALIAS") ?: "kinox-test"
+                keyPassword = System.getenv("KINOX_KEY_PASSWORD")
+                    ?: System.getenv("KINOX_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -39,7 +54,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign acceptance release APK with debug keystore if no release keystore is configured
+            // Same fixed key as debug/test so updates install over previous builds.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

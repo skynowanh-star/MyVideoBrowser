@@ -486,21 +486,33 @@ class MainActivity : AppCompatActivity() {
             }
             syncAddressChrome()
         }
-        addressBar.pivotX = addressBar.width / 2f
-        addressBar.pivotY = if (Prefs.addressBottom) addressBar.height.toFloat() else 0f
-        addressBar.setLayerType(View.LAYER_TYPE_HARDWARE, null) // 60fps, không vẽ lại kính mỗi frame
-        addressBar.animate()
-            .scaleX(if (hidden) 0.18f else 1f) // v1.3.3: ngắn còn ~1/3 Island cũ, căn giữa pivot
-            .scaleY(1f) // cao giữ 44dp dễ chạm
-            .translationY(0f).alpha(1f)
-            .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
-            .setDuration(180)
-            .withEndAction {
-                if (barsHidden && islandSavedUrl != null) {
-                    urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
-                    urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
+        // v1.3.4: animate chiều rộng thật (không scaleX ép nát chữ).
+        // Island thu = 152dp đủ đọc domain ngắn rõ, bo tròn pill giữ nguyên.
+        addressBar.scaleX = 1f; addressBar.scaleY = 1f
+        addressBar.translationY = 0f; addressBar.alpha = 1f
+        val fullW = ((addressBar.parent as? View)?.width ?: resources.displayMetrics.widthPixels) - dp(32)
+        val fromW = if (addressBar.width > 0) addressBar.width else fullW
+        val toW = if (hidden) dp(152) else fullW
+        if (hidden && islandSavedUrl != null) {
+            urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
+            urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
+        }
+        android.animation.ValueAnimator.ofInt(fromW, toW).apply {
+            duration = 180
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener { a ->
+                (addressBar.layoutParams as FrameLayout.LayoutParams).width = a.animatedValue as Int
+                addressBar.requestLayout()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (!barsHidden) (addressBar.layoutParams as FrameLayout.LayoutParams).width =
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    addressBar.requestLayout()
                 }
-            }.start()
+            })
+            start()
+        }
         if (!hidden) setToolbarHidden(false) // bung nhập địa chỉ thì thanh đáy hiện lại
     }
     // v1.3.3: thanh đáy tự ẩn cuộn xuống / hiện cuộn lên, tách khỏi Island.
@@ -524,8 +536,9 @@ class MainActivity : AppCompatActivity() {
         if (::pinBtn.isInitialized) pinBtn.visibility = View.GONE
         if (::reloadBtn.isInitialized) reloadBtn.visibility = View.GONE
         addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
-        addressBar.pivotX = addressBar.width / 2f; addressBar.pivotY = 0f
-        addressBar.scaleX = 0.18f; addressBar.scaleY = 1f
+        addressBar.scaleX = 1f; addressBar.scaleY = 1f
+        (addressBar.layoutParams as FrameLayout.LayoutParams).width = dp(152) // v1.3.4 Island 152dp đọc rõ domain
+        addressBar.requestLayout()
         addressBar.visibility = View.VISIBLE
     }
     private fun shortDomain(raw: String): String {
@@ -1354,7 +1367,7 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
                 .hideSoftInputFromWindow(urlField.windowToken, 0)
         }
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
         addressBar.visibility = View.GONE
         toolbarWrap.animate().cancel(); toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f
         toolbarWrap.visibility = View.VISIBLE
@@ -1866,7 +1879,7 @@ class MainActivity : AppCompatActivity() {
         scrollAccum = 0; lastIslandToggleAt = 0; toolbarHidden = false; toolbarScrollAccum = 0
         if (::home.isInitialized && home.visibility == View.VISIBLE) {
             barsHidden = false; islandSavedUrl?.let { if (::urlField.isInitialized) urlField.setText(it); islandSavedUrl = null }
-            if (::addressBar.isInitialized) { addressBar.animate().cancel(); addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f; addressBar.visibility = View.GONE }
+            if (::addressBar.isInitialized) { addressBar.animate().cancel(); addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f; (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT; addressBar.visibility = View.GONE }
         } else collapseIslandFixed() // v1.3.3: thoát player Island vẫn nhỏ cố định
         if (::toolbarWrap.isInitialized) { toolbarWrap.animate().cancel()
             toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f; toolbarWrap.visibility = View.VISIBLE }

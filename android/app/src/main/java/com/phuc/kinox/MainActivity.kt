@@ -252,7 +252,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         clipToOutline = true
-        elevation = dp(12).toFloat()
+        // Lớp nền kính: elevation 0, LUÔN dưới foreground icon/chữ.
+        // (Trước đây elevation 12dp khiến BlurView vẽ đè lên icon/chữ,
+        // thanh chỉ còn vệt mờ dù nút vẫn bấm được.)
+        elevation = 0f; translationZ = 0f
         setupWith(webContainer,
             if (Build.VERSION.SDK_INT >= 31) RenderEffectBlur() else RenderScriptBlur(this@MainActivity))
         setBlurRadius(blurRadiusFor())
@@ -292,7 +295,8 @@ class MainActivity : AppCompatActivity() {
         /** Đồng bộ slider xuyên thấu: kính càng trong, viền/khúc xạ càng dịu. */
         var transparency: Float = Prefs.glassTransparency / 100f
             set(v) { field = v.coerceIn(0.10f, 1.0f); invalidate() }
-        init { isClickable = false; isFocusable = false; rimOverlays.add(this) }
+        init { isClickable = false; isFocusable = false
+            elevation = 0f; translationZ = dp(1).toFloat(); rimOverlays.add(this) }
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             rimPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
@@ -526,6 +530,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildAddressBar() {
         addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false; clipToPadding = false; translationZ = dp(10).toFloat() }
         val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(2).toFloat(); translationZ = dp(2).toFloat()
             setPadding(dp(14), 0, dp(6), 0) }
         addressPill = pill
         bypassDot = View(this).apply {
@@ -588,7 +593,8 @@ class MainActivity : AppCompatActivity() {
         layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
     }
     private fun buildToolbar() {
-        toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
+            elevation = dp(2).toFloat(); translationZ = dp(2).toFloat() }
         val wrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false; translationZ = dp(12).toFloat() }
         toolbarWrap = wrap
         toolbarBlur = realBlur(27); wrap.addView(toolbarBlur, FrameLayout.LayoutParams(-1, -1))
@@ -632,9 +638,8 @@ class MainActivity : AppCompatActivity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
             background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat(); setColor(Color.parseColor("#EB131822"))
-                setStroke((0.75f * resources.displayMetrics.density).toInt().coerceAtLeast(1),
-                    Color.parseColor("#33FFFFFF")) } }
+                cornerRadius = dp(24).toFloat(); setColor(Color.parseColor("#F7131822"))
+                setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#59FFFFFF")) } }
         lateinit var popup: PopupWindow
         fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
@@ -686,7 +691,7 @@ class MainActivity : AppCompatActivity() {
         }
         val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
         popup = PopupWindow(col, menuWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
-            isFocusable = true; isOutsideTouchable = true; elevation = 24f
+            isFocusable = true; isOutsideTouchable = true; elevation = dp(16).toFloat()
             setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
         }
         col.measure(View.MeasureSpec.makeMeasureSpec(menuWidth, View.MeasureSpec.EXACTLY),
@@ -1032,6 +1037,7 @@ class MainActivity : AppCompatActivity() {
         })
         val fakeSearch = FrameLayout(this).apply {
             isClickable = true; contentDescription = "Tìm kiếm hoặc nhập URL"
+            elevation = dp(6).toFloat()
             setOnClickListener {
                 homeHeaderGroup?.visibility = View.INVISIBLE
                 addressBar.visibility = View.VISIBLE
@@ -1044,6 +1050,7 @@ class MainActivity : AppCompatActivity() {
         fakeSearch.addView(glassBackdrop(24), FrameLayout.LayoutParams(-1, -1))
         val fakeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(2).toFloat(); translationZ = dp(2).toFloat()
             setPadding(dp(16), 0, dp(16), 0)
         }
         fakeRow.addView(ImageView(this).apply {
@@ -2011,7 +2018,14 @@ class MainActivity : AppCompatActivity() {
             super.onUpdateVisitedHistory(view, url, isReload)
             // SPA (YouTube) đổi trang không qua onPageFinished: inject lại
             // bridgeJs, guard trong JS biến lần inject này thành re-scan.
-            if (view === webView) view?.evaluateJavascript(bridgeJs, null)
+            if (view === webView) {
+                view?.evaluateJavascript(bridgeJs, null)
+                // Đổi route SPA: reset timer anti-adblock theo trang mới.
+                if (!url.isNullOrBlank() && url.startsWith("http")) {
+                    currentPageUrl = url
+                    scheduleAntiAdblockHint(url)
+                }
+            }
         }
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
@@ -2032,14 +2046,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    /** Host kẹt anti-adblock: sau ~6s có dấu hiệu Server/player mà không ra
-     *  video/iframe/stream và lọc đang bật -> gợi ý 1 chạm, tối đa 1 lần/host/phiên. */
+    /** Trang xem/phát thật theo URL (không phải root/listing/poster grid). */
+    private fun isWatchLikeUrl(url: String): Boolean {
+        val u = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val path = (u.path ?: "").lowercase()
+        if (path.isBlank() || path == "/") return false
+        val listing = listOf("/the-loai", "/category", "/genre", "/quoc-gia", "/country",
+            "/tag/", "/search", "/tim-kiem", "/danh-sach", "/phim-le", "/phim-bo",
+            "/hoat-hinh", "/tv-shows", "/movies", "/series", "/list", "/browse")
+        if (listing.any { path.startsWith(it) }) return false
+        val watch = listOf("/xem-phim", "/watch", "/play", "/episode", "/tap-",
+            "/xem/", "/video/", "/movie/", "/phim/")
+        if (watch.any { path.contains(it) }) return true
+        val q = (u.query ?: "").lowercase()
+        return q.contains("ep=") || q.contains("tap=") || q.contains("episode=")
+    }
+    /** Host kẹt anti-adblock: chỉ gợi ý trên trang xem/phát thật (URL mẫu
+     *  xem hoặc khung player lớn), không bật ở root/listing/lưới poster.
+     *  Sau ~8s không ra video/stream và lọc đang bật -> gợi ý 1 chạm,
+     *  tối đa 1 lần/host/phiên, reset timer khi đổi route/SPA. */
     private fun scheduleAntiAdblockHint(url: String) {
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         val host = AdBlockManager.hostOf(url)
         if (host.isBlank() || host in antiAdblockHintedHosts) return
         if (AdBlockManager.levelFor(url) == AdBlockLevel.OFF) return
         if (AdBlockManager.isCleanDomain(url)) return
-        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
+        val watchLike = isWatchLikeUrl(url)
         val r = Runnable {
             if (isFinishing || isDestroyed || theater || customView != null) return@Runnable
             if (AdBlockManager.hostOf(currentPageUrl) != host) return@Runnable
@@ -2047,21 +2079,28 @@ class MainActivity : AppCompatActivity() {
             if (detectedVideos.isNotEmpty() || detectedVideoUrl != null ||
                 videoDuration > 0 || blobOnlySource) return@Runnable
             if (AdBlockManager.levelFor(currentPageUrl) == AdBlockLevel.OFF) return@Runnable
+            // Probe: chỉ tính dấu hiệu player thật — khung player/iframe lớn
+            // (>=300x150, không phải card/poster) hoặc nút Server trên trang
+            // xem. Text "tập N" trên lưới poster trang chủ không còn kích hoạt.
             webView.evaluateJavascript(
                 """(function(){try{
-                  var sign=/server\s*#?\s*\d|chon server|chọn server|tap\s*\d+\b|tập\s*\d+/i
-                    .test((document.body&&document.body.innerText||'').slice(0,4000))||
-                    !!document.querySelector('.jwplayer,.video-js,.plyr,.art-video-player,.dplayer,#player,.player-container');
-                  if(!sign)return '0';
-                  if(document.querySelector('video'))return '0';
+                  var watchLike=${if (watchLike) "true" else "false"};
+                  var player=document.querySelector('.jwplayer,.video-js,.plyr,.art-video-player,.dplayer,#player,.player-container');
+                  var pr=player?player.getBoundingClientRect():null;
+                  var bigPlayer=!!(pr&&pr.width>=300&&pr.height>=150);
+                  var bigFrame=false;
                   var frames=document.querySelectorAll('iframe');
-                  for(var i=0;i<frames.length;i++){var r=frames[i].getBoundingClientRect();
-                    if(r.width>=300&&r.height>=150)return '0';}
-                  return '1';}catch(e){return '0';}})();"""
+                  for(var i=0;i<frames.length;i++){var fr=frames[i].getBoundingClientRect();
+                    if(fr.width>=300&&fr.height>=150)bigFrame=true;}
+                  var serverBtn=watchLike&&/server\s*#?\s*\d|chon server|chọn server/i
+                    .test((document.body&&document.body.innerText||'').slice(0,6000));
+                  if(document.querySelector('video'))return '0';
+                  return (bigPlayer||serverBtn||(watchLike&&bigFrame))?'1':'0';
+                }catch(e){return '0';}})();"""
             ) { res -> if (res == "\"1\"") showAntiAdblockHint(host) }
         }
         antiAdblockRunnable = r
-        handler.postDelayed(r, 6000)
+        handler.postDelayed(r, 8000)
     }
     private fun showAntiAdblockHint(host: String) {
         if (host in antiAdblockHintedHosts || isFinishing || isDestroyed) return
@@ -2211,7 +2250,7 @@ class MainActivity : AppCompatActivity() {
         preview.addView(previewGlass, FrameLayout.LayoutParams(-1, dp(44)).apply {
             leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10); bottomMargin = dp(10) })
         preview.addView(label("KinoX  •  thanh kính mẫu", 14f, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER; elevation = dp(2).toFloat(); translationZ = dp(2).toFloat()
             setShadowLayer(4f, 0f, 1f, Color.argb(140, 0, 0, 0))
         }, FrameLayout.LayoutParams(-1, dp(44)).apply {
             leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10) })

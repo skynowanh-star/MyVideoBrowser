@@ -58,7 +58,9 @@ class GlassBackdropView(context: Context, private val dark: Boolean) : View(cont
     }
 
     init {
-        elevation = 12f * density
+        // Lớp nền kính luôn dưới foreground: elevation 0 (trước đây 12dp
+        // vẽ đè icon/chữ của Home search pill, pill trắng đặc trống trơn).
+        elevation = 0f; translationZ = 0f
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)

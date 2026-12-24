@@ -431,7 +431,7 @@ class MainActivity : AppCompatActivity() {
         scrollStopRunnable = r
         handler.postDelayed(r, 300)
     }
-    private fun onPageScroll(dy: Int) {
+    private fun onPageScroll(dy: Int, scrollY: Int = -1) {
         if (dy != 0 && !theater && customView == null) markScrolling()
         if (theater || customView != null || ::urlField.isInitialized && urlField.hasFocus()) return
         // Home KHÔNG auto-hide: cuộn/layout Home từng kích hoạt ẩn thanh ngay khi mở app
@@ -439,10 +439,12 @@ class MainActivity : AppCompatActivity() {
         if (::home.isInitialized && home.visibility == View.VISIBLE) {
             if (barsHidden) setBarsHidden(false); scrollAccum = 0; return
         }
-        if (abs(dy) < dp(12) && !barsHidden) { /* delta nhỏ: tích lũy */ }
+        // v1.2.6: thanh URL tự ẩn sớm khi cuộn xuống đọc trang (feedback cấn mắt),
+        // hiện lại khi cuộn lên hoặc về đầu trang.
+        if (scrollY in 0..dp(4) && barsHidden) { scrollAccum = 0; setBarsHidden(false); return }
         scrollAccum += dy
-        if (scrollAccum > dp(90) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
-        else if (dy < -dp(12) && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
+        if (scrollAccum > dp(48) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
+        else if (dy < -dp(8) && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
         else if ((dy > 0 && scrollAccum < 0) || (dy < 0 && scrollAccum > 0)) scrollAccum = dy
         refreshBlurState()
     }
@@ -451,9 +453,9 @@ class MainActivity : AppCompatActivity() {
         val bottom = Prefs.addressBottom
         addressBar.animate().translationY(if (hidden) (if (bottom) dp(70) else -dp(70)).toFloat() else 0f)
             .alpha(if (hidden) 0f else 1f).setDuration(220).start()
+        // Thanh đáy luôn hiện: chạm vào là thanh URL hiện lại.
         if (::toolbarWrap.isInitialized) toolbarWrap.animate()
-            .translationY(if (hidden) dp(80).toFloat() else 0f)
-            .alpha(if (hidden) 0f else 1f).setDuration(220).start()
+            .translationY(0f).alpha(1f).setDuration(220).start()
     }
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(incognito: Boolean = false): WebView = WebView(this).apply {
@@ -475,7 +477,7 @@ class MainActivity : AppCompatActivity() {
         addJavascriptInterface(Bridge(), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        setOnScrollChangeListener { _, _, scrollY, _, oldY -> onPageScroll(scrollY - oldY) }
+        setOnScrollChangeListener { _, _, scrollY, _, oldY -> onPageScroll(scrollY - oldY, scrollY) }
         visibility = View.GONE
     }
 
@@ -727,6 +729,7 @@ class MainActivity : AppCompatActivity() {
         if (Theme.dark(this)) btnMoreMenu.setColorFilter(Color.WHITE)
         toolbar.addView(btnMoreMenu)
         wrap.addView(toolbar, FrameLayout.LayoutParams(-1, dp(54)))
+        wrap.setOnTouchListener { _, _ -> if (barsHidden) { scrollAccum = 0; setBarsHidden(false) }; false }
         root.addView(wrap, FrameLayout.LayoutParams(-1, dp(54), Gravity.BOTTOM).apply {
             leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(8) })
         updateShield()
@@ -1811,6 +1814,10 @@ class MainActivity : AppCompatActivity() {
                 if (changed) maybeAutoPlay()
             }
         }
+        @JavascriptInterface fun pageScrolled(dy: Int, y: Int) {
+            runOnUiThread { onPageScroll((dy * resources.displayMetrics.density).toInt(),
+                (y * resources.displayMetrics.density).toInt()) }
+        }
         @JavascriptInterface fun blobDetected() { blobOnlySource = true }
         @JavascriptInterface fun noVideoDetected() {
             // Scan xác nhận không còn video hợp lệ (vd rời /watch về feed):
@@ -1862,6 +1869,12 @@ class MainActivity : AppCompatActivity() {
         val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 5000 else 4000
         return "window.__kinoxScanMs=$ms;"
     }
+    // v1.2.6: bắt cuộn trong trang (SPA như Google cuộn nội bộ, WebView scrollY=0)
+    // để thanh URL tự ẩn/hiện; throttle 100ms, chỉ báo khi delta đủ lớn.
+    private val scrollWatchJs = """(function(){if(window.__kinoxScroll)return;window.__kinoxScroll=1;
+var ly=window.scrollY||0,lt=0;window.addEventListener('scroll',function(){var y=window.scrollY||0;
+var dy=y-ly;ly=y;var n=Date.now();if(n-lt<100&&Math.abs(dy)<24)return;lt=n;
+try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive:true});})();"""
     private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxScan)window.__kinoxScan();return;}window.__kinox=1;
         try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
         Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
@@ -2179,6 +2192,7 @@ class MainActivity : AppCompatActivity() {
             }
             currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
             view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
+            view?.evaluateJavascript(scrollWatchJs, null)
             val lv = AdBlockManager.levelFor(url)
             if (lv != AdBlockLevel.OFF) {
                 view?.evaluateJavascript(AdBlockManager.cssJs(lv), null)

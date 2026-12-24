@@ -108,6 +108,8 @@ class MainActivity : AppCompatActivity() {
     private var barsHidden = false
     private var islandSavedUrl: String? = null // v1.2.7 Dynamic Island: giữ URL đầy đủ khi thu gọn
     private var lastIslandToggleAt = 0L
+    private var toolbarHidden = false // v1.3.3: thanh đáy ẩn/hiện riêng theo cuộn
+    private var toolbarScrollAccum = 0
     private var scrollAccum = 0
     private var statusInset = 0
     private var navInset = 0
@@ -315,6 +317,8 @@ class MainActivity : AppCompatActivity() {
             blur.setOverlayColor(blurOverlayColor())
             blur.setBlurRadius(blurRadiusFor())
         }
+        // v1.3.3: thanh đáy nền đục hơn hẳn, hết trong suốt đè thumbnail.
+        toolbarBlur?.setOverlayColor(if (Theme.dark(this)) Color.argb(185, 15, 20, 32) else Color.argb(200, 255, 255, 255))
         rimOverlays.forEach { it.transparency = t }
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -411,9 +415,10 @@ class MainActivity : AppCompatActivity() {
         blurEnabledState = enabled
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
             blur.setBlurEnabled(enabled)
-            // Khi tắt blur, controller không vẽ overlay nữa nên giữ overlay bằng background.
+            val isToolbar = blur === toolbarBlur
             blur.setBackgroundColor(when {
                 enabled -> Color.TRANSPARENT
+                isToolbar -> if (Theme.dark(this)) Color.argb(225, 15, 20, 32) else Color.argb(235, 255, 255, 255)
                 isScrolling -> if (Theme.dark(this)) Color.argb(165, 18, 24, 38)
                     else Color.argb(175, 255, 255, 255)
                 else -> blurOverlayColor()
@@ -443,13 +448,14 @@ class MainActivity : AppCompatActivity() {
         if (::home.isInitialized && home.visibility == View.VISIBLE) {
             if (barsHidden) setBarsHidden(false); scrollAccum = 0; return
         }
-        // v1.2.7: cuộn xuống thanh URL thu gọn Dynamic Island (không ẩn hẳn),
-        // hiện lại khi cuộn lên hoặc về đầu trang.
-        if (scrollY in 0..24 && barsHidden) { scrollAccum = 0; setBarsHidden(false); return }
-        scrollAccum += dy
-        if (scrollAccum > dp(48) && (scrollY < 0 || scrollY > 120) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
-        else if (dy < -32 && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
-        else if ((dy > 0 && scrollAccum < 0) || (dy < 0 && scrollAccum > 0)) scrollAccum = dy
+        // v1.3.3 (Phúc chốt): Island nhỏ cố định giữa trên khi vào web,
+        // KHÔNG tự bung khi cuộn/về đầu trang; chỉ chạm Island mới bung nhập.
+        if (!barsHidden && !urlField.hasFocus()) setBarsHidden(true)
+        // Thanh đáy hysteresis riêng: cuộn xuống sâu ẩn, cuộn lên hiện lại.
+        toolbarScrollAccum += dy
+        if (toolbarScrollAccum > dp(64) && (scrollY < 0 || scrollY > 120)) { toolbarScrollAccum = 0; setToolbarHidden(true) }
+        else if (toolbarScrollAccum < -dp(40)) { toolbarScrollAccum = 0; setToolbarHidden(false) }
+        else if ((dy > 0 && toolbarScrollAccum < 0) || (dy < 0 && toolbarScrollAccum > 0)) toolbarScrollAccum = dy
         refreshBlurState()
     }
     // v1.2.7 (Phúc chốt): thanh URL KHÔNG ẩn hẳn — thu gọn kiểu Dynamic Island:
@@ -484,8 +490,8 @@ class MainActivity : AppCompatActivity() {
         addressBar.pivotY = if (Prefs.addressBottom) addressBar.height.toFloat() else 0f
         addressBar.setLayerType(View.LAYER_TYPE_HARDWARE, null) // 60fps, không vẽ lại kính mỗi frame
         addressBar.animate()
-            .scaleX(if (hidden) 0.55f else 1f)
-            .scaleY(if (hidden) 0.95f else 1f)
+            .scaleX(if (hidden) 0.18f else 1f) // v1.3.3: ngắn còn ~1/3 Island cũ, căn giữa pivot
+            .scaleY(1f) // cao giữ 44dp dễ chạm
             .translationY(0f).alpha(1f)
             .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
             .setDuration(180)
@@ -495,19 +501,37 @@ class MainActivity : AppCompatActivity() {
                     urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
                 }
             }.start()
-        // v1.2.9: thanh đáy tự ẩn khi cuộn xuống (hết đè điều hướng YouTube),
-        // cuộn lên/chạm Island bung lại cùng thanh URL.
-        if (::toolbarWrap.isInitialized) {
-            if (hidden) toolbarWrap.animate().translationY(dp(90).toFloat()).alpha(0f)
-                .setDuration(200).withEndAction { if (barsHidden) toolbarWrap.visibility = View.INVISIBLE }.start()
-            else { toolbarWrap.visibility = View.VISIBLE
-                toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(200).start() }
+        if (!hidden) setToolbarHidden(false) // bung nhập địa chỉ thì thanh đáy hiện lại
+    }
+    // v1.3.3: thanh đáy tự ẩn cuộn xuống / hiện cuộn lên, tách khỏi Island.
+    private fun setToolbarHidden(hidden: Boolean) {
+        if (toolbarHidden == hidden || !::toolbarWrap.isInitialized) return
+        toolbarHidden = hidden
+        if (hidden) toolbarWrap.animate().translationY(dp(90).toFloat()).alpha(0f)
+            .setDuration(200).withEndAction { if (toolbarHidden) toolbarWrap.visibility = View.INVISIBLE }.start()
+        else { toolbarWrap.visibility = View.VISIBLE
+            toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(200).start() }
+    }
+    // Vào web: Island nhỏ cố định ngay giữa trên, không chờ cuộn.
+    private fun collapseIslandFixed() {
+        barsHidden = true; lastIslandToggleAt = 0
+        if (::urlField.isInitialized) {
+            val cur = islandSavedUrl ?: urlField.text?.toString().orEmpty()
+            if (cur.isNotBlank()) islandSavedUrl = cur
+            urlField.isFocusable = false; urlField.isFocusableInTouchMode = false
+            urlField.setText(shortDomain(cur)); urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
         }
+        if (::pinBtn.isInitialized) pinBtn.visibility = View.GONE
+        if (::reloadBtn.isInitialized) reloadBtn.visibility = View.GONE
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+        addressBar.pivotX = addressBar.width / 2f; addressBar.pivotY = 0f
+        addressBar.scaleX = 0.18f; addressBar.scaleY = 1f
+        addressBar.visibility = View.VISIBLE
     }
     private fun shortDomain(raw: String): String {
         val host = runCatching { android.net.Uri.parse(
             if (raw.contains("://")) raw else "https://$raw").host }.getOrNull()
-        return host?.removePrefix("www.")?.takeIf { it.isNotBlank() } ?: raw.take(24)
+        return host?.removePrefix("www.")?.removePrefix("m.")?.takeIf { it.isNotBlank() } ?: raw.take(16)
     }
     // Chạm viên thuốc thu gọn -> bung full + focus nhập URL.
     private fun expandIslandForEdit() {
@@ -617,8 +641,8 @@ class MainActivity : AppCompatActivity() {
         // chạm ô Home để nhập (urlField focus) hoặc đã vào web (hideHome).
         if (::addressBar.isInitialized && onHome && !(::urlField.isInitialized && urlField.hasFocus()))
             addressBar.visibility = View.GONE
-        if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
-        if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
+        if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome || barsHidden) View.GONE else View.VISIBLE
+        if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome || barsHidden) View.GONE else View.VISIBLE
         updateShield(); updateTabButton()
     }
     private fun newTab(incognito: Boolean, url: String? = null) {
@@ -738,8 +762,10 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Theme.text(this@MainActivity)); background = null; textSize = 15f
             setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
-            setOnClickListener { expandIslandForEdit() }
+            setSelectAllOnFocus(true) // chạm thanh URL: chọn hết ký tự, gõ đè luôn
+            setOnClickListener { if (barsHidden) expandIslandForEdit() else selectAll() }
             setOnEditorActionListener { _, _, _ -> navigate(urlField.text.toString()); true }
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -1153,11 +1179,9 @@ class MainActivity : AppCompatActivity() {
                     !(::urlField.isInitialized && urlField.hasFocus()))) View.GONE else View.VISIBLE
         if (::toolbarWrap.isInitialized) toolbarWrap.visibility =
             if (landscape && (theater || customView != null || videoDuration > 0)) View.GONE
-            else if (barsHidden) View.INVISIBLE else View.VISIBLE
-        if (!landscape) { barsHidden = false; islandSavedUrl = null
-            if (::addressBar.isInitialized) { addressBar.animate().cancel()
-                addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f }
-            if (::toolbarWrap.isInitialized) { toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f } }
+            else if (toolbarHidden) View.INVISIBLE else View.VISIBLE
+        if (!landscape && ::home.isInitialized && home.visibility != View.VISIBLE) collapseIslandFixed()
+        if (!landscape && ::toolbarWrap.isInitialized && !toolbarHidden) { toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f }
         runCatching { layoutBars() }
         if (::theaterOverlay.isInitialized) { theaterOverlay.requestLayout(); theaterOverlay.invalidate() }
         if (::floatingBtn.isInitialized) floatingBtn.requestLayout()
@@ -1219,7 +1243,7 @@ class MainActivity : AppCompatActivity() {
         val topSafe = if (statusInset > 0) statusInset else dp(24)
         val navSafe = if (navInset > 0) navInset else dp(24)
         (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
-            gravity = if (bottom) Gravity.BOTTOM else Gravity.TOP
+            gravity = if (bottom) Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL else Gravity.TOP or Gravity.CENTER_HORIZONTAL
             topMargin = if (bottom) 0 else topSafe + dp(6)
             bottomMargin = if (bottom) navSafe + dp(8) + dp(54) + dp(8) else 0 }
         addressBar.requestLayout()
@@ -1341,8 +1365,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun hideHome() {
         home.visibility = View.GONE; homeGlow?.visibility = View.GONE; webView.visibility = View.VISIBLE
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
-        addressBar.visibility = View.VISIBLE
+        collapseIslandFixed() // v1.3.3: vào web Island nhỏ cố định giữa trên
         activeTab()?.homeVisible = false
         syncAddressChrome()
     }
@@ -1840,15 +1863,13 @@ class MainActivity : AppCompatActivity() {
         }
         runCatching { webView.evaluateJavascript(playerExitCleanupJs(), null) }
         // Bars về trạng thái chuẩn, không Island/alpha/translation sót chồng nhau.
-        barsHidden = false; scrollAccum = 0; lastIslandToggleAt = 0
-        islandSavedUrl?.let { if (::urlField.isInitialized) urlField.setText(it); islandSavedUrl = null }
-        if (::addressBar.isInitialized) { addressBar.animate().cancel()
-            addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f
-            addressBar.visibility = if (::home.isInitialized && home.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        scrollAccum = 0; lastIslandToggleAt = 0; toolbarHidden = false; toolbarScrollAccum = 0
+        if (::home.isInitialized && home.visibility == View.VISIBLE) {
+            barsHidden = false; islandSavedUrl?.let { if (::urlField.isInitialized) urlField.setText(it); islandSavedUrl = null }
+            if (::addressBar.isInitialized) { addressBar.animate().cancel(); addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f; addressBar.visibility = View.GONE }
+        } else collapseIslandFixed() // v1.3.3: thoát player Island vẫn nhỏ cố định
         if (::toolbarWrap.isInitialized) { toolbarWrap.animate().cancel()
             toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f; toolbarWrap.visibility = View.VISIBLE }
-        if (::pinBtn.isInitialized) pinBtn.visibility = View.VISIBLE
-        if (::reloadBtn.isInitialized) reloadBtn.visibility = View.VISIBLE
         layoutBars(); syncAddressChrome()
     }
     private fun playerExitCleanupJs(): String = """
@@ -2399,7 +2420,10 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             antiAdblockRunnable?.let { handler.removeCallbacks(it) }
             resetDetectedVideos(); nextEpisodeUrl = null
             progress.visibility = View.VISIBLE
-            if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
+            if (url != null && home.visibility != View.VISIBLE) {
+                if (barsHidden) { islandSavedUrl = url; urlField.setText(shortDomain(url)); urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER }
+                else urlField.setText(url)
+            }
             maybeApplyProxyProfile(url)
         }
         override fun onPageFinished(view: WebView?, url: String?) {

@@ -710,7 +710,19 @@ final class AdBlockManager {
             return emptyTransparent;
         }
         var lastCleanupAt = 0;
+        var lastScrollAt = 0;
+        var scrollRetry = null;
+        window.addEventListener('scroll', function () {
+            lastScrollAt = Date.now();
+        }, { passive: true, capture: true });
         function cleanup() {
+            // Đang cuộn: hoãn DOM sweep nặng, chạy lại sau khi dừng.
+            if (Date.now() - lastScrollAt < 300) {
+                if (!scrollRetry) scrollRetry = setTimeout(function () {
+                    scrollRetry = null; cleanup();
+                }, 350);
+                return;
+            }
             var now = Date.now();
             var playing = document.querySelector('video:not([paused])');
             // While film is playing, scan at most once a second;
@@ -738,7 +750,7 @@ final class AdBlockManager {
         try {
             var observer = new MutationObserver(function () {
                 clearTimeout(timer);
-                timer = setTimeout(cleanup, 250);
+                timer = setTimeout(cleanup, 400);
             });
             observer.observe(document.documentElement || document,
                 { childList: true, subtree: true });

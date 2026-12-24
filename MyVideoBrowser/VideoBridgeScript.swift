@@ -1035,6 +1035,38 @@ enum VideoBridgeScript {
       const AD_REGEX = /(ads?|banner|vast|doubleclick|googlesyndication|popunder|promo)/i;
       const SOCIAL = /(facebook\.com|tiktok\.com|instagram\.com|(^|\.)x\.com|youtube\.com)/i.test(location.hostname);
       let host = null, currentTarget = null, rafId = null;
+      const IS_YT = /(^|\.)youtube\.com$/i.test(location.hostname);
+      let lastScrollAt = 0, lastLogAt = 0;
+      if (window.__kinoxPillDebug === undefined) window.__kinoxPillDebug = IS_YT;
+      function clippedByAncestor(el) {
+        try {
+          let n = el.parentElement;
+          while (n && n !== document.documentElement) {
+            const s = getComputedStyle(n);
+            if (/(hidden|clip)/.test(s.overflow + s.overflowX + s.overflowY)) return true;
+            n = n.parentElement;
+          }
+        } catch(e) {}
+        return false;
+      }
+      function debugLog(best, videoCount) {
+        if (!window.__kinoxPillDebug) return;
+        const now = Date.now();
+        if (now - lastLogAt < 2000) return;
+        lastLogAt = now;
+        try {
+          const r = best ? best.getBoundingClientRect() : null;
+          const cs = host ? getComputedStyle(host) : null;
+          console.log('[KinoXPill] ' + JSON.stringify({
+            url: location.href, videoCount: videoCount,
+            rect: r ? [Math.round(r.width), Math.round(r.height), Math.round(r.top)] : null,
+            visibleRatio: r ? +visibleRatio(r).toFixed(2) : 0,
+            hostConnected: !!(host && host.isConnected),
+            display: cs ? cs.display : null, zIndex: cs ? cs.zIndex : null,
+            clippedByAncestor: host ? clippedByAncestor(host) : null
+          }));
+        } catch(e) {}
+      }
       function visibleRatio(r) {
         const w = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
         const h = Math.max(0, Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0));
@@ -1045,7 +1077,9 @@ enum VideoBridgeScript {
         if (r.width < 220 || r.height < 140) return false;
         // YouTube/social watch pages: masthead/overlay che một phần
         // khung nên nới visibleRatio, vẫn giữ ngưỡng kích thước.
-        if (visibleRatio(r) < (SOCIAL ? 0.2 : 0.35)) return false;
+        const ytPlaying = IS_YT && el.tagName === 'VIDEO' && !el.paused &&
+          el.currentTime > 0 && !(el.closest && el.closest('.ad-showing'));
+        if (!ytPlaying && visibleRatio(r) < (SOCIAL ? 0.2 : 0.35)) return false;
         if (el.tagName === 'VIDEO' && el.readyState < 1 && el.paused &&
             !(el.currentSrc || el.src)) return false;
         const src = (el.currentSrc || el.src || '').toLowerCase();
@@ -1141,6 +1175,19 @@ enum VideoBridgeScript {
         host.style.display = 'block';
         const pillW = host.offsetWidth || 148;
         const pillH = host.offsetHeight || 40;
+        if (IS_YT || SOCIAL) {
+          // Neo fixed theo viewport: absolute trong trang YouTube bị
+          // container clip/che mất pill dù video đang phát (v1.2.1).
+          // Ưu tiên ngay dưới khung player; không đủ chỗ thì chồng
+          // mép dưới trong khung, luôn trên thanh đáy (dự trữ 96px).
+          host.style.position = 'fixed';
+          let top = tallVertical ? r.bottom - pillH - 10 : r.bottom + 6;
+          if (top + pillH > window.innerHeight - 96) top = r.bottom - pillH - 10;
+          host.style.top = Math.max(8, Math.min(top, window.innerHeight - pillH - 96)) + 'px';
+          host.style.left = Math.max(8, Math.min(
+            window.innerWidth - pillW - 12, r.right - pillW - 8)) + 'px';
+          return;
+        }
         const absTop = tallVertical
           ? r.bottom + window.scrollY - 46
           : r.bottom + window.scrollY + 6;
@@ -1175,9 +1222,11 @@ enum VideoBridgeScript {
           const sc = score(el);
           if (sc > bestScore) { bestScore = sc; best = el; }
         };
-        collectTargets(false).forEach(consider);
-        if (!best) collectTargets(true).forEach(consider);
+        const light = collectTargets(false);
+        light.forEach(consider);
+        if (!best && IS_YT) collectTargets(true).forEach(consider);
         currentTarget = best;
+        debugLog(best, light.length);
         if (!best) { host.style.display = 'none'; return; }
         const r = best.getBoundingClientRect();
         placePill(r, r.height > r.width * 1.2);
@@ -1186,7 +1235,20 @@ enum VideoBridgeScript {
         if (rafId) return;
         rafId = requestAnimationFrame(() => { rafId = null; update(); });
       }
-      window.addEventListener('scroll', schedule, { passive: true, capture: true });
+      let scrollStopTimer = null;
+      window.addEventListener('scroll', () => {
+        lastScrollAt = Date.now();
+        // Đang cuộn: chỉ dời pill theo khung (rẻ), không quét DOM.
+        if (currentTarget && currentTarget.isConnected) {
+          if (!rafId) rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (currentTarget && currentTarget.isConnected)
+              placePill(currentTarget.getBoundingClientRect(), false);
+          });
+        }
+        if (scrollStopTimer) clearTimeout(scrollStopTimer);
+        scrollStopTimer = setTimeout(() => { scrollStopTimer = null; schedule(); }, 250);
+      }, { passive: true, capture: true });
       window.addEventListener('resize', schedule, { passive: true });
       let spaTimer = null;
       function scheduleSoon() {
@@ -1200,9 +1262,17 @@ enum VideoBridgeScript {
       let mutTimer = null;
       new MutationObserver(() => {
         if (mutTimer) return;
-        mutTimer = setTimeout(() => { mutTimer = null; schedule(); }, 250);
+        mutTimer = setTimeout(() => {
+          mutTimer = null;
+          if (Date.now() - lastScrollAt < 300) { scheduleSoon(); return; }
+          schedule();
+        }, 400);
       }).observe(document.documentElement, { childList: true, subtree: true });
-      setInterval(update, 2000);
+      setInterval(() => {
+        if (document.hidden) return;
+        if (Date.now() - lastScrollAt < 300) return;
+        update();
+      }, 2500);
       update();
     })();
     """#

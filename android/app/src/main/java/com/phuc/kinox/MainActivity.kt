@@ -61,6 +61,11 @@ class MainActivity : AppCompatActivity() {
     private var addressBlur: BlurView? = null
     private var toolbarBlur: BlurView? = null
     private var blurEnabledState: Boolean? = null
+    // v1.2.2: đang cuộn thì đóng băng BlurView realtime (gốc bóng ma/trùng khung),
+    // dừng cuộn ~300ms mới bật lại; overlay tĩnh giữ thanh đọc được lúc cuộn.
+    private var isScrolling = false
+    private var scrollStopRunnable: Runnable? = null
+    private val glassBackdrops = mutableListOf<GlassBackdropView>()
     private var cutoutInset = 0
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarWrap: FrameLayout
@@ -224,6 +229,7 @@ class MainActivity : AppCompatActivity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
         transparency = Prefs.glassTransparency / 100f
+        glassBackdrops.add(this)
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
      *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12.
@@ -325,16 +331,37 @@ class MainActivity : AppCompatActivity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val videoActive = ::floatingBtn.isInitialized && videoDuration > 0 &&
             floatingBtn.visibility == View.VISIBLE
-        val enabled = !am.isLowRamDevice && !videoActive
+        val enabled = !am.isLowRamDevice && !videoActive && !isScrolling
         if (blurEnabledState == enabled) return
         blurEnabledState = enabled
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
             blur.setBlurEnabled(enabled)
             // Khi tắt blur, controller không vẽ overlay nữa nên giữ overlay bằng background.
-            blur.setBackgroundColor(if (enabled) Color.TRANSPARENT else blurOverlayColor())
+            blur.setBackgroundColor(when {
+                enabled -> Color.TRANSPARENT
+                isScrolling -> if (Theme.dark(this)) Color.argb(165, 18, 24, 38)
+                    else Color.argb(175, 255, 255, 255)
+                else -> blurOverlayColor()
+            })
         }
     }
+    private fun markScrolling() {
+        if (!isScrolling) {
+            isScrolling = true
+            glassBackdrops.forEach { it.scrollingFreeze = true }
+            refreshBlurState()
+        }
+        scrollStopRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            isScrolling = false
+            glassBackdrops.forEach { it.scrollingFreeze = false; it.invalidate() }
+            refreshBlurState()
+        }
+        scrollStopRunnable = r
+        handler.postDelayed(r, 300)
+    }
     private fun onPageScroll(dy: Int) {
+        if (dy != 0 && !theater && customView == null) markScrolling()
         if (theater || customView != null || ::urlField.isInitialized && urlField.hasFocus()) return
         // Home KHÔNG auto-hide: cuộn/layout Home từng kích hoạt ẩn thanh ngay khi mở app
         // (pill bị đẩy nửa ra ngoài + mờ alpha trong ảnh emulator v1.0).
@@ -1603,6 +1630,16 @@ class MainActivity : AppCompatActivity() {
     inner class Bridge {
         @JavascriptInterface fun videoDetected(time: Double, duration: Double) {
             runOnUiThread {
+                // v1.2.2: feed/trang chủ YouTube không hiện nút Trình phát
+                // (preview autoplay gây nhiễu + re-scan khi cuộn); chỉ trang xem.
+                val u = runCatching { Uri.parse(webView.url ?: "") }.getOrNull()
+                val host = u?.host ?: ""
+                val path = u?.path ?: ""
+                if ((host == "youtube.com" || host.endsWith(".youtube.com")) &&
+                    !path.startsWith("/watch") && !path.startsWith("/shorts") &&
+                    !path.startsWith("/live") && !path.startsWith("/embed")) {
+                    floatingBtn.visibility = View.GONE; return@runOnUiThread
+                }
                 videoTime = time; if (duration > 0) videoDuration = duration
                 if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
                 val now = System.currentTimeMillis()
@@ -1691,6 +1728,9 @@ class MainActivity : AppCompatActivity() {
           return /(^|[^a-z0-9])(bet|88|club)([^a-z0-9]|$)/.test(s);}
         function srcOf(v){return v.currentSrc||v.src||'';}
         var IS_YT=/(^|\.)youtube\.com$/i.test(location.hostname);
+        var lastScrollAt=0,lastPerfIdx=0;
+        window.addEventListener('scroll',function(){lastScrollAt=Date.now();},{passive:true,capture:true});
+        function ytWatchPage(){return !IS_YT||/^\/(watch|shorts|live|embed)/.test(location.pathname);}
         function isAdBanner(v,total){
           var r=v.getBoundingClientRect();
           if(r.width<220||r.height<130)return true;
@@ -1732,7 +1772,7 @@ class MainActivity : AppCompatActivity() {
           if(v&&v.tagName==='VIDEO'){
             var all=document.querySelectorAll('video');
             if(!isAdBanner(v,all.length))window.__kinoxLastPlayedVideo=v;
-            setTimeout(scan,300);
+            setTimeout(function(){scan(true);},300);
           }
         },true);
         function isStream(u){var s=String(u||'').toLowerCase();
@@ -1745,7 +1785,7 @@ class MainActivity : AppCompatActivity() {
             KinoXBridge.streamDetectedCtx(String(u),score,location.href,location.origin);}catch(e){}}
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
-            if(v&&v.tagName==='VIDEO'){report(srcOf(v),90);setTimeout(scan,300);}},true);});
+            if(v&&v.tagName==='VIDEO'){report(srcOf(v),90);setTimeout(function(){scan(true);},300);}},true);});
         try{
           var desc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
           if(desc&&desc.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{
@@ -1755,7 +1795,8 @@ class MainActivity : AppCompatActivity() {
         XMLHttpRequest.prototype.open=function(m,u){report(u,String(u).indexOf('.m3u8')>=0?100:40);return ox.apply(this,arguments);};
         var of=window.fetch;
         window.fetch=function(u){try{var s=typeof u==='string'?u:u.url;report(s,String(s).indexOf('.m3u8')>=0?100:40);}catch(e){}return of.apply(this,arguments);};
-        function scan(){
+        function scan(force){
+          if(!force&&Date.now()-lastScrollAt<350)return;
           try{
             var all=Array.from(document.querySelectorAll('video'));
             var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
@@ -1771,18 +1812,21 @@ class MainActivity : AppCompatActivity() {
             if(cands.length)KinoXBridge.videoCandidates(JSON.stringify(cands));
             var best=null,bs=-1e9;
             valid.forEach(function(v){var sc=scoreVideo(v);if(sc>bs){bs=sc;best=v;}});
-            if(best){window.__activeVideo=best;window.__kinoxBestVideo=best;window.__kinoxEmptyScans=0;
+            if(best&&ytWatchPage()){window.__activeVideo=best;window.__kinoxBestVideo=best;window.__kinoxEmptyScans=0;
               try{KinoXBridge.videoDetected(best.currentTime||0,best.duration||0);}catch(e){}}
             else{window.__kinoxEmptyScans=(window.__kinoxEmptyScans||0)+1;
               if(window.__kinoxEmptyScans>=2){try{KinoXBridge.noVideoDetected();}catch(e){}}}
-            performance.getEntriesByType('resource').forEach(function(r){
-              report(r.name,String(r.name).indexOf('.m3u8')>=0?90:30);});
+            var perf=performance.getEntriesByType('resource');
+            if(lastPerfIdx>perf.length)lastPerfIdx=0;
+            for(var pi=lastPerfIdx;pi<perf.length;pi++){
+              report(perf[pi].name,String(perf[pi].name).indexOf('.m3u8')>=0?90:30);}
+            lastPerfIdx=perf.length;
           }catch(e){}
         }
         window.__kinoxScan=scan;
         var spaTimer=null;
         function scanSoon(){if(spaTimer)clearTimeout(spaTimer);
-          spaTimer=setTimeout(function(){spaTimer=null;scan();setTimeout(scan,1000);},300);}
+          spaTimer=setTimeout(function(){spaTimer=null;scan(true);setTimeout(function(){scan(true);},1000);},300);}
         ['yt-navigate-finish','yt-page-data-updated','popstate','hashchange'].forEach(function(ev){
           window.addEventListener(ev,scanSoon,{passive:true});});
         try{
@@ -1790,7 +1834,7 @@ class MainActivity : AppCompatActivity() {
           history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
           history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
         }catch(e){}
-        scan();setInterval(scan,1500);})();"""
+        scan(true);setInterval(function(){scan(false);},2500);})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {

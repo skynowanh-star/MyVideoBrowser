@@ -59,6 +59,8 @@ class PlayerActivity : AppCompatActivity() {
     private var usingProxy = false
     private var fellBackDirect = false
     private var firstFrame = false
+    private var preparedOnce = false
+    private var bannerShown = false
     private lateinit var baseHeaders: MutableMap<String, String>
     private val handler = Handler(Looper.getMainLooper())
     private var pendingSeekMs: Long? = null
@@ -79,7 +81,6 @@ class PlayerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); Prefs.init(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val stream = intent.getStringExtra("stream")?.takeIf { it.isNotBlank() && !it.startsWith("blob:") }
             ?: run {
                 Toast.makeText(this, "Nguồn này chỉ phát được trên web", Toast.LENGTH_LONG).show()
@@ -98,6 +99,7 @@ class PlayerActivity : AppCompatActivity() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         playerView = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
 
         val headers = mutableMapOf<String, String>()
         if (ua.isNotBlank()) headers["User-Agent"] = ua
@@ -140,7 +142,10 @@ class PlayerActivity : AppCompatActivity() {
         player.setSeekParameters(androidx.media3.exoplayer.SeekParameters(500_000L, 500_000L))
         runCatching { mediaSession = MediaSession.Builder(this, player).build() }
         registerPlaybackControl()
-        player.setMediaItem(item)
+        if (startAt >= 10) { player.setMediaItem(item, (startAt * 1000).toLong()); seekApplied = true }
+        else player.setMediaItem(item)
+        player.playWhenReady = true
+        if (!preparedOnce) { preparedOnce = true; player.prepare() }
         if (!offline && stream.contains(".m3u8")) {
             // Kiem tra manifest truoc ExoPlayer: HTML/iframe-only thi Theater ngay,
             // khong ep parse gay ERROR_CODE_PARSING_MANIFEST_MALFORMED man den.
@@ -159,7 +164,7 @@ class PlayerActivity : AppCompatActivity() {
                 }.getOrDefault(false)
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     if (isFinishing || playerReleased) return@withContext
-                    if (ok) { player.prepare(); player.playWhenReady = true }
+                    if (ok || playerReady || firstFrame) { /* da prepare song song, khong prepare lai */ }
                     else {
                         Toast.makeText(this@PlayerActivity,
                             "Nguồn chỉ phát trong khung web, chuyển Theater", Toast.LENGTH_SHORT).show()
@@ -167,7 +172,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
             }
-        } else player.prepare()
+        }
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 firstFrame = true; playerReady = true; fallbackJob?.cancel()
@@ -176,9 +181,8 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     playerReady = true; if (firstFrame) fallbackJob?.cancel()
-                    if (startAt >= 10 && !seekApplied) {
-                        seekApplied = true
-                        player.seekTo((startAt * 1000).toLong()); showBanner(startAt)
+                    if (startAt >= 10 && seekApplied && !bannerShown) {
+                        bannerShown = true; showBanner(startAt)
                     }
                 }
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
@@ -320,7 +324,6 @@ class PlayerActivity : AppCompatActivity() {
         overlay.show(pageTitle, effectiveIntro)
         overlay.setNextEpisodeAvailable(!intent.getStringExtra("nextEpisodeUrl").isNullOrBlank())
         overlay.update(startAt, 0.0, false)
-        setContentView(root)
         handler.post(ticker)
     }
 
@@ -553,6 +556,8 @@ class PlayerActivity : AppCompatActivity() {
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        // Xoay man: giu nguyen Activity/ExoPlayer/vi tri, chi layout lai.
+        if (::playerView.isInitialized) playerView.requestLayout()
         if (::overlay.isInitialized) { overlay.requestLayout(); overlay.invalidate() }
         if (::banner.isInitialized) banner.requestLayout()
     }

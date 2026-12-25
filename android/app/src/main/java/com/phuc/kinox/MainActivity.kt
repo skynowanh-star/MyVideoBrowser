@@ -3018,6 +3018,21 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 }
             },
             deleteRow))
+
+        // Thông tin ứng dụng + Liên hệ hỗ trợ (VI/EN/ID/TH) — chỉ UI, không chạm lõi
+        val lang = java.util.Locale.getDefault().language.lowercase()
+        fun t(vi:String,en:String,id:String,th:String)=when(lang){"vi"->vi;"id","in"->id;"th"->th;else->en}
+        val ver = try { val pi=packageManager.getPackageInfo(packageName,0); "${pi.versionName} (${pi.longVersionCode})" } catch(e:Exception){"-"}
+        fun linkRow(text:String,url:String):LinearLayout{
+            val r=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(14),dp(12),dp(14),dp(12));setOnClickListener{try{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}catch(e:Exception){toast(url)}}}
+            r.addView(label(text,14f,Theme.accent(this@MainActivity)),LinearLayout.LayoutParams(0,-2,1f)); r.addView(label("›",18f,Theme.sub(this))); return r }
+        val aboutBox=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(14),dp(10),dp(14),dp(6))}
+        aboutBox.addView(label("KinoX • "+t("Phiên bản","Version","Versi","เวอร์ชัน")+" $ver",15f,Theme.text(this),true))
+        aboutBox.addView(label(t("Trình duyệt video nhẹ, mượt, chặn quảng cáo. Hỗ trợ qua các kênh chính thức bên dưới.","Light, smooth video browser with ad blocking. Support via official channels below.","Browser video ringan dan lancar dengan pemblokir iklan. Dukungan melalui kanal resmi di bawah.","เบราว์เซอร์วิดีโอเบา ลื่น พร้อมบล็อกโฆษณา ติดต่อผ่านช่องทางทางการด้านล่าง"),12f,Theme.sub(this)))
+        col.addView(card(t("THÔNG TIN ỨNG DỤNG","ABOUT","TENTANG APLIKASI","เกี่ยวกับแอป"),aboutBox,
+            linkRow("Facebook Page: P2M Keymapper","https://www.facebook.com/search/top?q=P2M%20Keymapper"),
+            linkRow("Telegram: @p2mkeymapper","https://t.me/p2mkeymapper"),
+            linkRow("Threads: @hoangphuct1999","https://www.threads.net/@hoangphuct1999")))
         scroll.addView(col); dialog.setContentView(scroll); dialog.show()
     }
     private fun showDeleteData() {

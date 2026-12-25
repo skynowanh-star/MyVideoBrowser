@@ -46,10 +46,17 @@ data class LicenseUiState(
     val statusMessage: String = "Đang dùng bản Free",
     val signatureTrusted: Boolean = false
 ) {
+    // Derived flag only: LicenseManager never trusts a stored/copied
+    // state. Every producer (init/restore, ticker, isVipActiveNow,
+    // hasFeature) re-derives this from the verified token + real
+    // server expiry + trustedNow + tombstone before publishing.
+    // expiresAtEpochSec is the REAL expiry; 0 (unknown/legacy) can
+    // never be VIP -- there is no token-exp/86400 fallback.
     val isVip: Boolean
         get() = tier == LicenseTier.VIP &&
             status == LicenseStatus.ACTIVE &&
             signatureTrusted &&
+            expiresAtEpochSec > 0L &&
             vipRemainingSec > 0L &&
             (effectiveMask and LicenseConstants.KINOX_MASK) != 0
 
@@ -78,6 +85,25 @@ interface LicenseStorage {
      *  signed token exp which may be capped at the 3-day offline window. */
     fun getRealExpiresAtEpochSec(): Long = 0L
     fun saveRealExpiresAtEpochSec(epochSec: Long) {}
+    /**
+     * Anti-resurrection tombstone. Once a key is EXPIRED/LOCKED
+     * (online verdict, or offline past real expiry + 300s), the dead
+     * real expiry + revocation time persist across clearLicense(),
+     * restart and reboot. An old token/state/auto-reverify can never
+     * reopen VIP; only a fresh server ACTIVE whose real expiry is
+     * > the tombstone dead expiry and > server_time clears it
+     * (LOCKED tombstones carry dead expiry 0, so a server-side
+     * unlock with the same expiry can reopen -- but only online).
+     */
+    fun getRevokedRealExpiresAtEpochSec(): Long = 0L
+    fun getRevokedAtEpochSec(): Long = 0L
+    fun getRevokedLocked(): Boolean = false
+    fun saveRevocation(
+        revokedRealExpiresAtEpochSec: Long,
+        revokedAtEpochSec: Long,
+        locked: Boolean = false
+    ) {}
+    fun clearRevocation() {}
     fun saveActivation(
         token: String,
         key: String,
@@ -116,6 +142,44 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
     override fun getHighWaterElapsedMs(): Long = prefs.getLong(KEY_HIGH_WATER_ELAPSED, 0L)
     override fun getRealExpiresAtEpochSec(): Long =
         LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_REAL_EXPIRES_AT_EPOCH, 0L))
+    override fun getRevokedRealExpiresAtEpochSec(): Long =
+        LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_REVOKED_REAL_EXPIRES_AT_EPOCH, 0L))
+    override fun getRevokedAtEpochSec(): Long =
+        LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_REVOKED_AT_EPOCH, 0L))
+    override fun getRevokedLocked(): Boolean = prefs.getBoolean(KEY_REVOKED_LOCKED, false)
+
+    override fun saveRevocation(
+        revokedRealExpiresAtEpochSec: Long,
+        revokedAtEpochSec: Long,
+        locked: Boolean
+    ) {
+        // Monotonic merge: a tombstone never moves backwards.
+        prefs.edit()
+            .putLong(
+                KEY_REVOKED_REAL_EXPIRES_AT_EPOCH,
+                maxOf(
+                    getRevokedRealExpiresAtEpochSec(),
+                    LicenseConstants.normalizeEpochSec(revokedRealExpiresAtEpochSec)
+                )
+            )
+            .putLong(
+                KEY_REVOKED_AT_EPOCH,
+                maxOf(
+                    getRevokedAtEpochSec(),
+                    LicenseConstants.normalizeEpochSec(revokedAtEpochSec)
+                )
+            )
+            .putBoolean(KEY_REVOKED_LOCKED, getRevokedLocked() || locked)
+            .apply()
+    }
+
+    override fun clearRevocation() {
+        prefs.edit()
+            .remove(KEY_REVOKED_REAL_EXPIRES_AT_EPOCH)
+            .remove(KEY_REVOKED_AT_EPOCH)
+            .remove(KEY_REVOKED_LOCKED)
+            .apply()
+    }
 
     override fun saveRealExpiresAtEpochSec(epochSec: Long) {
         if (epochSec > 0L) {
@@ -163,8 +227,9 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
     }
 
     override fun clear() {
-        // High-water pair intentionally kept: it is the anti-rollback
-        // floor and must survive clearing the key.
+        // High-water pair and the revocation tombstone intentionally
+        // kept: they are the anti-rollback / anti-resurrection floors
+        // and must survive clearing the key, restart and reboot.
         prefs.edit()
             .remove(KEY_TOKEN)
             .remove(KEY_LICENSE)
@@ -187,6 +252,9 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         private const val KEY_HIGH_WATER_EPOCH = "high_water_epoch_sec"
         private const val KEY_HIGH_WATER_ELAPSED = "high_water_elapsed_ms"
         private const val KEY_REAL_EXPIRES_AT_EPOCH = "real_expires_at_epoch_sec"
+        private const val KEY_REVOKED_REAL_EXPIRES_AT_EPOCH = "revoked_real_expires_at_epoch_sec"
+        private const val KEY_REVOKED_AT_EPOCH = "revoked_at_epoch_sec"
+        private const val KEY_REVOKED_LOCKED = "revoked_locked"
     }
 }
 
@@ -394,14 +462,35 @@ class LicenseManager(
         if (token.isNullOrBlank()) {
             verifier.resetState()
             return updateState(
-                LicenseUiState(
-                    tier = LicenseTier.FREE,
-                    status = LicenseStatus.UNACTIVATED,
-                    deviceId = deviceId,
-                    signatureTrusted = true,
-                    statusMessage = "Đang dùng bản Free"
-                )
+                if (hasTombstone()) {
+                    tombstoneState(deviceId, maskKey(savedKey))
+                } else {
+                    LicenseUiState(
+                        tier = LicenseTier.FREE,
+                        status = LicenseStatus.UNACTIVATED,
+                        deviceId = deviceId,
+                        signatureTrusted = true,
+                        statusMessage = "Đang dùng bản Free"
+                    )
+                }
             )
+        }
+        // Anti-resurrection: a persisted tombstone blocks every
+        // offline path, whatever the old token/state/clock says.
+        // Only handleApiResult may clear it, on a fresh server
+        // ACTIVE with a newer real expiry.
+        if (hasTombstone()) {
+            verifier.resetState()
+            return updateState(tombstoneState(deviceId, maskKey(savedKey)))
+        }
+        // Legacy install with no known REAL expiry: fail closed.
+        // The signed token exp (e.g. an old 86400s/1-day token) is
+        // NOT the entitlement expiry and must never grant or display
+        // VIP. Keep token/key so online reverify can sync the real
+        // expiry and restore VIP legitimately.
+        if (LicenseConstants.normalizeEpochSec(storage.getRealExpiresAtEpochSec()) <= 0L) {
+            verifier.resetState()
+            return updateState(needRealExpirySyncState(deviceId, maskKey(savedKey)))
         }
 
         val clock = sampleMonotonicClock()
@@ -431,38 +520,44 @@ class LicenseManager(
      * and updates UI VIP remaining time (auto-downgrading immediately on expiry / offline > 3d / rollback).
      */
     fun tickRemaining(): LicenseUiState {
-        val cur = _state.value
+        // Never trust the previously published state: re-derive from
+        // storage (token + real expiry + tombstone) + trustedNow.
         if (!verifier.isSignatureTrusted()) {
             return refreshOfflineState()
         }
-        if (storage.getToken().isNullOrBlank()) {
-            return cur
+        if (storage.getToken().isNullOrBlank() || hasTombstone()) {
+            return refreshOfflineState()
+        }
+        val realExpiresAtSec =
+            LicenseConstants.normalizeEpochSec(storage.getRealExpiresAtEpochSec())
+        if (realExpiresAtSec <= 0L) {
+            return refreshOfflineState()
         }
         val clock = sampleMonotonicClock()
         val nowSec = trustedNowSec(clock)
-        // Real expiry + 5 minutes is a hard revoke deadline, even when
-        // the native token / 3-day offline ceiling is still running.
-        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), nowSec) ||
-            isBeyondPostExpiryGrace(cur.expiresAtEpochSec, nowSec)
-        ) {
+        // Hard deadline is min(token exp / recheck / 3-day offline
+        // cap [native], real expiry + 300s [here]). Past real+300
+        // refreshOfflineState revokes and persists the tombstone.
+        if (isBeyondPostExpiryGrace(realExpiresAtSec, nowSec)) {
             return refreshOfflineState()
         }
         val live = verifier.evaluateLiveStatus(clock.nowEpochSec, clock.elapsedMsSinceVerify)
         if (live.isVipActive) {
-            // vipRemainingSec is the REAL entitlement remaining (from the
-            // server expiry in state), not the native token remaining:
-            // the token may stop at the 3-day offline cap (30-day key)
-            // or run past a sooner real expiry (then only the 5-minute
-            // post-expiry grace remains). Offline remaining stays the
-            // separate native value.
-            val displayVipRemainingSec = if (cur.expiresAtEpochSec > 0L) {
-                effectiveRemainingSec(cur.expiresAtEpochSec, nowSec)
-            } else {
-                live.vipRemainingSec
+            val cur = _state.value
+            if (!cur.isVip) return refreshOfflineState()
+            // vipRemainingSec is the REAL entitlement remaining, never
+            // the native token remaining: the token may stop at the
+            // 3-day offline cap (30-day key) or run past a sooner real
+            // expiry (then only the 5-minute grace remains). Offline
+            // remaining stays the separate native value.
+            val displayVipRemainingSec = effectiveRemainingSec(realExpiresAtSec, nowSec)
+            if (displayVipRemainingSec <= 0L) {
+                return refreshOfflineState()
             }
-            val inPostExpiryGrace = cur.expiresAtEpochSec > 0L && nowSec >= cur.expiresAtEpochSec
+            val inPostExpiryGrace = nowSec >= realExpiresAtSec
             return updateState(
                 cur.copy(
+                    expiresAtEpochSec = realExpiresAtSec,
                     tier = LicenseTier.VIP,
                     status = LicenseStatus.ACTIVE,
                     effectiveMask = live.effectiveMask,
@@ -552,54 +647,45 @@ class LicenseManager(
     }
 
     fun clearLicense() {
+        // storage.clear() keeps the tombstone + high-water floors.
         storage.clear()
         verifier.resetState()
         updateState(
-            LicenseUiState(
-                tier = LicenseTier.FREE,
-                status = LicenseStatus.UNACTIVATED,
-                deviceId = deviceIdProvider(),
-                signatureTrusted = verifier.isSignatureTrusted(),
-                statusMessage = "Đã xóa key — chuyển về bản Free."
-            )
+            if (hasTombstone()) {
+                tombstoneState(deviceIdProvider(), "")
+                    .copy(statusMessage = "Đã xóa key — chuyển về bản Free.")
+            } else {
+                LicenseUiState(
+                    tier = LicenseTier.FREE,
+                    status = LicenseStatus.UNACTIVATED,
+                    deviceId = deviceIdProvider(),
+                    signatureTrusted = verifier.isSignatureTrusted(),
+                    statusMessage = "Đã xóa key — chuyển về bản Free."
+                )
+            }
         )
     }
 
-    /** Direct native check (UI/Kotlin never unlocks VIP without native approval). */
+    /**
+     * Direct check, re-derived on every call from token verify +
+     * real expiry + trustedNow + tombstone (never from a stored
+     * isVip/state), then confirmed by the native guard.
+     */
     fun isVipActiveNow(): Boolean {
         if (!verifier.isSignatureTrusted()) return false
+        if (!refreshOfflineState().isVip) return false
         val clock = sampleMonotonicClock()
-        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), trustedNowSec(clock)) ||
-            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, trustedNowSec(clock))
-        ) {
-            // Real expiry + 5m passed: revoke even if native token lives on.
-            refreshOfflineState()
-            return false
-        }
-        val active = verifier.isVipActive(clock.nowEpochSec, clock.elapsedMsSinceVerify)
-        if (!active && _state.value.isVip) {
-            refreshOfflineState()
-        }
-        return active
+        return verifier.isVipActive(clock.nowEpochSec, clock.elapsedMsSinceVerify)
     }
 
     /** Native mask gate check: Kotlin NEVER grants feature access without native approval. */
     fun hasFeature(bitMask: Int): Boolean {
         if (!verifier.isSignatureTrusted()) return false
+        if (!refreshOfflineState().isVip) return false
         val clock = sampleMonotonicClock()
-        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), trustedNowSec(clock)) ||
-            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, trustedNowSec(clock))
-        ) {
-            // Real expiry + 5m passed: revoke even if native token lives on.
-            refreshOfflineState()
-            return false
-        }
-        val allowed = verifier.checkVipFeatureAllowed(bitMask, clock.nowEpochSec, clock.elapsedMsSinceVerify)
-        if (!allowed && _state.value.isVip) {
-            // Gracefully sync UI state & downgrade to Free if expired or offline ceiling just passed
-            refreshOfflineState()
-        }
-        return allowed
+        return verifier.checkVipFeatureAllowed(
+            bitMask, clock.nowEpochSec, clock.elapsedMsSinceVerify
+        )
     }
 
     fun hasBypassProxyRelay(): Boolean = hasFeature(LicenseConstants.BIT_BYPASS_PROXY_RELAY)
@@ -621,6 +707,62 @@ class LicenseManager(
         return expSec > 0L &&
             nowSec >= expSec + LicenseConstants.POST_EXPIRY_OFFLINE_GRACE_SEC
     }
+
+    private fun hasTombstone(): Boolean =
+        storage.getRevokedAtEpochSec() > 0L ||
+            storage.getRevokedRealExpiresAtEpochSec() > 0L ||
+            storage.getRevokedLocked()
+
+    /** Persist the anti-resurrection tombstone and drop native VIP. */
+    private fun persistTombstone(deadRealExpiresAtSec: Long, atEpochSec: Long, locked: Boolean = false) {
+        storage.saveRevocation(
+            revokedRealExpiresAtEpochSec =
+                LicenseConstants.normalizeEpochSec(deadRealExpiresAtSec),
+            revokedAtEpochSec = maxOf(
+                LicenseConstants.normalizeEpochSec(atEpochSec),
+                LicenseConstants.normalizeEpochSec(storage.getHighWaterEpochSec())
+            ),
+            locked = locked
+        )
+        verifier.resetState()
+    }
+
+    private fun tombstoneState(deviceId: String, maskedKey: String): LicenseUiState {
+        val locked = storage.getRevokedLocked()
+        return LicenseUiState(
+            tier = LicenseTier.FREE,
+            status = if (locked) LicenseStatus.LOCKED else LicenseStatus.EXPIRED,
+            effectiveMask = 0,
+            rawMask = 0,
+            expiresAtEpochSec =
+                LicenseConstants.normalizeEpochSec(storage.getRevokedRealExpiresAtEpochSec()),
+            deviceId = deviceId,
+            maskedKey = maskedKey,
+            vipRemainingSec = 0L,
+            offlineRemainingSec = 0L,
+            signatureTrusted = true,
+            statusMessage = if (locked) {
+                "Key đã bị khóa hoặc thu hồi — đã chuyển về bản Free."
+            } else {
+                "Key VIP đã hết hạn — đã chuyển về bản Free."
+            }
+        )
+    }
+
+    private fun needRealExpirySyncState(deviceId: String, maskedKey: String): LicenseUiState =
+        LicenseUiState(
+            tier = LicenseTier.FREE,
+            status = LicenseStatus.OFFLINE_GRACE_EXCEEDED,
+            effectiveMask = 0,
+            rawMask = 0,
+            expiresAtEpochSec = 0L,
+            deviceId = deviceId,
+            maskedKey = maskedKey,
+            vipRemainingSec = 0L,
+            offlineRemainingSec = 0L,
+            signatureTrusted = true,
+            statusMessage = "Chưa đồng bộ hạn VIP thật — kết nối mạng để đồng bộ khôi phục VIP."
+        )
 
     /**
      * Entitlement remaining for display/isVip: time to the real expiry,
@@ -667,15 +809,41 @@ class LicenseManager(
                     elapsedMsSinceVerify = 0L,
                     recheckByEpochSec = recheckBy
                 )
-                // Real expiry from the server (expires_at) is authoritative
-                // in both directions; signed token exp is fallback only
-                // when the server sent no real expiry. Never max() them:
-                // that would extend a soon-expiring key to the token /
-                // 3-day offline cap instead of real expiry + 5 minutes.
+                // Real expiry comes ONLY from the server expires_at.
+                // Signed token exp / rs256_exp is the offline-capped
+                // token window (old tokens: 86400s) and is NEVER a
+                // fallback entitlement or display expiry. Missing
+                // expires_at fails closed to Free pending a proper
+                // online sync; the token is not saved as VIP.
                 val realExpiresAtSec =
                     apiResult.expiresAtEpochSec?.let { LicenseConstants.normalizeEpochSec(it) }
-                        ?.takeIf { it > 0L }
-                        ?: LicenseConstants.normalizeEpochSec(verifyRes.expiryEpochSec)
+                        ?.takeIf { it > 0L } ?: 0L
+                if (realExpiresAtSec <= 0L) {
+                    verifier.resetState()
+                    return updateState(
+                        needRealExpirySyncState(deviceId, maskKey(key))
+                            .copy(serverTimeAnchorSec = anchorServerSec)
+                    )
+                }
+                // Server ACTIVE but the real expiry is already past
+                // server_time, or not newer than the tombstone dead
+                // expiry: this is the old/dead entitlement coming
+                // back (auto-reverify, network return, old token).
+                // It must NOT resurrect VIP.
+                val tombstoneDeadSec =
+                    LicenseConstants.normalizeEpochSec(storage.getRevokedRealExpiresAtEpochSec())
+                if (realExpiresAtSec <= anchorServerSec ||
+                    (tombstoneDeadSec > 0L && realExpiresAtSec <= tombstoneDeadSec)
+                ) {
+                    persistTombstone(
+                        deadRealExpiresAtSec = maxOf(realExpiresAtSec, tombstoneDeadSec),
+                        atEpochSec = anchorServerSec
+                    )
+                    return updateState(
+                        tombstoneState(deviceId, maskKey(key))
+                            .copy(serverTimeAnchorSec = anchorServerSec)
+                    )
+                }
                 val stillEntitled = realExpiresAtSec > anchorServerSec &&
                     (verifyRes.rawMask and LicenseConstants.KINOX_MASK) != 0 &&
                     verifyRes.status in setOf(
@@ -683,6 +851,10 @@ class LicenseManager(
                         LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
                     )
                 if (verifyRes.status == LicenseConstants.NATIVE_STATUS_ACTIVE || stillEntitled) {
+                    // The ONLY tombstone-clearing path: fresh server
+                    // ACTIVE, real expiry > tombstone and > server_time,
+                    // token verified for this device/app.
+                    storage.clearRevocation()
                     // Save even when the (offline-capped) token already
                     // lapsed but the real key is still valid, so background
                     // online reverify can restore VIP instead of dropping
@@ -706,10 +878,11 @@ class LicenseManager(
                 )
             }
             is LicenseApiResult.WrongApp -> {
+                val derived = refreshOfflineState()
                 updateState(
-                    _state.value.copy(
+                    derived.copy(
                         isBusy = false,
-                        status = if (_state.value.isVip) LicenseStatus.ACTIVE else LicenseStatus.WRONG_APP,
+                        status = if (derived.isVip) LicenseStatus.ACTIVE else LicenseStatus.WRONG_APP,
                         statusMessage = apiResult.message
                     )
                 )
@@ -723,25 +896,51 @@ class LicenseManager(
                 }
                 val mustDrop = mappedStatus in setOf(LicenseStatus.EXPIRED, LicenseStatus.LOCKED)
                 if (mustDrop) {
-                    verifier.resetState()
-                }
-                updateState(
-                    _state.value.copy(
-                        tier = if (mustDrop) LicenseTier.FREE else _state.value.tier,
-                        effectiveMask = if (mustDrop) 0 else _state.value.effectiveMask,
-                        vipRemainingSec = if (mustDrop) 0L else _state.value.vipRemainingSec,
-                        offlineRemainingSec = if (mustDrop) 0L else _state.value.offlineRemainingSec,
-                        isBusy = false,
-                        status = mappedStatus,
-                        statusMessage = apiResult.message
+                    // Online EXPIRED/LOCKED verdict: persist the
+                    // tombstone so the still-stored old token, a
+                    // restart, a clock rollback or an auto-reverify
+                    // can never resurrect VIP. EXPIRED records the
+                    // dead real expiry (renewal must beat it);
+                    // LOCKED records no dead expiry (a server-side
+                    // unlock may reopen online, never offline).
+                    val knownRealExp =
+                        LicenseConstants.normalizeEpochSec(storage.getRealExpiresAtEpochSec())
+                    persistTombstone(
+                        deadRealExpiresAtSec =
+                            if (mappedStatus == LicenseStatus.EXPIRED) knownRealExp else 0L,
+                        atEpochSec = maxOf(
+                            nowEpochSecProvider(),
+                            LicenseConstants.normalizeEpochSec(storage.getHighWaterEpochSec()),
+                            knownRealExp
+                        ),
+                        locked = mappedStatus == LicenseStatus.LOCKED
                     )
-                )
+                    updateState(
+                        tombstoneState(deviceId, maskKey(key))
+                            .copy(statusMessage = apiResult.message)
+                    )
+                } else {
+                    val derived = refreshOfflineState()
+                    updateState(
+                        derived.copy(
+                            tier = if (derived.isVip) LicenseTier.VIP else LicenseTier.FREE,
+                            effectiveMask = if (derived.isVip) derived.effectiveMask else 0,
+                            vipRemainingSec = if (derived.isVip) derived.vipRemainingSec else 0L,
+                            offlineRemainingSec =
+                                if (derived.isVip) derived.offlineRemainingSec else 0L,
+                            isBusy = false,
+                            status = if (derived.isVip) LicenseStatus.ACTIVE else mappedStatus,
+                            statusMessage = apiResult.message
+                        )
+                    )
+                }
             }
             is LicenseApiResult.NetworkError -> {
+                val derived = refreshOfflineState()
                 updateState(
-                    _state.value.copy(
+                    derived.copy(
                         isBusy = false,
-                        status = if (_state.value.isVip) LicenseStatus.ACTIVE else LicenseStatus.NETWORK_ERROR,
+                        status = if (derived.isVip) LicenseStatus.ACTIVE else LicenseStatus.NETWORK_ERROR,
                         statusMessage = apiResult.message
                     )
                 )
@@ -759,20 +958,47 @@ class LicenseManager(
         nowEpochSec: Long = serverAnchorSec
     ): LicenseUiState {
         val masked = maskKey(key)
-        // Displayed expiry/remaining always come from the real server
-        // expiry when known; the signed token exp is fallback only. The
-        // token may stop at the 3-day offline cap (30-day key) or run
-        // past a sooner real expiry — neither may move the real expiry.
-        // Native status still gates features, and real expiry + 5
-        // minutes hard-revokes VIP even if native is still ACTIVE.
+        // Belt-and-braces anti-resurrection: a tombstone blocks this
+        // path too (handleApiResult clears it only for a fresh
+        // server ACTIVE with a newer real expiry, before calling).
+        if (hasTombstone()) {
+            verifier.resetState()
+            return updateState(
+                tombstoneState(deviceId, masked)
+                    .copy(recheckByEpochSec = recheckBySec, serverTimeAnchorSec = serverAnchorSec)
+            )
+        }
+        // Displayed expiry/remaining come ONLY from the real server
+        // expiry. The signed token exp may stop at the 3-day offline
+        // cap (30-day key), run past a sooner real expiry, or be an
+        // old 86400s window -- it never moves the real expiry and is
+        // never a fallback. Unknown real expiry fails closed.
         val displayExpiresAtSec =
-            LicenseConstants.normalizeEpochSec(realExpiresAtEpochSec).takeIf { it > 0L }
-                ?: LicenseConstants.normalizeEpochSec(res.expiryEpochSec)
+            LicenseConstants.normalizeEpochSec(realExpiresAtEpochSec).takeIf { it > 0L } ?: 0L
+        if (displayExpiresAtSec <= 0L &&
+            res.status != LicenseConstants.NATIVE_STATUS_WRONG_APP &&
+            res.status != LicenseConstants.NATIVE_STATUS_DEVICE_MISMATCH &&
+            res.status != LicenseConstants.NATIVE_STATUS_TAMPERED &&
+            res.status != LicenseConstants.NATIVE_STATUS_LOCKED
+        ) {
+            verifier.resetState()
+            return updateState(
+                needRealExpirySyncState(deviceId, masked)
+                    .copy(recheckByEpochSec = recheckBySec, serverTimeAnchorSec = serverAnchorSec)
+            )
+        }
         val realRemainingSec = (displayExpiresAtSec - nowEpochSec).coerceAtLeast(0L)
         val stillEntitled = displayExpiresAtSec > nowEpochSec
         val beyondPostExpiryGrace = isBeyondPostExpiryGrace(displayExpiresAtSec, nowEpochSec)
         val inPostExpiryGrace = !stillEntitled && !beyondPostExpiryGrace && displayExpiresAtSec > 0L
-        fun expiredState() = LicenseUiState(
+        fun expiredState(): LicenseUiState {
+            // Dead entitlement: persist the tombstone so no old
+            // token/state/clock/auto-reverify can resurrect VIP.
+            persistTombstone(
+                deadRealExpiresAtSec = displayExpiresAtSec,
+                atEpochSec = maxOf(nowEpochSec, displayExpiresAtSec)
+            )
+            return LicenseUiState(
             tier = LicenseTier.FREE,
             status = LicenseStatus.EXPIRED,
             effectiveMask = 0,
@@ -787,16 +1013,15 @@ class LicenseManager(
             isBusy = false,
             statusMessage = "Key VIP đã hết hạn — đã chuyển về bản Free.",
             signatureTrusted = true
-        )
+            )
+        }
         val next = when (res.status) {
             LicenseConstants.NATIVE_STATUS_ACTIVE -> if (beyondPostExpiryGrace) {
                 expiredState()
             } else {
-                val remainingSec = if (displayExpiresAtSec > 0L) {
-                    effectiveRemainingSec(displayExpiresAtSec, nowEpochSec)
-                } else {
-                    res.vipRemainingSec
-                }
+                // Real remaining only; deadline already min(token
+                // exp/recheck [native ACTIVE], real expiry + 300s).
+                val remainingSec = effectiveRemainingSec(displayExpiresAtSec, nowEpochSec)
                 LicenseUiState(
                     tier = LicenseTier.VIP,
                     status = LicenseStatus.ACTIVE,
@@ -903,7 +1128,13 @@ class LicenseManager(
                 statusMessage = "Chữ ký APK không hợp lệ — đã khóa VIP về bản Free.",
                 signatureTrusted = false
             )
-            LicenseConstants.NATIVE_STATUS_LOCKED -> LicenseUiState(
+            LicenseConstants.NATIVE_STATUS_LOCKED -> {
+                persistTombstone(
+                    deadRealExpiresAtSec = 0L,
+                    atEpochSec = nowEpochSec,
+                    locked = true
+                )
+                LicenseUiState(
                 tier = LicenseTier.FREE,
                 status = LicenseStatus.LOCKED,
                 effectiveMask = 0,
@@ -912,7 +1143,8 @@ class LicenseManager(
                 isBusy = false,
                 statusMessage = "Key đã bị khóa hoặc thu hồi — đã chuyển về bản Free.",
                 signatureTrusted = true
-            )
+                )
+            }
             else -> LicenseUiState(
                 tier = LicenseTier.FREE,
                 status = LicenseStatus.INVALID_KEY,

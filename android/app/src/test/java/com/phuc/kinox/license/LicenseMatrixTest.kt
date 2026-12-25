@@ -34,6 +34,9 @@ class LicenseMatrixTest {
         private var highWaterSec: Long = 0L
         private var highWaterElapsedMs: Long = 0L
         private var realExpiresAtSec: Long = 0L
+        private var revokedRealExpiresAtSec: Long = 0L
+        private var revokedAtSec: Long = 0L
+        private var revokedLocked: Boolean = false
 
         override fun getToken(): String? = storedToken
         override fun getKey(): String? = storedKey
@@ -45,6 +48,24 @@ class LicenseMatrixTest {
         override fun getHighWaterElapsedMs(): Long = highWaterElapsedMs
         override fun getRealExpiresAtEpochSec(): Long = realExpiresAtSec
         override fun saveRealExpiresAtEpochSec(epochSec: Long) { realExpiresAtSec = epochSec }
+        override fun getRevokedRealExpiresAtEpochSec(): Long = revokedRealExpiresAtSec
+        override fun getRevokedAtEpochSec(): Long = revokedAtSec
+        override fun getRevokedLocked(): Boolean = revokedLocked
+        override fun saveRevocation(
+            revokedRealExpiresAtEpochSec: Long,
+            revokedAtEpochSec: Long,
+            locked: Boolean
+        ) {
+            // Mirror prod: monotonic merge, never moves backwards.
+            revokedRealExpiresAtSec = maxOf(revokedRealExpiresAtSec, revokedRealExpiresAtEpochSec)
+            revokedAtSec = maxOf(revokedAtSec, revokedAtEpochSec)
+            revokedLocked = revokedLocked || locked
+        }
+        override fun clearRevocation() {
+            revokedRealExpiresAtSec = 0L
+            revokedAtSec = 0L
+            revokedLocked = false
+        }
 
         override fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long) {
             if (epochSec >= highWaterSec) {
@@ -75,6 +96,7 @@ class LicenseMatrixTest {
         }
 
         override fun clear() {
+            // Tombstone + high-water survive clear(), mirroring prod.
             storedToken = null
             storedKey = null
             lastVerifiedSec = 0L
@@ -679,6 +701,7 @@ class LicenseMatrixTest {
                         put("features_mask", validMask)
                         put("canonical_token", token)
                         put("server_time", now)
+                        put("expires_at", exp)
                         put("rs256_exp", exp)
                     }
                     return HttpResponse(200, resp.toString(), now)
@@ -763,6 +786,7 @@ class LicenseMatrixTest {
                     put("features_mask", LicenseConstants.KINOX_MASK)
                     put("canonical_token", token)
                     put("server_time", serverStart)
+                    put("expires_at", exp)
                     put("rs256_exp", exp)
                 }
                 return HttpResponse(200, resp.toString(), serverStart)
@@ -837,6 +861,7 @@ class LicenseMatrixTest {
                     put("features_mask", LicenseConstants.KINOX_MASK)
                     put("canonical_token", token)
                     put("server_time", now)
+                    put("expires_at", exp)
                     put("rs256_exp", exp)
                     put("recheck_by", now + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
                 }
@@ -1292,4 +1317,257 @@ class LicenseMatrixTest {
             )
         }
     }
+    @Test
+    fun legacyMissingRealExpiry_old86400Token_failClosedFree_onlineSyncRestores() = runBlocking {
+        // Phúc 25/12: key hết hạn thật 21:44, tắt mạng, KinoX vẫn VIP
+        // 23h47 vì token cũ 86400s bị dùng làm hạn thật. Legacy install
+        // không có realExpiresAt phải fail-closed Free, không bịa
+        // remaining từ token; đồng bộ online có expires_at mới mở lại.
+        val kp = generateMockKeyPair()
+        val did = "AABBCCDDEEFF001122334455"
+        var now = 1_800_000_000L
+        var elapsed = 10_000L
+        val oldTokenExp = now + 86_400L
+        val storage = InMemoryStorage()
+        val oldToken = signCanonicalToken(kp, did, 262143, now - 60L, oldTokenExp)
+        storage.saveActivation(oldToken, "MOCK-LEGACY-86400", now, elapsed, oldTokenExp, now, true)
+        // Deliberately NO saveRealExpiresAtEpochSec: legacy state.
+        var serverRealExp = 0L
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, 262143, now - 60L, now + 86_400L)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", now)
+                    if (serverRealExp > 0L) put("expires_at", serverRealExp)
+                    put("rs256_exp", now + 86_400L)
+                    put("recheck_by", now + 86_400L)
+                }
+                return HttpResponse(200, resp.toString(), now)
+            }
+        }
+        fun newMgr() = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = JvmCanonicalRs256Verifier(kp),
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { now },
+            elapsedMsProvider = { elapsed }
+        )
+        val mgr = newMgr()
+        mgr.initialize()
+        assertFalse("legacy token alone must not grant VIP", mgr.state.value.isVip)
+        assertEquals(0L, mgr.state.value.expiresAtEpochSec)
+        assertEquals(0L, mgr.state.value.vipRemainingSec)
+        assertFalse(mgr.tickRemaining().isVip)
+        assertFalse(mgr.isVipActiveNow())
+        assertFalse(mgr.hasBypassProxyRelay())
+
+        // Server ACTIVE but still no expires_at (only rs256_exp=86400):
+        // still Free, remaining never invented from the token window.
+        val noRealExp = mgr.reverifyOnline()
+        assertFalse(noRealExp.isVip)
+        assertEquals(0L, noRealExp.expiresAtEpochSec)
+        assertEquals(0L, noRealExp.vipRemainingSec)
+
+        // Proper online sync with the real expiry restores VIP with
+        // the REAL remaining (1h), not the 86400s token window.
+        serverRealExp = now + 3600L
+        val synced = mgr.reverifyOnline()
+        assertTrue(synced.isVip)
+        assertEquals(serverRealExp, synced.expiresAtEpochSec)
+        assertEquals(3600L, synced.vipRemainingSec)
+    }
+
+    @Test
+    fun expiredTombstone_survivesRestartRollbackClearOldTokenAutoReverify_newExpiryReopens() = runBlocking {
+        val kp = generateMockKeyPair()
+        val did = "AABBCCDDEEFF001122334455"
+        val start = 1_800_000_000L
+        var now = start
+        var elapsed = 10_000L
+        val realExp = start + 3600L
+        val tokenExp = start + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+        val storage = InMemoryStorage()
+        var serverNow = start
+        var serverRealExp = realExp
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(
+                    kp, did, 262143, serverNow - 60L,
+                    serverNow + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+                )
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", serverNow)
+                    put("expires_at", serverRealExp)
+                    put("rs256_exp", serverNow + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+                    put("recheck_by", serverNow + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+                }
+                return HttpResponse(200, resp.toString(), serverNow)
+            }
+        }
+        fun newMgr() = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = JvmCanonicalRs256Verifier(kp),
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { now },
+            elapsedMsProvider = { elapsed }
+        )
+        val mgr = newMgr()
+        mgr.initialize()
+        assertTrue(mgr.activateKey("MOCK-TOMBSTONE").isVip)
+        val oldToken = storage.getToken()!!
+        assertEquals(tokenExp, start + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+
+        // +299s past real expiry: grace. +300s: revoke + tombstone,
+        // even though the previously published state said VIP.
+        var advance = 3600L + LicenseConstants.POST_EXPIRY_OFFLINE_GRACE_SEC - 1L
+        now += advance; elapsed += advance * 1000L
+        assertTrue(mgr.tickRemaining().isVip)
+        assertEquals(1L, mgr.state.value.vipRemainingSec)
+        advance = 1L
+        now += advance; elapsed += advance * 1000L
+        assertTrue("stale state still says VIP before the tick", mgr.state.value.isVip)
+        val revoked = mgr.tickRemaining()
+        assertFalse(revoked.isVip)
+        assertEquals(LicenseStatus.EXPIRED, revoked.status)
+        assertEquals(realExp, storage.getRevokedRealExpiresAtEpochSec())
+        assertFalse(mgr.isVipActiveNow())
+        assertFalse(mgr.hasBypassProxyRelay())
+
+        // Clock rollback + reboot (elapsed restarts): still Free.
+        now = start + 600L
+        elapsed = 60_000L
+        assertFalse(mgr.refreshOfflineState().isVip)
+        assertEquals(LicenseStatus.EXPIRED, mgr.state.value.status)
+
+        // Restart (new manager, same storage): still Free.
+        val restarted = newMgr()
+        restarted.initialize()
+        assertFalse(restarted.state.value.isVip)
+        assertEquals(LicenseStatus.EXPIRED, restarted.state.value.status)
+        assertFalse(restarted.hasFullAdBlock())
+
+        // clearLicense must not erase the tombstone.
+        restarted.clearLicense()
+        assertEquals(realExp, storage.getRevokedRealExpiresAtEpochSec())
+        assertFalse(restarted.state.value.isVip)
+
+        // Restoring the old token/state by hand: still Free offline.
+        storage.saveActivation(oldToken, "MOCK-TOMBSTONE", start, 10_000L, tokenExp, start, true)
+        storage.saveRealExpiresAtEpochSec(realExp)
+        now = start + 600L
+        elapsed = 120_000L
+        assertFalse(restarted.refreshOfflineState().isVip)
+        assertFalse(restarted.tickRemaining().isVip)
+
+        // Auto-reverify/network return with the OLD expiry: no resurrection.
+        serverNow = realExp + 3600L
+        now = serverNow
+        elapsed += 3600_000L
+        serverRealExp = realExp
+        val autoOld = restarted.reverifyOnline()
+        assertFalse("old-expiry ACTIVE must not resurrect VIP", autoOld.isVip)
+        assertEquals(LicenseStatus.EXPIRED, autoOld.status)
+        assertFalse(restarted.refreshOfflineState().isVip)
+
+        // Fresh server ACTIVE with a NEW real expiry > tombstone and
+        // > server_time: VIP legitimately returns.
+        serverRealExp = serverNow + 30L * 24L * 3600L
+        val renewed = restarted.reverifyOnline()
+        assertTrue(renewed.isVip)
+        assertEquals(serverRealExp, renewed.expiresAtEpochSec)
+        assertEquals(30L * 24L * 3600L, renewed.vipRemainingSec)
+        assertEquals(0L, storage.getRevokedRealExpiresAtEpochSec())
+        assertTrue(restarted.hasBypassProxyRelay())
+    }
+
+    @Test
+    fun onlineExpiredOrLockedVerdict_tombstones_oldTokenCannotResurrectOffline() = runBlocking {
+        // Server says EXPIRED/LOCKED while the stored token and real
+        // expiry still look valid offline: the verdict must stick.
+        for (verdict in listOf("EXPIRED", "LOCKED")) {
+            val kp = generateMockKeyPair()
+            val did = "AABBCCDDEEFF001122334455"
+            val now = 1_800_000_000L
+            val realExp = now + 30L * 24L * 3600L
+            val storage = InMemoryStorage()
+            var mode = "ACTIVE"
+            var activeRealExp = realExp
+            val transport = object : LicenseHttpTransport {
+                override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                    val req = JSONObject(jsonBody)
+                    val resp = if (mode == "ACTIVE") {
+                        val token = signCanonicalToken(
+                            kp, did, 262143, now - 60L,
+                            now + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+                        )
+                        JSONObject().apply {
+                            put("status", "ACTIVE")
+                            put("nonce", req.getString("nonce"))
+                            put("features_mask", 262143)
+                            put("canonical_token", token)
+                            put("server_time", now)
+                            put("expires_at", activeRealExp)
+                            put("rs256_exp", now + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+                            put("recheck_by", now + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+                        }
+                    } else {
+                        JSONObject().apply {
+                            put("status", mode)
+                            put("code", mode)
+                            put("nonce", req.getString("nonce"))
+                            put("message", "verdict $mode")
+                        }
+                    }
+                    return HttpResponse(200, resp.toString(), now)
+                }
+            }
+            val mgr = LicenseManager(
+                context = null,
+                storage = storage,
+                verifier = JvmCanonicalRs256Verifier(kp),
+                apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+                deviceIdProvider = { did },
+                nowEpochSecProvider = { now },
+                elapsedMsProvider = { 10_000L }
+            )
+            mgr.initialize()
+            assertTrue(mgr.activateKey("MOCK-VERDICT-$verdict").isVip)
+
+            mode = verdict
+            val dropped = mgr.reverifyOnline()
+            assertFalse("$verdict verdict must drop VIP", dropped.isVip)
+            assertEquals(
+                if (verdict == "EXPIRED") LicenseStatus.EXPIRED else LicenseStatus.LOCKED,
+                dropped.status
+            )
+            // Offline refresh/tick/gates with the old token: still Free.
+            assertFalse(mgr.refreshOfflineState().isVip)
+            assertFalse(mgr.tickRemaining().isVip)
+            assertFalse(mgr.isVipActiveNow())
+            assertFalse(mgr.hasIntroSkip())
+
+            // EXPIRED needs a newer expiry to reopen; LOCKED reopens
+            // on a fresh server ACTIVE (server-side unlock) -- online only.
+            mode = "ACTIVE"
+            activeRealExp = if (verdict == "EXPIRED") realExp + 86_400L else realExp
+            val reopened = mgr.reverifyOnline()
+            assertTrue("$verdict reopened only by fresh server ACTIVE", reopened.isVip)
+            assertEquals(activeRealExp, reopened.expiresAtEpochSec)
+        }
+    }
+
 }

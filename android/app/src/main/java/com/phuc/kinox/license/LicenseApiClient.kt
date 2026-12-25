@@ -191,14 +191,14 @@ class LicenseApiClient(
 
             // Real entitlement expiry vs token/offline expiry are different
             // values: expires_at is the real key expiry (epoch ms on the
-            // backend), while rs256_exp/token exp is the signed-token /
-            // 3-day offline window. expires_at wins in BOTH directions:
-            // a 30-day key must not display the +3-day token cap, and a
-            // key expiring before the token cap must not be extended to
-            // that cap (post-expiry offline grace is only 5 minutes).
-            // rs256_exp/exp are fallback only when the server sent no
-            // real expiry. Normalize ms->s for every field; the native
-            // gate still decides VIP from the signed token.
+            // backend), while rs256_exp/token exp is only the signed-token
+            // offline window (old tokens: 86400s/1 day). expires_at is the
+            // ONLY source of real expiry -- rs256_exp/exp are NEVER a
+            // fallback, otherwise a key that already expired in reality
+            // keeps showing VIP until the token window ends. A response
+            // without expires_at yields null here and LicenseManager
+            // fails closed to Free pending a proper online sync.
+            // Normalize ms->s for every field.
             fun epochField(field: String): Long? =
                 if (json.has(field)) {
                     json.optLong(field, 0L).takeIf { it > 0L }
@@ -207,7 +207,6 @@ class LicenseApiClient(
                     null
                 }
             val exp = epochField("expires_at") ?: epochField("expiresAt")
-                ?: epochField("rs256_exp") ?: epochField("exp")
             val recheckBy = when {
                 json.has("recheck_by") -> json.optLong("recheck_by", 0L).takeIf { it > 0 }
                 json.has("recheckBy") -> json.optLong("recheckBy", 0L).takeIf { it > 0 }

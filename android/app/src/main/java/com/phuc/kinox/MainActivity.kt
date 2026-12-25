@@ -148,6 +148,8 @@ class MainActivity : AppCompatActivity() {
     private var lastProxyProfileHost = ""
     private var proxyReloadGuardUntil = 0L
     private val handler = Handler(Looper.getMainLooper())
+    private val IMG_EXT_RE = Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""")
+    private val STREAM_JUNK_RE = Regex("(trailer|thumb|poster|/ads?/|ad[-_]|analytics|favicon)")
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var licenseManager: LicenseManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -456,8 +458,9 @@ class MainActivity : AppCompatActivity() {
     /** Tắt blur khi video đang phát/máy yếu để tránh rớt FPS/đen video; overlay giữ nguyên. */
     private fun refreshBlurState() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val videoActive = ::floatingBtn.isInitialized && videoDuration > 0 &&
-            floatingBtn.visibility == View.VISIBLE
+        // videoRectPlaying giữ trạng thái phát kể cả khi pill đã tự ẩn;
+        // trước đây pill ẩn -> blur realtime bật lại giữa video, ăn frame.
+        val videoActive = videoRectPlaying || (videoDuration > 0 && detectedVideos.isNotEmpty())
         // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         val enabled = glassVip && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze
@@ -625,7 +628,8 @@ class MainActivity : AppCompatActivity() {
         webViewClient = client; webChromeClient = chrome
         addJavascriptInterface(Bridge(), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
-        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        // Không setLayerType HARDWARE cho WebView: ép buffer offscreen full màn,
+        // WebView tự tăng tốc phần cứng, layer thừa gây lag/nhiệt.
         // Viewport căn giữa full width: không vệt đen lệch một bên.
         isHorizontalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
@@ -2316,9 +2320,10 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             get:desc.get,set:function(v){report(v,80);return desc.set.call(this,v);}});}
         }catch(e){}
         var ox=XMLHttpRequest.prototype.open;
-        XMLHttpRequest.prototype.open=function(m,u){report(u,String(u).indexOf('.m3u8')>=0?100:40);return ox.apply(this,arguments);};
+        function maybeReport(u){var s=String(u||'');if(s.indexOf('.m3u8')>=0||s.indexOf('.mp4')>=0||s.indexOf('mpegurl')>=0)report(s,90);}
+        XMLHttpRequest.prototype.open=function(m,u){maybeReport(u);return ox.apply(this,arguments);};
         var of=window.fetch;
-        window.fetch=function(u){try{var s=typeof u==='string'?u:u.url;report(s,String(s).indexOf('.m3u8')>=0?100:40);}catch(e){}return of.apply(this,arguments);};
+        window.fetch=function(u){try{maybeReport(typeof u==='string'?u:u.url);}catch(e){}return of.apply(this,arguments);};
         var lastRectKey='',rectRaf=0;
         function reportRect(){
           try{
@@ -2339,14 +2344,15 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           }catch(e){}
         }
         window.__kinoxRect=reportRect;
-        function rectSoon(){if(rectRaf)return;rectRaf=requestAnimationFrame(function(){
-          rectRaf=0;reportRect();});}
+        var lastRectAt=0;
+        function rectSoon(){var n=Date.now();if(rectRaf||n-lastRectAt<150)return;lastRectAt=n;
+          rectRaf=requestAnimationFrame(function(){rectRaf=0;reportRect();});}
         window.addEventListener('scroll',rectSoon,{passive:true,capture:true});
         window.addEventListener('resize',rectSoon,{passive:true});
         ['play','pause','playing','loadedmetadata'].forEach(function(ev){
           document.addEventListener(ev,function(e){
             if(e.target&&e.target.tagName==='VIDEO')setTimeout(reportRect,120);},true);});
-        setInterval(reportRect,900);
+        setInterval(reportRect,2000);
         function scan(force){
           if(!force&&(document.hidden||Date.now()-lastScrollAt<900))return;
           try{
@@ -2373,15 +2379,15 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
               if(window.__kinoxEmptyScans>=2){try{KinoXBridge.noVideoDetected();}catch(e){}}}
             var perf=performance.getEntriesByType('resource');
             if(lastPerfIdx>perf.length)lastPerfIdx=0;
-            for(var pi=lastPerfIdx;pi<perf.length;pi++){
-              report(perf[pi].name,String(perf[pi].name).indexOf('.m3u8')>=0?90:30);}
+            for(var pi=lastPerfIdx;pi<perf.length;pi++){var pn=perf[pi].name;
+              if(pn.indexOf('.m3u8')>=0||pn.indexOf('.mp4')>=0)report(pn,90);}
             lastPerfIdx=perf.length;
           }catch(e){}
         }
         window.__kinoxScan=scan;
         var spaTimer=null;
         function scanSoon(){if(spaTimer)clearTimeout(spaTimer);
-          spaTimer=setTimeout(function(){spaTimer=null;scan(true);setTimeout(function(){scan(true);},1000);},300);}
+          spaTimer=setTimeout(function(){spaTimer=null;scan(true);},400);}
         ['yt-navigate-finish','yt-page-data-updated','popstate','hashchange'].forEach(function(ev){
           window.addEventListener(ev,scanSoon,{passive:true});});
         try{
@@ -2447,7 +2453,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
               }catch(e){}
               return false;
             }
-            document.querySelectorAll('body *').forEach(function(el){
+            // Chỉ ứng viên overlay: con trực tiếp body + selector khóa quảng cáo.
+            // Quét body* + getComputedStyle từng phần tử là thủ phạm lag chính.
+            var cand=new Set(document.querySelectorAll('body>*'));
+            KEYS.forEach(function(k){document.querySelectorAll(
+              '[id*="'+k+'" i],[class*="'+k+'" i]').forEach(function(el){cand.add(el);});});
+            Array.from(cand).slice(0,400).forEach(function(el){
               if(mainVideo&&(el===mainVideo||el.contains(mainVideo)))return;
               if(protectedEl(el))return;
               var cs=getComputedStyle(el);
@@ -2475,7 +2486,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         function cleanupStacked(){
           if(LEVEL<3)return;
           try{
-            document.querySelectorAll('div,section,center,footer').forEach(function(el){
+            Array.from(document.querySelectorAll('section,center,footer,body>div')).slice(0,200).forEach(function(el){
               if(protectedEl(el))return;
               var links=el.querySelectorAll?el.querySelectorAll('a[target="_blank"] img'):[];
               if(links.length>=2){
@@ -2490,9 +2501,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         cleanup();cleanupStacked();
         var timer=null;
         try{
-          new MutationObserver(function(){
-            if(timer)clearTimeout(timer);
-            timer=setTimeout(function(){if(!document.hidden){cleanup();cleanupStacked();}},2500); // body*+getComputedStyle rất nặng, giãn nhịp
+          new MutationObserver(function(muts){
+            if(timer)return; // throttle, không debounce reset liên tục
+            var big=false;
+            for(var i=0;i<muts.length;i++){if(muts[i].addedNodes.length>2){big=true;break;}}
+            if(!big)return;
+            timer=setTimeout(function(){timer=null;if(!document.hidden){cleanup();cleanupStacked();}},5000);
           }).observe(document.documentElement,{childList:true,subtree:true});
         }catch(e){}
         })();"""
@@ -2506,12 +2520,13 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 val lower = url.lowercase()
-                val isStream = (lower.contains(".m3u8") || lower.contains(".mp4") ||
-                    lower.contains("mpegurl") || lower.contains("muxed") || lower.contains("playlist")) &&
-                    !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url, currentPageUrl) &&
-                    !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower) &&
-                    !isAdVideoUrl(url) &&
-                    !Regex("""(trailer|thumb|poster|/ads?/|ad[-_]|analytics|favicon)""").containsMatchIn(lower)
+                // Cổng nhanh: đa số request không phải stream, thoát ngay không regex.
+                val maybeStream = lower.contains(".m3u8") || lower.contains(".mp4") ||
+                    lower.contains("mpegurl") || lower.contains("muxed") || lower.contains("playlist")
+                if (!maybeStream) return super.shouldInterceptRequest(view, request)
+                val isStream = !lower.startsWith("blob:") &&
+                    !IMG_EXT_RE.containsMatchIn(lower) && !isAdVideoUrl(url) &&
+                    !STREAM_JUNK_RE.containsMatchIn(lower)
                 if (isStream) {
                     val headers = HashMap<String, String>()
                     request?.requestHeaders?.let { headers.putAll(it) }

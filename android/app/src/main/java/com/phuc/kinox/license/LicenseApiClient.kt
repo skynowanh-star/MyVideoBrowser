@@ -181,24 +181,36 @@ class LicenseApiClient(
                 return LicenseApiResult.Rejected("MISSING_TOKEN", "Máy chủ không trả về RS256 token.")
             }
 
-            val exp = when {
-                json.has("rs256_exp") -> json.optLong("rs256_exp", 0L).takeIf { it > 0 }
-                json.has("expires_at") -> json.optLong("expires_at", 0L).takeIf { it > 0 }
-                json.has("expiresAt") -> json.optLong("expiresAt", 0L).takeIf { it > 0 }
-                else -> null
-            }
+            // Real entitlement expiry vs token/offline expiry are different
+            // values: expires_at is the real key expiry (epoch ms on the
+            // backend), while rs256_exp/token exp may be capped at the
+            // 3-day offline/recheck window. Taking rs256_exp first (old
+            // code) displayed the offline cap as the real expiry
+            // (30-day key shown as +3 days). Normalize ms->s for every
+            // field and keep the LATEST candidate as the real expiry;
+            // the native gate still decides VIP from the signed token.
+            val exp = listOf("expires_at", "expiresAt", "rs256_exp", "exp")
+                .mapNotNull { field ->
+                    if (json.has(field)) {
+                        json.optLong(field, 0L).takeIf { it > 0L }
+                            ?.let { LicenseConstants.normalizeEpochSec(it) }
+                    } else {
+                        null
+                    }
+                }
+                .maxOrNull()
             val recheckBy = when {
                 json.has("recheck_by") -> json.optLong("recheck_by", 0L).takeIf { it > 0 }
                 json.has("recheckBy") -> json.optLong("recheckBy", 0L).takeIf { it > 0 }
                 else -> null
-            }
-            val serverTime = when {
+            }?.let { LicenseConstants.normalizeEpochSec(it) }
+            val serverTime = (when {
                 json.has("server_time") -> json.optLong("server_time", 0L).takeIf { it > 0 }
                 json.has("serverTime") -> json.optLong("serverTime", 0L).takeIf { it > 0 }
                 json.has("server_now") -> json.optLong("server_now", 0L).takeIf { it > 0 }
                 json.has("now") -> json.optLong("now", 0L).takeIf { it > 0 }
                 else -> null
-            } ?: response.serverTimeEpochSec
+            }?.let { LicenseConstants.normalizeEpochSec(it) }) ?: response.serverTimeEpochSec
             val planDays = json.optInt("plan_days", json.optInt("planDays", 0))
             val resetsLeft = when {
                 json.has("resets_left") -> json.optInt("resets_left")

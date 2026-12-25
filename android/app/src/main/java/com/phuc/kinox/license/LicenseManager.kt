@@ -69,6 +69,10 @@ interface LicenseStorage {
     fun getRecheckByEpochSec(): Long
     fun getHighWaterEpochSec(): Long = 0L
     fun updateHighWaterEpochSec(epochSec: Long) {}
+    /** Real server entitlement expiry (epoch sec), separate from the
+     *  signed token exp which may be capped at the 3-day offline window. */
+    fun getRealExpiresAtEpochSec(): Long = 0L
+    fun saveRealExpiresAtEpochSec(epochSec: Long) {}
     fun saveActivation(
         token: String,
         key: String,
@@ -85,16 +89,34 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
 
     override fun getToken(): String? = prefs.getString(KEY_TOKEN, null)
     override fun getKey(): String? = prefs.getString(KEY_LICENSE, null)
-    override fun getLastVerifiedEpochSec(): Long = prefs.getLong(KEY_LAST_VERIFIED_EPOCH, 0L)
+    // Normalize on read so installs already poisoned with epoch-ms anchors
+    // (server_time stored raw) self-heal instead of staying EXPIRED forever.
+    override fun getLastVerifiedEpochSec(): Long =
+        LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_LAST_VERIFIED_EPOCH, 0L))
     override fun getLastVerifiedWallEpochSec(): Long =
-        prefs.getLong(KEY_LAST_VERIFIED_WALL_EPOCH, getLastVerifiedEpochSec())
+        LicenseConstants.normalizeEpochSec(
+            prefs.getLong(KEY_LAST_VERIFIED_WALL_EPOCH, getLastVerifiedEpochSec())
+        )
     override fun getLastVerifiedElapsedMs(): Long = prefs.getLong(KEY_LAST_VERIFIED_ELAPSED, 0L)
-    override fun getRecheckByEpochSec(): Long = prefs.getLong(KEY_RECHECK_BY_EPOCH, 0L)
-    override fun getHighWaterEpochSec(): Long = prefs.getLong(KEY_HIGH_WATER_EPOCH, 0L)
+    override fun getRecheckByEpochSec(): Long =
+        LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_RECHECK_BY_EPOCH, 0L))
+    override fun getHighWaterEpochSec(): Long =
+        LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_HIGH_WATER_EPOCH, 0L))
+    override fun getRealExpiresAtEpochSec(): Long =
+        LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_REAL_EXPIRES_AT_EPOCH, 0L))
+
+    override fun saveRealExpiresAtEpochSec(epochSec: Long) {
+        if (epochSec > 0L) {
+            prefs.edit()
+                .putLong(KEY_REAL_EXPIRES_AT_EPOCH, LicenseConstants.normalizeEpochSec(epochSec))
+                .apply()
+        }
+    }
 
     override fun updateHighWaterEpochSec(epochSec: Long) {
-        if (epochSec > getHighWaterEpochSec()) {
-            prefs.edit().putLong(KEY_HIGH_WATER_EPOCH, epochSec).apply()
+        val normalized = LicenseConstants.normalizeEpochSec(epochSec)
+        if (normalized > getHighWaterEpochSec()) {
+            prefs.edit().putLong(KEY_HIGH_WATER_EPOCH, normalized).apply()
         }
     }
 
@@ -106,14 +128,15 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         recheckByEpochSec: Long,
         verifiedWallEpochSec: Long
     ) {
-        val nextHighWater = maxOf(getHighWaterEpochSec(), verifiedEpochSec)
+        val verifiedSec = LicenseConstants.normalizeEpochSec(verifiedEpochSec)
+        val nextHighWater = maxOf(getHighWaterEpochSec(), verifiedSec)
         prefs.edit()
             .putString(KEY_TOKEN, token)
             .putString(KEY_LICENSE, key)
-            .putLong(KEY_LAST_VERIFIED_EPOCH, verifiedEpochSec)
-            .putLong(KEY_LAST_VERIFIED_WALL_EPOCH, verifiedWallEpochSec)
+            .putLong(KEY_LAST_VERIFIED_EPOCH, verifiedSec)
+            .putLong(KEY_LAST_VERIFIED_WALL_EPOCH, LicenseConstants.normalizeEpochSec(verifiedWallEpochSec))
             .putLong(KEY_LAST_VERIFIED_ELAPSED, verifiedElapsedMs)
-            .putLong(KEY_RECHECK_BY_EPOCH, recheckByEpochSec)
+            .putLong(KEY_RECHECK_BY_EPOCH, LicenseConstants.normalizeEpochSec(recheckByEpochSec))
             .putLong(KEY_HIGH_WATER_EPOCH, nextHighWater)
             .apply()
     }
@@ -126,6 +149,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
             .remove(KEY_LAST_VERIFIED_WALL_EPOCH)
             .remove(KEY_LAST_VERIFIED_ELAPSED)
             .remove(KEY_RECHECK_BY_EPOCH)
+            .remove(KEY_REAL_EXPIRES_AT_EPOCH)
             .apply()
     }
 
@@ -138,6 +162,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         private const val KEY_LAST_VERIFIED_ELAPSED = "last_verified_elapsed_ms"
         private const val KEY_RECHECK_BY_EPOCH = "recheck_by_epoch_sec"
         private const val KEY_HIGH_WATER_EPOCH = "high_water_epoch_sec"
+        private const val KEY_REAL_EXPIRES_AT_EPOCH = "real_expires_at_epoch_sec"
     }
 }
 
@@ -194,10 +219,10 @@ class LicenseManager(
     fun hasSavedKey(): Boolean = !storage.getKey().isNullOrBlank()
 
     private fun sampleMonotonicClock(): MonotonicClockSample {
-        val anchorServerSec = storage.getLastVerifiedEpochSec()
-        val anchorWallSec = storage.getLastVerifiedWallEpochSec()
+        val anchorServerSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedEpochSec())
+        val anchorWallSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedWallEpochSec())
         val anchorElapsedMs = storage.getLastVerifiedElapsedMs()
-        val highWaterSec = storage.getHighWaterEpochSec()
+        val highWaterSec = LicenseConstants.normalizeEpochSec(storage.getHighWaterEpochSec())
         val nowWallSec = nowEpochSecProvider()
         val nowElapsedMs = elapsedMsProvider()
 
@@ -297,7 +322,10 @@ class LicenseManager(
         }
 
         val clock = sampleMonotonicClock()
-        val recheckBySec = storage.getRecheckByEpochSec()
+        val recheckBySec = clampRecheckBy(
+            LicenseConstants.normalizeEpochSec(storage.getRecheckByEpochSec()),
+            clock.lastVerifiedServerSec
+        )
 
         val res = verifier.verifyRs256Token(
             jwtToken = token,
@@ -309,7 +337,11 @@ class LicenseManager(
             recheckByEpochSec = recheckBySec
         )
 
-        return applyVerifyResult(res, deviceId, savedKey, recheckBySec, clock.lastVerifiedServerSec)
+        return applyVerifyResult(
+            res, deviceId, savedKey, recheckBySec, clock.lastVerifiedServerSec,
+            realExpiresAtEpochSec = LicenseConstants.normalizeEpochSec(storage.getRealExpiresAtEpochSec()),
+            nowEpochSec = clock.nowEpochSec
+        )
     }
 
     /**
@@ -327,16 +359,22 @@ class LicenseManager(
         val clock = sampleMonotonicClock()
         val live = verifier.evaluateLiveStatus(clock.nowEpochSec, clock.elapsedMsSinceVerify)
         if (live.isVipActive) {
+            // vipRemainingSec is the REAL entitlement remaining (from the
+            // server expiry in state), not the native token remaining
+            // which stops at the 3-day offline cap. Offline remaining
+            // stays the separate native value.
+            val realRemainingSec = (cur.expiresAtEpochSec - clock.nowEpochSec).coerceAtLeast(0L)
+            val displayVipRemainingSec = maxOf(live.vipRemainingSec, realRemainingSec)
             return updateState(
                 cur.copy(
                     tier = LicenseTier.VIP,
                     status = LicenseStatus.ACTIVE,
                     effectiveMask = live.effectiveMask,
-                    vipRemainingSec = live.vipRemainingSec,
+                    vipRemainingSec = displayVipRemainingSec,
                     offlineRemainingSec = live.offlineRemainingSec,
                     serverTimeAnchorSec = clock.lastVerifiedServerSec,
                     signatureTrusted = true,
-                    statusMessage = "VIP KinoX còn ${formatVipRemaining(live.vipRemainingSec)}"
+                    statusMessage = "VIP KinoX còn ${formatVipRemaining(displayVipRemainingSec)}"
                 )
             )
         }
@@ -455,6 +493,15 @@ class LicenseManager(
     fun hasFullAdBlock(): Boolean = hasFeature(LicenseConstants.BIT_FULL_ADBLOCK)
     fun hasIntroSkip(): Boolean = hasFeature(LicenseConstants.BIT_INTRO_SKIP)
 
+    /** Offline recheck deadline: (anchor, anchor + 3d]; anything else
+     *  (missing, already passed, or the real expiry sent by mistake)
+     *  falls back to anchor + 3-day offline ceiling. */
+    private fun clampRecheckBy(recheckBySec: Long, anchorServerSec: Long): Long {
+        if (anchorServerSec <= 0L) return recheckBySec.coerceAtLeast(0L)
+        val ceiling = anchorServerSec + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+        return if (recheckBySec in (anchorServerSec + 1)..ceiling) recheckBySec else ceiling
+    }
+
     private fun handleApiResult(
         apiResult: LicenseApiResult,
         key: String,
@@ -463,10 +510,15 @@ class LicenseManager(
         return when (apiResult) {
             is LicenseApiResult.Success -> {
                 val nowWallSec = nowEpochSecProvider()
-                val anchorServerSec = apiResult.serverTimeEpochSec ?: nowWallSec
+                val anchorServerSec = apiResult.serverTimeEpochSec
+                    ?.let { LicenseConstants.normalizeEpochSec(it) } ?: nowWallSec
                 val nowElapsedMs = elapsedMsProvider()
-                val recheckBy = apiResult.recheckByEpochSec
-                    ?: (anchorServerSec + LicenseConstants.OFFLINE_GRACE_MAX_SEC)
+                // Recheck/offline deadline is its own value, clamped to the
+                // 3-day ceiling; it is never the real key expiry.
+                val recheckBy = clampRecheckBy(
+                    apiResult.recheckByEpochSec?.let { LicenseConstants.normalizeEpochSec(it) } ?: 0L,
+                    anchorServerSec
+                )
                 val verifyRes = verifier.verifyRs256Token(
                     jwtToken = apiResult.rs256Token,
                     deviceId = deviceId,
@@ -476,7 +528,23 @@ class LicenseManager(
                     elapsedMsSinceVerify = 0L,
                     recheckByEpochSec = recheckBy
                 )
-                if (verifyRes.status == LicenseConstants.NATIVE_STATUS_ACTIVE) {
+                // Real expiry from the server (expires_at), falling back to
+                // the signed token exp only when the server sent nothing later.
+                val realExpiresAtSec = maxOf(
+                    apiResult.expiresAtEpochSec?.let { LicenseConstants.normalizeEpochSec(it) } ?: 0L,
+                    LicenseConstants.normalizeEpochSec(verifyRes.expiryEpochSec)
+                )
+                val stillEntitled = realExpiresAtSec > anchorServerSec &&
+                    (verifyRes.rawMask and LicenseConstants.KINOX_MASK) != 0 &&
+                    verifyRes.status in setOf(
+                        LicenseConstants.NATIVE_STATUS_EXPIRED,
+                        LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                    )
+                if (verifyRes.status == LicenseConstants.NATIVE_STATUS_ACTIVE || stillEntitled) {
+                    // Save even when the (offline-capped) token already
+                    // lapsed but the real key is still valid, so background
+                    // online reverify can restore VIP instead of dropping
+                    // the user to Free with no saved key.
                     storage.saveActivation(
                         token = apiResult.rs256Token,
                         key = key,
@@ -485,9 +553,14 @@ class LicenseManager(
                         recheckByEpochSec = recheckBy,
                         verifiedWallEpochSec = nowWallSec
                     )
+                    storage.saveRealExpiresAtEpochSec(realExpiresAtSec)
                 }
                 // If WRONG_APP or invalid signature, never save key/token
-                applyVerifyResult(verifyRes, deviceId, key, recheckBy, anchorServerSec)
+                applyVerifyResult(
+                    verifyRes, deviceId, key, recheckBy, anchorServerSec,
+                    realExpiresAtEpochSec = realExpiresAtSec,
+                    nowEpochSec = anchorServerSec
+                )
             }
             is LicenseApiResult.WrongApp -> {
                 updateState(
@@ -538,56 +611,95 @@ class LicenseManager(
         deviceId: String,
         key: String,
         recheckBySec: Long,
-        serverAnchorSec: Long
+        serverAnchorSec: Long,
+        realExpiresAtEpochSec: Long = 0L,
+        nowEpochSec: Long = serverAnchorSec
     ): LicenseUiState {
         val masked = maskKey(key)
+        // Displayed expiry/remaining always come from the real server
+        // expiry; the signed token exp may stop at the 3-day offline cap
+        // and must not be shown as the key expiry. Native status still
+        // alone decides whether VIP features are unlocked.
+        val displayExpiresAtSec = maxOf(
+            LicenseConstants.normalizeEpochSec(realExpiresAtEpochSec),
+            LicenseConstants.normalizeEpochSec(res.expiryEpochSec)
+        )
+        val realRemainingSec = (displayExpiresAtSec - nowEpochSec).coerceAtLeast(0L)
+        val stillEntitled = displayExpiresAtSec > nowEpochSec
         val next = when (res.status) {
             LicenseConstants.NATIVE_STATUS_ACTIVE -> LicenseUiState(
                 tier = LicenseTier.VIP,
                 status = LicenseStatus.ACTIVE,
                 effectiveMask = res.effectiveMask,
                 rawMask = res.rawMask,
-                expiresAtEpochSec = res.expiryEpochSec,
+                expiresAtEpochSec = displayExpiresAtSec,
                 recheckByEpochSec = recheckBySec,
                 serverTimeAnchorSec = serverAnchorSec,
-                vipRemainingSec = res.vipRemainingSec,
+                vipRemainingSec = maxOf(res.vipRemainingSec, realRemainingSec),
                 offlineRemainingSec = res.offlineRemainingSec,
                 deviceId = deviceId,
                 maskedKey = masked,
                 isBusy = false,
-                statusMessage = "VIP KinoX còn ${formatVipRemaining(res.vipRemainingSec)}",
+                statusMessage = "VIP KinoX còn ${formatVipRemaining(maxOf(res.vipRemainingSec, realRemainingSec))}",
                 signatureTrusted = true
             )
-            LicenseConstants.NATIVE_STATUS_EXPIRED -> LicenseUiState(
-                tier = LicenseTier.FREE,
-                status = LicenseStatus.EXPIRED,
-                effectiveMask = 0,
-                rawMask = res.rawMask,
-                expiresAtEpochSec = res.expiryEpochSec,
-                recheckByEpochSec = recheckBySec,
-                serverTimeAnchorSec = serverAnchorSec,
-                vipRemainingSec = 0L,
-                offlineRemainingSec = 0L,
-                deviceId = deviceId,
-                maskedKey = masked,
-                isBusy = false,
-                statusMessage = "Key VIP đã hết hạn — đã chuyển về bản Free.",
-                signatureTrusted = true
-            )
+            LicenseConstants.NATIVE_STATUS_EXPIRED -> if (stillEntitled) {
+                // Signed token hit its offline-capped exp but the real key
+                // expiry is still in the future: this is the 3-day offline
+                // ceiling, NOT key expiry. Keep real remaining on display;
+                // features stay gated by native until online reverify.
+                LicenseUiState(
+                    tier = LicenseTier.FREE,
+                    status = LicenseStatus.OFFLINE_GRACE_EXCEEDED,
+                    effectiveMask = 0,
+                    rawMask = res.rawMask,
+                    expiresAtEpochSec = displayExpiresAtSec,
+                    recheckByEpochSec = recheckBySec,
+                    serverTimeAnchorSec = serverAnchorSec,
+                    vipRemainingSec = realRemainingSec,
+                    offlineRemainingSec = 0L,
+                    deviceId = deviceId,
+                    maskedKey = masked,
+                    isBusy = false,
+                    statusMessage = "VIP còn ${formatVipRemaining(realRemainingSec)} — quá trần offline 3 ngày, kết nối mạng để đồng bộ khôi phục VIP (chưa hết hạn thật).",
+                    signatureTrusted = true
+                )
+            } else {
+                LicenseUiState(
+                    tier = LicenseTier.FREE,
+                    status = LicenseStatus.EXPIRED,
+                    effectiveMask = 0,
+                    rawMask = res.rawMask,
+                    expiresAtEpochSec = displayExpiresAtSec,
+                    recheckByEpochSec = recheckBySec,
+                    serverTimeAnchorSec = serverAnchorSec,
+                    vipRemainingSec = 0L,
+                    offlineRemainingSec = 0L,
+                    deviceId = deviceId,
+                    maskedKey = masked,
+                    isBusy = false,
+                    statusMessage = "Key VIP đã hết hạn — đã chuyển về bản Free.",
+                    signatureTrusted = true
+                )
+            }
             LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED -> LicenseUiState(
                 tier = LicenseTier.FREE,
                 status = LicenseStatus.OFFLINE_GRACE_EXCEEDED,
                 effectiveMask = 0,
                 rawMask = res.rawMask,
-                expiresAtEpochSec = res.expiryEpochSec,
+                expiresAtEpochSec = displayExpiresAtSec,
                 recheckByEpochSec = recheckBySec,
                 serverTimeAnchorSec = serverAnchorSec,
-                vipRemainingSec = 0L,
+                vipRemainingSec = realRemainingSec,
                 offlineRemainingSec = 0L,
                 deviceId = deviceId,
                 maskedKey = masked,
                 isBusy = false,
-                statusMessage = "Quá trần offline 3 ngày hoặc lệch giờ — đã hạ về Free. Có mạng sẽ tự khôi phục VIP.",
+                statusMessage = if (stillEntitled) {
+                    "VIP còn ${formatVipRemaining(realRemainingSec)} — quá trần offline 3 ngày hoặc lệch giờ, kết nối mạng để đồng bộ khôi phục VIP (chưa hết hạn thật)."
+                } else {
+                    "Quá trần offline 3 ngày hoặc lệch giờ — đã hạ về Free. Có mạng sẽ tự khôi phục VIP."
+                },
                 signatureTrusted = true
             )
             LicenseConstants.NATIVE_STATUS_WRONG_APP -> LicenseUiState(

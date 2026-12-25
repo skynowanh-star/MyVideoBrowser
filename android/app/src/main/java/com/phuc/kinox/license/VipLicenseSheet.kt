@@ -196,10 +196,13 @@ object VipLicenseSheet {
 
         fun renderState(st: LicenseUiState) {
             val isVip = st.isVip && manager.isVipActiveNow()
-            badgeView.text = if (isVip) {
-                "VIP KINOX • CÒN ${LicenseManager.formatVipRemaining(st.vipRemainingSec)}"
-            } else {
-                "BẢN FREE"
+            badgeView.text = when {
+                isVip -> "VIP KINOX • CÒN ${LicenseManager.formatVipRemaining(st.vipRemainingSec)}"
+                // Real key still valid, only the 3-day offline ceiling hit:
+                // do not label this as expired/Free-with-no-key.
+                st.status == LicenseStatus.OFFLINE_GRACE_EXCEEDED && st.vipRemainingSec > 0L ->
+                    "VIP • CẦN ĐỒNG BỘ ONLINE"
+                else -> "BẢN FREE"
             }
             badgeView.setTextColor(if (isVip) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"))
             badgeView.background = pillBg(
@@ -212,7 +215,9 @@ object VipLicenseSheet {
             if (st.expiresAtEpochSec > 0L) {
                 val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
                 val expText = fmt.format(Date(st.expiresAtEpochSec * 1000L))
-                val remText = if (isVip) {
+                // Real remaining (from server expiry) is shown separately
+                // from offline remaining, even while offline-grace exceeded.
+                val remText = if (st.vipRemainingSec > 0L) {
                     "VIP còn: ${LicenseManager.formatVipRemaining(st.vipRemainingSec)} • Offline còn: ${LicenseManager.formatOfflineRemaining(st.offlineRemainingSec)}\n"
                 } else {
                     ""

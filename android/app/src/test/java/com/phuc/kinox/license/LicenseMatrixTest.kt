@@ -32,6 +32,7 @@ class LicenseMatrixTest {
         private var lastElapsedMs: Long = 0L
         private var recheckBySec: Long = 0L
         private var highWaterSec: Long = 0L
+        private var realExpiresAtSec: Long = 0L
 
         override fun getToken(): String? = storedToken
         override fun getKey(): String? = storedKey
@@ -40,6 +41,8 @@ class LicenseMatrixTest {
         override fun getLastVerifiedElapsedMs(): Long = lastElapsedMs
         override fun getRecheckByEpochSec(): Long = recheckBySec
         override fun getHighWaterEpochSec(): Long = highWaterSec
+        override fun getRealExpiresAtEpochSec(): Long = realExpiresAtSec
+        override fun saveRealExpiresAtEpochSec(epochSec: Long) { realExpiresAtSec = epochSec }
 
         override fun updateHighWaterEpochSec(epochSec: Long) {
             if (epochSec > highWaterSec) highWaterSec = epochSec
@@ -69,6 +72,7 @@ class LicenseMatrixTest {
             lastVerifiedWallSec = 0L
             lastElapsedMs = 0L
             recheckBySec = 0L
+            realExpiresAtSec = 0L
         }
     }
 
@@ -764,6 +768,67 @@ class LicenseMatrixTest {
         assertTrue(mgr.hasGlassTransparency())
         assertTrue(mgr.hasFullAdBlock())
         assertTrue(mgr.hasIntroSkip())
+    }
+
+    @Test
+    fun serverMsFieldsAndOfflineCappedTokenExp_displayRealExpiryNotThreeDayCap() = runBlocking {
+        // Regression: 30-day combo key showed expiry +3 days and EXPIRED.
+        // Backend sends expires_at/server_time/recheck_by in epoch ms and
+        // the signed token exp/rs256_exp capped at the 3-day offline window.
+        val kp = generateMockKeyPair()
+        val did = "AABBCCDDEEFF001122334455"
+        var now = 1_800_000_000L
+        var elapsed = 10_000L
+        val realExp = now + 30L * 24L * 3600L
+        val tokenExp = now + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+        val storage = InMemoryStorage()
+        val verifier = JvmCanonicalRs256Verifier(kp)
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, 262143, now - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", now * 1000L)
+                    put("expires_at", realExp * 1000L)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp * 1000L)
+                }
+                return HttpResponse(200, resp.toString(), now)
+            }
+        }
+        val mgr = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = verifier,
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { now },
+            elapsedMsProvider = { elapsed }
+        )
+        mgr.initialize()
+        val activated = mgr.activateKey("MOCK-COMBO-30D")
+        assertTrue("ms server_time must not read as expired", activated.isVip)
+        assertEquals("displayed expiry is the real 30-day expiry", realExp, activated.expiresAtEpochSec)
+        assertEquals(30L * 24L * 3600L, activated.vipRemainingSec)
+        assertEquals(
+            "offline remaining stays the separate 3-day ceiling",
+            LicenseConstants.OFFLINE_GRACE_MAX_SEC, activated.offlineRemainingSec
+        )
+
+        // Past the offline cap/token exp, still 27 days of real validity:
+        // must report offline-grace, never key EXPIRED, and keep real expiry.
+        now += LicenseConstants.OFFLINE_GRACE_MAX_SEC + 10L
+        elapsed += (LicenseConstants.OFFLINE_GRACE_MAX_SEC + 10L) * 1000L
+        val offline = mgr.refreshOfflineState()
+        assertFalse(offline.isVip)
+        assertEquals(LicenseStatus.OFFLINE_GRACE_EXCEEDED, offline.status)
+        assertEquals(realExp, offline.expiresAtEpochSec)
+        assertEquals(27L * 24L * 3600L - 10L, offline.vipRemainingSec)
+        assertEquals(0L, offline.offlineRemainingSec)
     }
 
     @Test

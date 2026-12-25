@@ -26,6 +26,17 @@ object LicenseConstants {
     const val CLOCK_ROLLBACK_TOLERANCE_SEC = 300L      // 5 minutes
     const val VIP_TICKER_INTERVAL_MS = 60_000L         // 60 seconds
 
+    /**
+     * Backend mixes units: expires_at/server_time/recheck_by may be epoch
+     * MILLIseconds (Date.getTime()) while rs256_exp/token exp are epoch
+     * SECONDS. Anything above 1e10 cannot be epoch seconds for this app
+     * (1e10 s = year 2286; epoch ms today is ~1.76e12), so treat it as ms.
+     * Every server/storage epoch must pass through here before comparing
+     * with token exp — otherwise now(ms) >> exp(s) reads as EXPIRED.
+     */
+    fun normalizeEpochSec(value: Long): Long =
+        if (value > 10_000_000_000L) value / 1000L else value
+
     // Free-tier basic defaults
     const val FREE_GLASS_TRANSPARENCY = 68
     const val FREE_INTRO_SKIP_SECONDS = 60

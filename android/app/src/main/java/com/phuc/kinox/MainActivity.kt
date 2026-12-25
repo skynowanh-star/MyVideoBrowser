@@ -95,6 +95,10 @@ class MainActivity : AppCompatActivity() {
     private var floatingHideRunnable: Runnable? = null
     private var floatingCollapseRunnable: Runnable? = null
     private var floatingCompact = false
+    // Rect video (CSS px) từ JS: pill bám góc phải dưới TRONG khung video như Cốc Cốc.
+    private var videoRect: FloatArray? = null // l,t,r,b,innerW,innerH
+    private var videoRectPlaying = false
+    private var videoRectAt = 0L
     private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
     private var homeHeaderGroup: LinearLayout? = null
@@ -1121,6 +1125,7 @@ class MainActivity : AppCompatActivity() {
      *  không che video, chạm icon mở thẳng Trình phát. */
     private fun expandFloatingBtn() {
         if (!::floatingBtn.isInitialized) return
+        if (!positionFloatingInVideo()) { requestVideoRect(); return }
         floatingCompact = false
         floatingBtn.animate().cancel()
         floatingBtn.text = "Trình phát"; floatingBtn.textSize = 12f
@@ -1132,9 +1137,36 @@ class MainActivity : AppCompatActivity() {
         (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
             width = FrameLayout.LayoutParams.WRAP_CONTENT; height = dp(32) }
         floatingBtn.visibility = View.VISIBLE; floatingBtn.requestLayout()
+        floatingBtn.post { positionFloatingInVideo() }
         floatingCollapseRunnable?.let { handler.removeCallbacks(it) }
         val r = Runnable { collapseFloatingBtn() }
         floatingCollapseRunnable = r; handler.postDelayed(r, 3500)
+    }
+    private fun requestVideoRect() {
+        runCatching { webView.evaluateJavascript(
+            "if(window.__kinoxRect)window.__kinoxRect();", null) }
+    }
+    /** Đặt pill góc phải dưới trong rect video; false = video ngoài màn/chưa có rect -> ẩn. */
+    private fun positionFloatingInVideo(): Boolean {
+        val r = videoRect ?: return false
+        if (System.currentTimeMillis() - videoRectAt > 6000) return false
+        if (!::webView.isInitialized || webView.width == 0 || r[4] <= 0f) return false
+        val scale = webView.width / r[4]
+        val vl = r[0] * scale; val vt = r[1] * scale + webView.paddingTop
+        val vr = r[2] * scale; val vb = r[3] * scale + webView.paddingTop
+        // Video phải còn thấy đủ trong viewport (trên thanh đáy).
+        if (vb < dp(80) || vt > root.height - dp(140) || vr < dp(60) || vl > root.width - dp(60)) {
+            floatingBtn.visibility = View.GONE; return false
+        }
+        val bw = if (floatingBtn.width > 0) floatingBtn.width else dp(112)
+        val bh = dp(32)
+        val x = (vr - bw - dp(10)).coerceIn(vl + dp(6), maxOf(vl + dp(6), vr - bw - dp(6)))
+        val y = (vb - bh - dp(10)).coerceIn(vt + dp(6), maxOf(vt + dp(6), vb - bh - dp(6)))
+        (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
+            gravity = Gravity.TOP or Gravity.START; leftMargin = x.toInt(); topMargin = y.toInt()
+            rightMargin = 0; bottomMargin = 0 }
+        floatingBtn.requestLayout()
+        return true
     }
     private fun collapseFloatingBtn() {
         if (!::floatingBtn.isInitialized || floatingBtn.visibility != View.VISIBLE) return
@@ -1177,8 +1209,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE; setOnClickListener { openPlayer() }
             setOnLongClickListener { showVideoPicker(); true }
         }
-        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(32), Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(12); bottomMargin = dp(132) })
+        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(32), Gravity.TOP or Gravity.START))
         floatingBtn.elevation = 0f; floatingBtn.maxWidth = dp(180)
     }
     private fun buildTheaterOverlay() {
@@ -1338,11 +1369,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         home.setPadding(0, topPad, 0, botPad)
-        if (::floatingBtn.isInitialized)
-            (floatingBtn.layoutParams as FrameLayout.LayoutParams).apply {
-                gravity = Gravity.BOTTOM or Gravity.END
-                rightMargin = dp(12) + cutoutInset
-                topMargin = 0; bottomMargin = navSafe + if (bottom) dp(132) else dp(78) }
+        if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE)
+            positionFloatingInVideo()
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -2133,6 +2161,26 @@ class MainActivity : AppCompatActivity() {
                 if (changed) maybeAutoPlay()
             }
         }
+        @JavascriptInterface fun videoRect(l: Double, t: Double, r: Double, b: Double,
+                                           iw: Double, ih: Double, playing: Boolean) {
+            runOnUiThread {
+                if (r - l < 120 || b - t < 68) { // quá nhỏ: không phải video chính
+                    videoRect = null; floatingBtn.visibility = View.GONE; return@runOnUiThread }
+                videoRect = floatArrayOf(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(),
+                    iw.toFloat(), ih.toFloat())
+                videoRectPlaying = playing; videoRectAt = System.currentTimeMillis()
+                if (home.visibility != View.VISIBLE && !theater && customView == null &&
+                    !isYouTubeNonWatchPage()) {
+                    if (floatingBtn.visibility == View.VISIBLE) {
+                        if (!positionFloatingInVideo()) floatingBtn.visibility = View.GONE
+                    } else if (playing) showFloatingBtn()
+                }
+            }
+        }
+        @JavascriptInterface fun videoRectGone() {
+            runOnUiThread { videoRect = null
+                if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE }
+        }
         @JavascriptInterface fun pageScrolled(dy: Int, y: Int) {
             runOnUiThread { onPageScroll((dy * resources.displayMetrics.density).toInt(),
                 (y * resources.displayMetrics.density).toInt()) }
@@ -2271,6 +2319,34 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         XMLHttpRequest.prototype.open=function(m,u){report(u,String(u).indexOf('.m3u8')>=0?100:40);return ox.apply(this,arguments);};
         var of=window.fetch;
         window.fetch=function(u){try{var s=typeof u==='string'?u:u.url;report(s,String(s).indexOf('.m3u8')>=0?100:40);}catch(e){}return of.apply(this,arguments);};
+        var lastRectKey='',rectRaf=0;
+        function reportRect(){
+          try{
+            var all=Array.from(document.querySelectorAll('video'));
+            var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
+            var best=null,bs=-1e9;
+            valid.forEach(function(v){var r=v.getBoundingClientRect();
+              var sc=scoreVideo(v)+Math.min(r.width*r.height/10000,120);
+              if(sc>bs){bs=sc;best=v;}});
+            if(!best||!ytWatchPage()){if(lastRectKey!=='gone'){lastRectKey='gone';
+              try{KinoXBridge.videoRectGone();}catch(e){}}return;}
+            var r=best.getBoundingClientRect();
+            var key=[Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),
+              best.paused?0:1].join(',');
+            if(key===lastRectKey)return;lastRectKey=key;
+            KinoXBridge.videoRect(r.left,r.top,r.right,r.bottom,
+              window.innerWidth,window.innerHeight,!best.paused&&best.currentTime>0);
+          }catch(e){}
+        }
+        window.__kinoxRect=reportRect;
+        function rectSoon(){if(rectRaf)return;rectRaf=requestAnimationFrame(function(){
+          rectRaf=0;reportRect();});}
+        window.addEventListener('scroll',rectSoon,{passive:true,capture:true});
+        window.addEventListener('resize',rectSoon,{passive:true});
+        ['play','pause','playing','loadedmetadata'].forEach(function(ev){
+          document.addEventListener(ev,function(e){
+            if(e.target&&e.target.tagName==='VIDEO')setTimeout(reportRect,120);},true);});
+        setInterval(reportRect,900);
         function scan(force){
           if(!force&&(document.hidden||Date.now()-lastScrollAt<900))return;
           try{
@@ -2286,6 +2362,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
               }
             });
             if(cands.length)KinoXBridge.videoCandidates(JSON.stringify(cands));
+            reportRect();
             var best=null,bs=-1e9;
             valid.forEach(function(v){var sc=scoreVideo(v);if(sc>bs){bs=sc;best=v;}});
             if(best&&ytWatchPage()){window.__activeVideo=best;window.__kinoxBestVideo=best;window.__kinoxEmptyScans=0;

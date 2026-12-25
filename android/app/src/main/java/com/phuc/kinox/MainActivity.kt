@@ -355,7 +355,7 @@ class MainActivity : AppCompatActivity() {
             Color.argb((40f - t * 34f).toInt().coerceIn(6, 40), 18, 24, 38)
         else Color.argb((52f - t * 42f).toInt().coerceIn(10, 52), 255, 255, 255)
     }
-    private fun blurRadiusFor(): Float = 6f + effectiveGlassTransparency() / 100f * 12f
+    private fun blurRadiusFor(): Float = 4f + effectiveGlassTransparency() / 100f * 8f // cap thấp: blur realtime là tốn GPU nhất
     /** Áp slider kính ngay cho thanh URL + thanh tab đáy (BlurView + viền khúc xạ). */
     private fun applyGlassTransparency() {
         val t = effectiveGlassTransparency() / 100f
@@ -1122,28 +1122,28 @@ class MainActivity : AppCompatActivity() {
         if (!::floatingBtn.isInitialized) return
         floatingCompact = false
         floatingBtn.animate().cancel()
-        floatingBtn.text = "Trình phát"; floatingBtn.textSize = 13f
-        floatingBtn.setPadding(dp(12), 0, dp(12), 0)
+        floatingBtn.text = "Trình phát"; floatingBtn.textSize = 12f
+        floatingBtn.setPadding(dp(9), 0, dp(9), 0)
         floatingBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
         floatingBtn.compoundDrawablePadding = dp(5)
         floatingBtn.alpha = 0.92f; floatingBtn.scaleX = 1f; floatingBtn.scaleY = 1f
         (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
-            width = FrameLayout.LayoutParams.WRAP_CONTENT; height = dp(40) }
+            width = FrameLayout.LayoutParams.WRAP_CONTENT; height = dp(32) }
         floatingBtn.visibility = View.VISIBLE; floatingBtn.requestLayout()
         floatingCollapseRunnable?.let { handler.removeCallbacks(it) }
         val r = Runnable { collapseFloatingBtn() }
-        floatingCollapseRunnable = r; handler.postDelayed(r, 3500)
+        floatingCollapseRunnable = r; handler.postDelayed(r, 2500)
     }
     private fun collapseFloatingBtn() {
         if (!::floatingBtn.isInitialized || floatingBtn.visibility != View.VISIBLE) return
         floatingCompact = true
-        floatingBtn.text = "\u25B6"; floatingBtn.textSize = 15f
+        floatingBtn.text = "\u25B6"; floatingBtn.textSize = 12f
         floatingBtn.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0)
         floatingBtn.setPadding(0, 0, 0, 0)
         (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
-            width = dp(40); height = dp(40) }
+            width = dp(28); height = dp(32) }
         floatingBtn.requestLayout()
-        floatingBtn.animate().alpha(0.55f).setDuration(250).start()
+        floatingBtn.animate().alpha(0.35f).setDuration(250).start()
     }
     private fun hideFloatingBtnGrace() {
         if (!::floatingBtn.isInitialized) return
@@ -1159,20 +1159,20 @@ class MainActivity : AppCompatActivity() {
     }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
-            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 13f; alpha = 0.92f
+            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 12f; alpha = 0.92f
             isAllCaps = false; isSingleLine = true; includeFontPadding = false
             minWidth = 0; minimumWidth = 0
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(9), 0, dp(9), 0)
             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
             compoundDrawablePadding = dp(5)
-            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
+            background = GradientDrawable().apply { cornerRadius = dp(16).toFloat()
                 setColor(Color.argb(140, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
             visibility = View.GONE; setOnClickListener { openPlayer() }
             setOnLongClickListener { showVideoPicker(); true }
         }
-        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(40), Gravity.TOP or Gravity.END).apply {
-            rightMargin = dp(12); topMargin = dp(118) })
-        floatingBtn.elevation = dp(8).toFloat(); floatingBtn.maxWidth = dp(180)
+        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(32), Gravity.TOP or Gravity.END).apply {
+            rightMargin = dp(4); topMargin = dp(104) })
+        floatingBtn.elevation = 0f; floatingBtn.maxWidth = dp(180)
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
@@ -2178,7 +2178,7 @@ class MainActivity : AppCompatActivity() {
     /** Quét nền delta: LIGHT/OFF 5000ms, Vừa/Mạnh 4000ms (luôn >=2500ms). */
     private fun scanIntervalJs(): String {
         val lv = AdBlockManager.levelFor(currentPageUrl)
-        val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 6000 else 5000 // v1.2.9 máy yếu: quét thưa hơn
+        val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 8000 else 7000 // v1.2.9 máy yếu: quét thưa hơn
         return "window.__kinoxScanMs=$ms;"
     }
     // v1.2.6: bắt cuộn trong trang (SPA như Google cuộn nội bộ, WebView scrollY=0)

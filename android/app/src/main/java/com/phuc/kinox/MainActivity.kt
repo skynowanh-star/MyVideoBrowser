@@ -341,12 +341,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    /** Dimensity/Mali kén RenderEffect blur realtime: giữ kính scrim tĩnh + viền,
+     *  đẹp gần như cũ nhưng không ăn frame GPU. */
+    private val isMaliDimensity: Boolean by lazy {
+        val soc = (if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "") +
+            Build.HARDWARE + Build.BOARD + Build.MANUFACTURER
+        val v = soc.lowercase()
+        v.contains("dimensity") || v.contains("mediatek") || v.contains("mt6") ||
+            v.contains("mt8") || v.contains("mt9") || v.contains("mali")
+    }
     /** Kính lỏng xuyên thấu theo mẫu: nền trong suốt + sheen chéo + viền
      *  gradient 1.2dp/viền mảnh 0.5dp + bóng (GlassBackdropView).
      *  Không RenderEffect blur tự thân (cắt/mờ mép pill, không blur được nền sau). */
     private fun glassBackdrop(radiusDp: Int): GlassBackdropView = GlassBackdropView(this, Theme.dark(this)).apply {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice ||
+        fastScrim = isMaliDimensity || Build.VERSION.SDK_INT < 31 || am.isLowRamDevice ||
             !(::licenseManager.isInitialized && licenseManager.hasGlassTransparency())
         transparency = effectiveGlassTransparency() / 100f
         agslEnabled = false // AGSL mỗi lần vẽ kính, lợi ích hình ảnh nhỏ, tắt cho mượt
@@ -376,7 +385,7 @@ class MainActivity : AppCompatActivity() {
         val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         glassBackdrops.forEach {
             it.agslEnabled = false
-            it.fastScrim = !glassVip || Build.VERSION.SDK_INT < 31 || am2.isLowRamDevice
+            it.fastScrim = isMaliDimensity || !glassVip || Build.VERSION.SDK_INT < 31 || am2.isLowRamDevice
         }
         blurEnabledState = null; refreshBlurState()
     }
@@ -463,7 +472,7 @@ class MainActivity : AppCompatActivity() {
         val videoActive = videoRectPlaying || (videoDuration > 0 && detectedVideos.isNotEmpty())
         // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
-        val enabled = glassVip && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze
+        val enabled = glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze
         if (blurEnabledState == enabled) return
         blurEnabledState = enabled
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->

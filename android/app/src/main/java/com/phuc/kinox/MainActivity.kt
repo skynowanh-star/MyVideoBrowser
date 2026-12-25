@@ -343,7 +343,7 @@ class MainActivity : AppCompatActivity() {
         fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice ||
             !(::licenseManager.isInitialized && licenseManager.hasGlassTransparency())
         transparency = effectiveGlassTransparency() / 100f
-        agslEnabled = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
+        agslEnabled = false // AGSL mỗi lần vẽ kính, lợi ích hình ảnh nhỏ, tắt cho mượt
         glassBackdrops.add(this)
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
@@ -369,7 +369,7 @@ class MainActivity : AppCompatActivity() {
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         glassBackdrops.forEach {
-            it.agslEnabled = glassVip
+            it.agslEnabled = false
             it.fastScrim = !glassVip || Build.VERSION.SDK_INT < 31 || am2.isLowRamDevice
         }
         blurEnabledState = null; refreshBlurState()
@@ -2408,7 +2408,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         try{
           new MutationObserver(function(){
             if(timer)clearTimeout(timer);
-            timer=setTimeout(function(){if(!document.hidden){cleanup();cleanupStacked();}},700);
+            timer=setTimeout(function(){if(!document.hidden){cleanup();cleanupStacked();}},2500); // body*+getComputedStyle rất nặng, giãn nhịp
           }).observe(document.documentElement,{childList:true,subtree:true});
         }catch(e){}
         })();"""

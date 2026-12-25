@@ -32,6 +32,7 @@ class LicenseMatrixTest {
         private var lastElapsedMs: Long = 0L
         private var recheckBySec: Long = 0L
         private var highWaterSec: Long = 0L
+        private var highWaterElapsedMs: Long = 0L
         private var realExpiresAtSec: Long = 0L
 
         override fun getToken(): String? = storedToken
@@ -41,11 +42,15 @@ class LicenseMatrixTest {
         override fun getLastVerifiedElapsedMs(): Long = lastElapsedMs
         override fun getRecheckByEpochSec(): Long = recheckBySec
         override fun getHighWaterEpochSec(): Long = highWaterSec
+        override fun getHighWaterElapsedMs(): Long = highWaterElapsedMs
         override fun getRealExpiresAtEpochSec(): Long = realExpiresAtSec
         override fun saveRealExpiresAtEpochSec(epochSec: Long) { realExpiresAtSec = epochSec }
 
-        override fun updateHighWaterEpochSec(epochSec: Long) {
-            if (epochSec > highWaterSec) highWaterSec = epochSec
+        override fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long) {
+            if (epochSec >= highWaterSec) {
+                highWaterSec = epochSec
+                highWaterElapsedMs = elapsedMs
+            }
         }
 
         override fun saveActivation(
@@ -54,7 +59,8 @@ class LicenseMatrixTest {
             verifiedEpochSec: Long,
             verifiedElapsedMs: Long,
             recheckByEpochSec: Long,
-            verifiedWallEpochSec: Long
+            verifiedWallEpochSec: Long,
+            trustedServerAnchor: Boolean
         ) {
             this.storedToken = token
             this.storedKey = key
@@ -62,7 +68,10 @@ class LicenseMatrixTest {
             this.lastVerifiedWallSec = verifiedWallEpochSec
             this.lastElapsedMs = verifiedElapsedMs
             this.recheckBySec = recheckByEpochSec
-            if (verifiedEpochSec > highWaterSec) highWaterSec = verifiedEpochSec
+            // Mirror prod: server anchor resets high-water, wall fallback never lowers it.
+            highWaterSec = if (trustedServerAnchor) verifiedEpochSec
+            else maxOf(highWaterSec, verifiedEpochSec)
+            highWaterElapsedMs = verifiedElapsedMs
         }
 
         override fun clear() {
@@ -1034,6 +1043,151 @@ class LicenseMatrixTest {
         val later = mgr.refreshOfflineState()
         assertFalse(later.isVip)
         assertEquals(LicenseStatus.EXPIRED, later.status)
+    }
+
+
+    @Test
+    fun trustedNow_rebootHighWaterAdvancesOneToOne_rollbackCannotExtendVip() = runBlocking {
+        // Regression: post-reboot trustedNow re-added the whole boot
+        // elapsed to an already-updated high-water mark on every
+        // sample, so it compounded and revoked VIP early. It must
+        // advance exactly 1:1 with real time, and a rolled-back wall
+        // clock must never pull it below the high-water floor.
+        val kp = generateMockKeyPair()
+        val did = "00112233445566778899AABB"
+        val serverStart = 1_800_000_000L
+        var wall = serverStart
+        var elapsed = 100_000_000L
+        val realExp = serverStart + 30L * 24L * 3600L
+        val tokenExp = serverStart + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+        val storage = InMemoryStorage()
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, 262143, serverStart - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", serverStart)
+                    put("expires_at", realExp)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp)
+                }
+                return HttpResponse(200, resp.toString(), serverStart)
+            }
+        }
+        val mgr = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = JvmCanonicalRs256Verifier(kp),
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { wall },
+            elapsedMsProvider = { elapsed }
+        )
+        mgr.initialize()
+        assertTrue(mgr.activateKey("MOCK-TRUSTEDNOW-REBOOT").isVip)
+
+        // One hour of normal use: high-water = serverStart + 3600.
+        wall += 3600L
+        elapsed += 3600_000L
+        val used = mgr.refreshOfflineState()
+        assertTrue(used.isVip)
+        assertEquals(30L * 24L * 3600L - 3600L, used.vipRemainingSec)
+
+        // Reboot (elapsedRealtime restarts) + wall rolled back to
+        // serverStart + 600. Sample 10 times, 60s apart: trustedNow
+        // must stay on the high-water floor and advance 1:1 only.
+        elapsed = 60_000L
+        wall = serverStart + 600L
+        var state = used
+        repeat(10) {
+            elapsed += 60_000L
+            wall += 60L
+            state = mgr.refreshOfflineState()
+            assertTrue("rollback after reboot must not kill or extend VIP", state.isVip)
+        }
+        // trustedNow = (serverStart + 3600) + 660s of boot time.
+        assertEquals(
+            "trustedNow advances 1:1 after reboot, never compounds",
+            30L * 24L * 3600L - 4260L,
+            state.vipRemainingSec
+        )
+
+        // Wall rolled back before the verify moment: fail closed.
+        wall = serverStart - 600L
+        val rolledBack = mgr.refreshOfflineState()
+        assertFalse(rolledBack.isVip)
+        assertEquals(LicenseStatus.OFFLINE_GRACE_EXCEEDED, rolledBack.status)
+    }
+
+    @Test
+    fun trustedNow_forwardWallJumpRevokesOffline_onlineServerAnchorRecovers() = runBlocking {
+        // Tua giờ tiến: trustedNow/high-water jump with the wall clock
+        // and VIP revokes offline even after the wall is set back.
+        // Only a fresh online server anchor resets the floor.
+        val kp = generateMockKeyPair()
+        val did = "00112233445566778899AABB"
+        val serverStart = 1_800_000_000L
+        var serverNow = serverStart
+        var wall = serverStart
+        var elapsed = 10_000L
+        val realExp = serverStart + 30L * 24L * 3600L
+        val storage = InMemoryStorage()
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val tokenExp = serverNow + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+                val token = signCanonicalToken(kp, did, 262143, serverNow - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", serverNow)
+                    put("expires_at", realExp)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp)
+                }
+                return HttpResponse(200, resp.toString(), serverNow)
+            }
+        }
+        val mgr = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = JvmCanonicalRs256Verifier(kp),
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { wall },
+            elapsedMsProvider = { elapsed }
+        )
+        mgr.initialize()
+        assertTrue(mgr.activateKey("MOCK-TRUSTEDNOW-FORWARD").isVip)
+
+        // Wall jumps 10 days forward while offline: past the 3-day
+        // offline ceiling, VIP must drop.
+        wall += 10L * 24L * 3600L
+        elapsed += 3600_000L
+        val jumped = mgr.refreshOfflineState()
+        assertFalse(jumped.isVip)
+
+        // Wall set back to near-normal: high-water floor still holds,
+        // VIP does not come back offline.
+        wall = serverStart + 7200L
+        elapsed += 3600_000L
+        val setBack = mgr.refreshOfflineState()
+        assertFalse("setting the wall back must not resurrect VIP offline", setBack.isVip)
+
+        // Online reverify: server anchor (serverStart + 7200) is
+        // authoritative, resets the poisoned high-water, VIP returns
+        // with the real remaining time.
+        serverNow = serverStart + 7200L
+        val recovered = mgr.reverifyOnline()
+        assertTrue("online server anchor must recover VIP", recovered.isVip)
+        assertEquals(realExp, recovered.expiresAtEpochSec)
+        assertEquals(30L * 24L * 3600L - 7200L, recovered.vipRemainingSec)
     }
 
     @Test

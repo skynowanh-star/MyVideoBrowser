@@ -68,7 +68,12 @@ interface LicenseStorage {
     fun getLastVerifiedElapsedMs(): Long
     fun getRecheckByEpochSec(): Long
     fun getHighWaterEpochSec(): Long = 0L
-    fun updateHighWaterEpochSec(epochSec: Long) {}
+    /** elapsedRealtime at the moment the high-water mark was sampled.
+     *  Pairing the two lets trustedNow advance 1:1 with monotonic time
+     *  after a reboot instead of re-adding the whole boot elapsed on
+     *  every sample (which compounded and revoked VIP early). */
+    fun getHighWaterElapsedMs(): Long = 0L
+    fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long = 0L) {}
     /** Real server entitlement expiry (epoch sec), separate from the
      *  signed token exp which may be capped at the 3-day offline window. */
     fun getRealExpiresAtEpochSec(): Long = 0L
@@ -79,7 +84,13 @@ interface LicenseStorage {
         verifiedEpochSec: Long,
         verifiedElapsedMs: Long,
         recheckByEpochSec: Long = 0L,
-        verifiedWallEpochSec: Long = verifiedEpochSec
+        verifiedWallEpochSec: Long = verifiedEpochSec,
+        // True only when verifiedEpochSec came from the server
+        // (server_time / HTTP Date), never from the device wall clock.
+        // A server anchor is authoritative and may reset a high-water
+        // mark poisoned by a forward wall-clock jump; a wall fallback
+        // anchor must never lower it (rollback would erase the floor).
+        trustedServerAnchor: Boolean = false
     )
     fun clear()
 }
@@ -102,6 +113,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_RECHECK_BY_EPOCH, 0L))
     override fun getHighWaterEpochSec(): Long =
         LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_HIGH_WATER_EPOCH, 0L))
+    override fun getHighWaterElapsedMs(): Long = prefs.getLong(KEY_HIGH_WATER_ELAPSED, 0L)
     override fun getRealExpiresAtEpochSec(): Long =
         LicenseConstants.normalizeEpochSec(prefs.getLong(KEY_REAL_EXPIRES_AT_EPOCH, 0L))
 
@@ -113,10 +125,13 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         }
     }
 
-    override fun updateHighWaterEpochSec(epochSec: Long) {
+    override fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long) {
         val normalized = LicenseConstants.normalizeEpochSec(epochSec)
-        if (normalized > getHighWaterEpochSec()) {
-            prefs.edit().putLong(KEY_HIGH_WATER_EPOCH, normalized).apply()
+        if (normalized >= getHighWaterEpochSec()) {
+            prefs.edit()
+                .putLong(KEY_HIGH_WATER_EPOCH, normalized)
+                .putLong(KEY_HIGH_WATER_ELAPSED, elapsedMs)
+                .apply()
         }
     }
 
@@ -126,10 +141,15 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         verifiedEpochSec: Long,
         verifiedElapsedMs: Long,
         recheckByEpochSec: Long,
-        verifiedWallEpochSec: Long
+        verifiedWallEpochSec: Long,
+        trustedServerAnchor: Boolean
     ) {
         val verifiedSec = LicenseConstants.normalizeEpochSec(verifiedEpochSec)
-        val nextHighWater = maxOf(getHighWaterEpochSec(), verifiedSec)
+        val nextHighWater = if (trustedServerAnchor) {
+            verifiedSec
+        } else {
+            maxOf(getHighWaterEpochSec(), verifiedSec)
+        }
         prefs.edit()
             .putString(KEY_TOKEN, token)
             .putString(KEY_LICENSE, key)
@@ -138,10 +158,13 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
             .putLong(KEY_LAST_VERIFIED_ELAPSED, verifiedElapsedMs)
             .putLong(KEY_RECHECK_BY_EPOCH, LicenseConstants.normalizeEpochSec(recheckByEpochSec))
             .putLong(KEY_HIGH_WATER_EPOCH, nextHighWater)
+            .putLong(KEY_HIGH_WATER_ELAPSED, verifiedElapsedMs)
             .apply()
     }
 
     override fun clear() {
+        // High-water pair intentionally kept: it is the anti-rollback
+        // floor and must survive clearing the key.
         prefs.edit()
             .remove(KEY_TOKEN)
             .remove(KEY_LICENSE)
@@ -162,6 +185,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         private const val KEY_LAST_VERIFIED_ELAPSED = "last_verified_elapsed_ms"
         private const val KEY_RECHECK_BY_EPOCH = "recheck_by_epoch_sec"
         private const val KEY_HIGH_WATER_EPOCH = "high_water_epoch_sec"
+        private const val KEY_HIGH_WATER_ELAPSED = "high_water_elapsed_ms"
         private const val KEY_REAL_EXPIRES_AT_EPOCH = "real_expires_at_epoch_sec"
     }
 }
@@ -223,11 +247,40 @@ class LicenseManager(
 
     fun hasSavedKey(): Boolean = !storage.getKey().isNullOrBlank()
 
+    /**
+     * trustedNow (chống tua giờ): the only "now" license decisions may
+     * use, in server-epoch seconds. It is the maximum of three lower
+     * bounds, so no single clock manipulation can move it backwards
+     * or freeze it:
+     *  1. wall clock mapped through the server anchor
+     *     (anchorServer + (wallNow - wallAtVerify));
+     *  2. monotonic elapsedRealtime since verify — same boot:
+     *     anchorServer + (elapsedNow - elapsedAtVerify); after a
+     *     reboot elapsedRealtime restarted, so at least the whole
+     *     boot elapsed has passed since verify:
+     *     anchorServer + elapsedNow;
+     *  3. the persisted high-water mark advanced by monotonic time
+     *     since it was sampled (same formula as 2, anchored at the
+     *     high-water sample). Pairing high-water with its elapsed
+     *     sample keeps post-reboot trustedNow advancing exactly 1:1
+     *     with real time; re-adding the full boot elapsed to an
+     *     already-updated high-water on every sample compounded and
+     *     revoked VIP early.
+     * A wall clock rolled back before the verify moment (beyond
+     * tolerance) fails closed with elapsed = -1 for the native guard.
+     * A forward wall jump raises trustedNow/high-water and revokes
+     * offline (fail-closed); only a fresh online server anchor resets
+     * the high-water mark (see saveActivation.trustedServerAnchor).
+     * Real expiry and the 5-minute post-expiry offline revoke are
+     * always evaluated against this trustedNow, never the raw wall
+     * clock.
+     */
     private fun sampleMonotonicClock(): MonotonicClockSample {
         val anchorServerSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedEpochSec())
         val anchorWallSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedWallEpochSec())
         val anchorElapsedMs = storage.getLastVerifiedElapsedMs()
         val highWaterSec = LicenseConstants.normalizeEpochSec(storage.getHighWaterEpochSec())
+        val highWaterElapsedMs = storage.getHighWaterElapsedMs()
         val nowWallSec = nowEpochSecProvider()
         val nowElapsedMs = elapsedMsProvider()
 
@@ -239,60 +292,45 @@ class LicenseManager(
             )
         }
 
-        if (anchorElapsedMs > 0L && nowElapsedMs >= anchorElapsedMs) {
-            // Same boot: SystemClock.elapsedRealtime() is strictly monotonic
-            val monoElapsedMs = nowElapsedMs - anchorElapsedMs
-            val monoElapsedSec = monoElapsedMs / 1000L
-            if (anchorWallSec > 0L &&
-                nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < anchorWallSec
-            ) {
-                // Wall clock rolled backwards beyond tolerance -> force native anti-rollback reject
-                return MonotonicClockSample(
-                    nowEpochSec = anchorServerSec - LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC - 60L,
-                    lastVerifiedServerSec = anchorServerSec,
-                    elapsedMsSinceVerify = -1L
-                )
-            }
-            val wallDeltaSec = if (anchorWallSec > 0L) {
-                (nowWallSec - anchorWallSec).coerceAtLeast(0L)
-            } else {
-                (nowWallSec - anchorServerSec).coerceAtLeast(0L)
-            }
-            val effDeltaSec = maxOf(wallDeltaSec, monoElapsedSec)
-            storage.updateHighWaterEpochSec(anchorServerSec + effDeltaSec)
-            return MonotonicClockSample(
-                nowEpochSec = anchorServerSec + wallDeltaSec,
-                lastVerifiedServerSec = anchorServerSec,
-                elapsedMsSinceVerify = monoElapsedMs
-            )
-        }
-
-        // Rebooted (nowElapsedMs < anchorElapsedMs) or no elapsed anchor stored:
-        // Enforce wall-clock rollback guard against both anchorWallSec and persisted high-water mark.
-        val refWall = if (anchorWallSec > 0L) anchorWallSec else anchorServerSec
-        if (nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < refWall ||
-            (highWaterSec > 0L && anchorWallSec > 0L &&
-                nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < anchorWallSec)
-        ) {
+        val refWallSec = if (anchorWallSec > 0L) anchorWallSec else anchorServerSec
+        if (nowWallSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < refWallSec) {
+            // Wall clock rolled back before the verify moment: fail closed.
             return MonotonicClockSample(
                 nowEpochSec = anchorServerSec - LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC - 60L,
                 lastVerifiedServerSec = anchorServerSec,
                 elapsedMsSinceVerify = -1L
             )
         }
-        val wallDeltaSec = (nowWallSec - refWall).coerceAtLeast(0L)
-        val bootDeltaSec = (nowElapsedMs / 1000L).coerceAtLeast(0L)
-        val highWaterDeltaSec = if (highWaterSec > anchorServerSec) {
-            (highWaterSec - anchorServerSec) + bootDeltaSec
-        } else {
-            bootDeltaSec
+
+        val wallMappedSec = anchorServerSec + (nowWallSec - refWallSec)
+        val monotonicSec = when {
+            anchorElapsedMs > 0L && nowElapsedMs >= anchorElapsedMs ->
+                anchorServerSec + (nowElapsedMs - anchorElapsedMs) / 1000L
+            anchorElapsedMs > 0L ->
+                // Rebooted since verify: boot elapsed is a lower bound.
+                anchorServerSec + nowElapsedMs / 1000L
+            else -> anchorServerSec
         }
-        val effDeltaSec = maxOf(wallDeltaSec, highWaterDeltaSec)
-        storage.updateHighWaterEpochSec(anchorServerSec + effDeltaSec)
+        val highWaterCandidateSec = when {
+            highWaterSec <= 0L -> anchorServerSec
+            highWaterElapsedMs > 0L && nowElapsedMs >= highWaterElapsedMs ->
+                highWaterSec + (nowElapsedMs - highWaterElapsedMs) / 1000L
+            highWaterElapsedMs > 0L ->
+                // Rebooted since the high-water sample.
+                highWaterSec + nowElapsedMs / 1000L
+            else -> highWaterSec
+        }
+        val trustedNowSec = maxOf(
+            wallMappedSec,
+            monotonicSec,
+            highWaterCandidateSec,
+            anchorServerSec
+        )
+        storage.updateHighWaterEpochSec(trustedNowSec, nowElapsedMs)
         return MonotonicClockSample(
-            nowEpochSec = anchorServerSec + effDeltaSec,
+            nowEpochSec = trustedNowSec,
             lastVerifiedServerSec = anchorServerSec,
-            elapsedMsSinceVerify = effDeltaSec * 1000L
+            elapsedMsSinceVerify = (trustedNowSec - anchorServerSec) * 1000L
         )
     }
 
@@ -384,7 +422,7 @@ class LicenseManager(
         return applyVerifyResult(
             res, deviceId, savedKey, recheckBySec, clock.lastVerifiedServerSec,
             realExpiresAtEpochSec = LicenseConstants.normalizeEpochSec(storage.getRealExpiresAtEpochSec()),
-            nowEpochSec = effectiveNowSec(clock)
+            nowEpochSec = trustedNowSec(clock)
         )
     }
 
@@ -401,7 +439,7 @@ class LicenseManager(
             return cur
         }
         val clock = sampleMonotonicClock()
-        val nowSec = effectiveNowSec(clock)
+        val nowSec = trustedNowSec(clock)
         // Real expiry + 5 minutes is a hard revoke deadline, even when
         // the native token / 3-day offline ceiling is still running.
         if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), nowSec) ||
@@ -531,8 +569,8 @@ class LicenseManager(
     fun isVipActiveNow(): Boolean {
         if (!verifier.isSignatureTrusted()) return false
         val clock = sampleMonotonicClock()
-        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), effectiveNowSec(clock)) ||
-            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, effectiveNowSec(clock))
+        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), trustedNowSec(clock)) ||
+            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, trustedNowSec(clock))
         ) {
             // Real expiry + 5m passed: revoke even if native token lives on.
             refreshOfflineState()
@@ -549,8 +587,8 @@ class LicenseManager(
     fun hasFeature(bitMask: Int): Boolean {
         if (!verifier.isSignatureTrusted()) return false
         val clock = sampleMonotonicClock()
-        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), effectiveNowSec(clock)) ||
-            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, effectiveNowSec(clock))
+        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), trustedNowSec(clock)) ||
+            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, trustedNowSec(clock))
         ) {
             // Real expiry + 5m passed: revoke even if native token lives on.
             refreshOfflineState()
@@ -570,21 +608,12 @@ class LicenseManager(
     fun hasIntroSkip(): Boolean = hasFeature(LicenseConstants.BIT_INTRO_SKIP)
 
     /**
-     * Effective "now" in server-epoch seconds: wall delta and monotonic
-     * elapsed since verify, whichever advanced further. A frozen/rolled
-     * wall clock must not stretch VIP (or the 5-minute post-expiry
-     * grace) beyond monotonic time; rollback samples (elapsed < 0)
-     * keep their fail-closed native handling.
+     * trustedNow for a sampled clock: sampleMonotonicClock already
+     * resolved wall/monotonic/high-water into one server-epoch "now"
+     * (see its doc). Real-expiry and 5-minute post-expiry revoke
+     * checks must use this, never System.currentTimeMillis directly.
      */
-    private fun effectiveNowSec(clock: MonotonicClockSample): Long {
-        if (clock.elapsedMsSinceVerify < 0L) return clock.nowEpochSec
-        val monotonicNowSec = if (clock.lastVerifiedServerSec > 0L) {
-            clock.lastVerifiedServerSec + clock.elapsedMsSinceVerify / 1000L
-        } else {
-            clock.nowEpochSec
-        }
-        return maxOf(clock.nowEpochSec, monotonicNowSec)
-    }
+    private fun trustedNowSec(clock: MonotonicClockSample): Long = clock.nowEpochSec
 
     /** True once real expiry + 5-minute offline grace has fully passed. */
     private fun isBeyondPostExpiryGrace(realExpiresAtSec: Long, nowSec: Long): Boolean {
@@ -664,7 +693,8 @@ class LicenseManager(
                         verifiedEpochSec = anchorServerSec,
                         verifiedElapsedMs = nowElapsedMs,
                         recheckByEpochSec = recheckBy,
-                        verifiedWallEpochSec = nowWallSec
+                        verifiedWallEpochSec = nowWallSec,
+                        trustedServerAnchor = apiResult.serverTimeEpochSec != null
                     )
                     storage.saveRealExpiresAtEpochSec(realExpiresAtSec)
                 }

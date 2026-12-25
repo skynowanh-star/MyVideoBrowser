@@ -2894,7 +2894,15 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
-        col.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER })
+        // Tiêu đề Cài đặt + số hiệu phiên bản chữ nhỏ ở góc phải (chỉ UI)
+        val settingsHeader = FrameLayout(this)
+        settingsHeader.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER },
+            FrameLayout.LayoutParams(-1, -2))
+        val cornerVer = try { val pi = packageManager.getPackageInfo(packageName, 0)
+            "v${pi.versionName} (${pi.longVersionCode})" } catch (e: Exception) { "" }
+        settingsHeader.addView(label(cornerVer, 10f, Theme.sub(this)).apply { gravity = Gravity.END },
+            FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+        col.addView(settingsHeader)
 
         val licState = licenseManager.tickRemaining()
         val isVipSettings = licState.isVip && licenseManager.isVipActiveNow()

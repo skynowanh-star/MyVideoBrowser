@@ -819,6 +819,22 @@ class LicenseManager(
                     apiResult.expiresAtEpochSec?.let { LicenseConstants.normalizeEpochSec(it) }
                         ?.takeIf { it > 0L } ?: 0L
                 if (realExpiresAtSec <= 0L) {
+                    // A malformed/invalid/wrong-app token is rejected
+                    // as such (INVALID_KEY etc.), never masked as a
+                    // missing-expiry sync state. Only an otherwise
+                    // valid token fails closed pending real-expiry sync.
+                    if (verifyRes.status !in setOf(
+                            LicenseConstants.NATIVE_STATUS_ACTIVE,
+                            LicenseConstants.NATIVE_STATUS_EXPIRED,
+                            LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+                        )
+                    ) {
+                        return applyVerifyResult(
+                            verifyRes, deviceId, key, recheckBy, anchorServerSec,
+                            realExpiresAtEpochSec = 0L,
+                            nowEpochSec = anchorServerSec
+                        )
+                    }
                     verifier.resetState()
                     return updateState(
                         needRealExpirySyncState(deviceId, maskKey(key))
@@ -976,10 +992,11 @@ class LicenseManager(
         val displayExpiresAtSec =
             LicenseConstants.normalizeEpochSec(realExpiresAtEpochSec).takeIf { it > 0L } ?: 0L
         if (displayExpiresAtSec <= 0L &&
-            res.status != LicenseConstants.NATIVE_STATUS_WRONG_APP &&
-            res.status != LicenseConstants.NATIVE_STATUS_DEVICE_MISMATCH &&
-            res.status != LicenseConstants.NATIVE_STATUS_TAMPERED &&
-            res.status != LicenseConstants.NATIVE_STATUS_LOCKED
+            res.status in setOf(
+                LicenseConstants.NATIVE_STATUS_ACTIVE,
+                LicenseConstants.NATIVE_STATUS_EXPIRED,
+                LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED
+            )
         ) {
             verifier.resetState()
             return updateState(

@@ -178,6 +178,11 @@ class LicenseManager(
     private val verifier: LicenseVerifierBackend,
     private val apiClient: LicenseApiClient,
     private val deviceIdProvider: () -> String,
+    // Pre-Widevine device_id (24 hex). Only used to verify a token issued
+    // before the unified Widevine device_id, so an existing VIP keeps its
+    // real expiry / 5-minute post-expiry revoke offline until the next
+    // online verify migrates the binding (legacy_device_id is sent then).
+    private val legacyDeviceIdProvider: () -> String = { "" },
     private val nowEpochSecProvider: () -> Long = { System.currentTimeMillis() / 1000L },
     private val elapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() },
     private val expectedCertSha256: String? = null
@@ -291,6 +296,46 @@ class LicenseManager(
         )
     }
 
+    /**
+     * Verify a signed token against the unified Widevine device_id first.
+     * Only on DEVICE_MISMATCH retry with the legacy (pre-Widevine) id of
+     * this same device: a token issued before the migration stays valid
+     * offline with its original expiry/revoke behaviour instead of being
+     * dropped to Free at update time. Every other status (EXPIRED,
+     * OFFLINE_EXPIRED, LOCKED, WRONG_APP, invalid signature...) is final
+     * and never retried, so expiry/revoke semantics are unchanged.
+     */
+    private fun verifyTokenWithLegacyFallback(
+        jwtToken: String,
+        deviceId: String,
+        nowEpochSec: Long,
+        lastVerifiedEpochSec: Long,
+        elapsedMsSinceVerify: Long,
+        recheckByEpochSec: Long
+    ): NativeVerifyResult {
+        val res = verifier.verifyRs256Token(
+            jwtToken = jwtToken,
+            deviceId = deviceId,
+            appId = LicenseConstants.APP_ID,
+            nowEpochSec = nowEpochSec,
+            lastVerifiedEpochSec = lastVerifiedEpochSec,
+            elapsedMsSinceVerify = elapsedMsSinceVerify,
+            recheckByEpochSec = recheckByEpochSec
+        )
+        if (res.status != LicenseConstants.NATIVE_STATUS_DEVICE_MISMATCH) return res
+        val legacyDeviceId = runCatching { legacyDeviceIdProvider() }.getOrDefault("").trim()
+        if (legacyDeviceId.isEmpty() || legacyDeviceId == deviceId) return res
+        return verifier.verifyRs256Token(
+            jwtToken = jwtToken,
+            deviceId = legacyDeviceId,
+            appId = LicenseConstants.APP_ID,
+            nowEpochSec = nowEpochSec,
+            lastVerifiedEpochSec = lastVerifiedEpochSec,
+            elapsedMsSinceVerify = elapsedMsSinceVerify,
+            recheckByEpochSec = recheckByEpochSec
+        )
+    }
+
     fun refreshOfflineState(): LicenseUiState {
         val deviceId = deviceIdProvider()
         if (!verifier.isSignatureTrusted()) {
@@ -327,10 +372,9 @@ class LicenseManager(
             clock.lastVerifiedServerSec
         )
 
-        val res = verifier.verifyRs256Token(
+        val res = verifyTokenWithLegacyFallback(
             jwtToken = token,
             deviceId = deviceId,
-            appId = LicenseConstants.APP_ID,
             nowEpochSec = clock.nowEpochSec,
             lastVerifiedEpochSec = clock.lastVerifiedServerSec,
             elapsedMsSinceVerify = clock.elapsedMsSinceVerify,
@@ -586,10 +630,9 @@ class LicenseManager(
                     apiResult.recheckByEpochSec?.let { LicenseConstants.normalizeEpochSec(it) } ?: 0L,
                     anchorServerSec
                 )
-                val verifyRes = verifier.verifyRs256Token(
+                val verifyRes = verifyTokenWithLegacyFallback(
                     jwtToken = apiResult.rs256Token,
                     deviceId = deviceId,
-                    appId = LicenseConstants.APP_ID,
                     nowEpochSec = anchorServerSec,
                     lastVerifiedEpochSec = anchorServerSec,
                     elapsedMsSinceVerify = 0L,
@@ -879,9 +922,11 @@ class LicenseManager(
                         verifier = NativeLicenseGuard,
                         apiClient = LicenseApiClient(
                             endpointProvider = { NativeLicenseGuard.getApiUrl() },
-                            packageName = appCtx.packageName
+                            packageName = appCtx.packageName,
+                            legacyDeviceIdProvider = { DeviceIdProvider.getLegacyDeviceId(appCtx) }
                         ),
-                        deviceIdProvider = { DeviceIdProvider.getDeviceId(appCtx) }
+                        deviceIdProvider = { DeviceIdProvider.getDeviceId(appCtx) },
+                        legacyDeviceIdProvider = { DeviceIdProvider.getLegacyDeviceId(appCtx) }
                     ).also {
                         it.initialize()
                         instance = it

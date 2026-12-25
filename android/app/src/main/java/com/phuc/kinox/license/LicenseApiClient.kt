@@ -89,7 +89,10 @@ class LicenseApiClient(
     private val transport: LicenseHttpTransport = DefaultLicenseHttpTransport,
     private val endpointProvider: () -> String,
     private val packageName: String = "com.phuc.kinox",
-    private val nonceProvider: () -> String = { generateNonce() }
+    private val nonceProvider: () -> String = { generateNonce() },
+    // Pre-Widevine device_id (24 hex) so the backend can migrate an existing
+    // binding to the unified Widevine device_id without burning a device-change.
+    private val legacyDeviceIdProvider: () -> String = { "" }
 ) {
     suspend fun activate(licenseKey: String, deviceId: String): LicenseApiResult {
         return sendRequest(action = "activate", licenseKey = licenseKey, deviceId = deviceId)
@@ -116,6 +119,11 @@ class LicenseApiClient(
             put("license_key", licenseKey.trim())
             put("device_id", deviceId)
             put("deviceId", deviceId)
+            val legacyDeviceId = runCatching { legacyDeviceIdProvider() }.getOrDefault("").trim()
+            if (legacyDeviceId.isNotEmpty() && legacyDeviceId != deviceId) {
+                put("legacy_device_id", legacyDeviceId)
+                put("legacyDeviceId", legacyDeviceId)
+            }
             put("nonce", nonce)
             put("app_id", LicenseConstants.APP_ID)
             put("app", LicenseConstants.APP_ID)

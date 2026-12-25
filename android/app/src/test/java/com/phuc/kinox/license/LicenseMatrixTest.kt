@@ -428,16 +428,139 @@ class LicenseMatrixTest {
 
     @Test
     fun deviceIdFormulaMatchesShared3AppSpec() {
-        val id1 = DeviceIdProvider.computeDeviceId("abc1234567890def", "samsung", "SM-S928B", "qcom") { "fb-uuid" }
-        val expected = DeviceIdProvider.sha256Hex("p2m-dev:abc1234567890def:samsung:SM-S928B:qcom")
-            .take(24).uppercase(Locale.ROOT)
-        assertEquals(expected, id1)
-        assertEquals(24, id1.length)
+        // Primary: Widevine PROPERTY_DEVICE_UNIQUE_ID bytes as lowercase
+        // hex, "p2m-wv:<hex>" -> SHA-256 -> first 16 hex, uppercase.
+        // Same physical device must give this exact id in all 3 apps.
+        val wvId = DeviceIdProvider.computeDeviceId(
+            widevineIdHex = "0123456789ABCDEF0011223344556677",
+            androidId = "abc1234567890def", brand = "samsung", model = "SM-S928B", hardware = "qcom"
+        ) { "fb-uuid" }
+        val expectedWv = DeviceIdProvider.sha256Hex("p2m-wv:0123456789abcdef0011223344556677")
+            .take(16).uppercase(Locale.ROOT)
+        assertEquals(expectedWv, wvId)
+        assertEquals(16, wvId.length)
 
-        // Broken emulator ANDROID_ID must use fallback UUID formula
-        val fbId = DeviceIdProvider.computeDeviceId("9774d56d682e549c", "google", "sdk", "ranchu") { "uuid-1" }
-        val expectedFb = DeviceIdProvider.sha256Hex("p2m-fb:uuid-1:google:sdk").take(24).uppercase(Locale.ROOT)
-        assertEquals(expectedFb, fbId)
+        // Widevine unavailable/empty/all-zero -> machine-info fallback
+        // with its own "p2m-fb:" prefix, still 16 hex.
+        for (wv in listOf<String?>(null, "", "0000000000000000")) {
+            val fbId = DeviceIdProvider.computeDeviceId(
+                widevineIdHex = wv,
+                androidId = "abc1234567890def", brand = "samsung", model = "SM-S928B", hardware = "qcom"
+            ) { "fb-uuid" }
+            val expectedFb = DeviceIdProvider.sha256Hex("p2m-fb:abc1234567890def:samsung:SM-S928B:qcom")
+                .take(16).uppercase(Locale.ROOT)
+            assertEquals(expectedFb, fbId)
+            assertEquals(16, fbId.length)
+        }
+
+        // No Widevine and broken-emulator ANDROID_ID -> persisted-UUID fallback.
+        val uuidFbId = DeviceIdProvider.computeDeviceId(
+            widevineIdHex = null,
+            androidId = "9774d56d682e549c", brand = "google", model = "sdk", hardware = "ranchu"
+        ) { "uuid-1" }
+        val expectedUuidFb = DeviceIdProvider.sha256Hex("p2m-fb:uuid-1:google:sdk")
+            .take(16).uppercase(Locale.ROOT)
+        assertEquals(expectedUuidFb, uuidFbId)
+
+        // Legacy (pre-Widevine) formula is unchanged at 24 hex; it is
+        // only sent as legacy_device_id for backend migration.
+        val legacyId = DeviceIdProvider.computeLegacyDeviceId(
+            "abc1234567890def", "samsung", "SM-S928B", "qcom"
+        ) { "fb-uuid" }
+        val expectedLegacy = DeviceIdProvider.sha256Hex("p2m-dev:abc1234567890def:samsung:SM-S928B:qcom")
+            .take(24).uppercase(Locale.ROOT)
+        assertEquals(expectedLegacy, legacyId)
+        assertEquals(24, legacyId.length)
+        val legacyFbId = DeviceIdProvider.computeLegacyDeviceId(
+            "9774d56d682e549c", "google", "sdk", "ranchu"
+        ) { "uuid-1" }
+        assertEquals(
+            DeviceIdProvider.sha256Hex("p2m-fb:uuid-1:google:sdk").take(24).uppercase(Locale.ROOT),
+            legacyFbId
+        )
+    }
+
+    @Test
+    fun widevineMigration_sendsLegacyDeviceId_andLegacyTokenKeepsExpiryRevoke() = runBlocking {
+        // Existing VIP bound to the legacy 24-hex id: the update must not
+        // drop it to Free offline, activation/verify must send the new
+        // 16-hex device_id plus legacy_device_id for backend migration,
+        // and real-expiry + 5m revoke must behave exactly as before.
+        val kp = generateMockKeyPair()
+        val newDid = DeviceIdProvider.computeDeviceId(
+            widevineIdHex = "aabbccddeeff00112233445566778899",
+            androidId = "abc1234567890def", brand = "samsung", model = "SM-S928B", hardware = "qcom"
+        ) { "fb-uuid" }
+        val legacyDid = DeviceIdProvider.computeLegacyDeviceId(
+            "abc1234567890def", "samsung", "SM-S928B", "qcom"
+        ) { "fb-uuid" }
+        assertEquals(16, newDid.length)
+        assertEquals(24, legacyDid.length)
+        var now = 1_800_000_000L
+        var elapsed = 10_000L
+        val realExp = now + 3600L
+        val tokenExp = now + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+        val storage = InMemoryStorage()
+        val verifier = JvmCanonicalRs256Verifier(kp)
+        var capturedDeviceId = ""
+        var capturedLegacyDeviceId = ""
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                capturedDeviceId = req.getString("device_id")
+                capturedLegacyDeviceId = req.optString("legacy_device_id", "")
+                // Backend has not migrated yet: token still bound to legacy id.
+                val token = signCanonicalToken(kp, legacyDid, LicenseConstants.KINOX_MASK, now - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", LicenseConstants.KINOX_MASK)
+                    put("canonical_token", token)
+                    put("server_time", now * 1000L)
+                    put("expires_at", realExp * 1000L)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp * 1000L)
+                }
+                return HttpResponse(200, resp.toString(), now)
+            }
+        }
+        val mgr = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = verifier,
+            apiClient = LicenseApiClient(
+                transport = transport,
+                endpointProvider = { "https://mock/exec" },
+                legacyDeviceIdProvider = { legacyDid }
+            ),
+            deviceIdProvider = { newDid },
+            legacyDeviceIdProvider = { legacyDid },
+            nowEpochSecProvider = { now },
+            elapsedMsProvider = { elapsed }
+        )
+        mgr.initialize()
+        val activated = mgr.activateKey("MOCK-LEGACY-MIGRATION")
+        assertEquals("primary device_id is the unified Widevine id", newDid, capturedDeviceId)
+        assertEquals("legacy id sent alongside for migration", legacyDid, capturedLegacyDeviceId)
+        assertTrue("legacy-bound token must not drop VIP at update", activated.isVip)
+        assertEquals(newDid, activated.deviceId)
+        assertEquals(realExp, activated.expiresAtEpochSec)
+        assertEquals(3600L, activated.vipRemainingSec)
+
+        // Offline refresh with the legacy-bound token still VIP.
+        val offline = mgr.refreshOfflineState()
+        assertTrue(offline.isVip)
+        assertEquals(newDid, offline.deviceId)
+
+        // Real expiry + 5m: revoke exactly as before the migration.
+        val advanceSec = 3600L + LicenseConstants.POST_EXPIRY_OFFLINE_GRACE_SEC
+        now += advanceSec
+        elapsed += advanceSec * 1000L
+        val revoked = mgr.tickRemaining()
+        assertFalse("legacy token must still revoke at real expiry + 5m", revoked.isVip)
+        assertEquals(LicenseStatus.EXPIRED, revoked.status)
+        assertEquals(realExp, revoked.expiresAtEpochSec)
+        assertFalse(mgr.hasBypassProxyRelay())
     }
 
     @Test
@@ -944,8 +1067,8 @@ class LicenseMatrixTest {
     @Test
     fun threeAppComboSimulation_sharedVectorsAcrossP2M_P2MDEX_KinoX() {
         val kp = generateMockKeyPair()
-        val sharedDid = DeviceIdProvider.computeDeviceId("9988776655443322", "samsung", "SM-S928B", "qcom") { "fb" }
-        val wrongDid = DeviceIdProvider.computeDeviceId("1111222233334444", "xiaomi", "24031PN0DC", "qcom") { "fb" }
+        val sharedDid = DeviceIdProvider.computeDeviceId("99887766554433221122334455667788", "aabbccddeeff0011", "samsung", "SM-S928B", "qcom") { "fb" }
+        val wrongDid = DeviceIdProvider.computeDeviceId("11112222333344445555666677778888", "1122334455667788", "xiaomi", "24031PN0DC", "qcom") { "fb" }
         val now = 1_800_000_000L
         val iat = now - 60L
         val expOk = now + 30L * 24L * 3600L

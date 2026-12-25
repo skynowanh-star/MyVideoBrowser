@@ -117,13 +117,12 @@ class PlayerActivity : AppCompatActivity() {
         BypassManager.installProxyAuthenticator()
         usingProxy = !offline && BypassManager.canUseDpiOrProxy() && BypassManager.currentProxyForPlayer() != null
         val httpFactory = makeHttpFactory(headers, usingProxy)
+        // Cache segment cả online: phát lại/tua nhanh, lỗi cache bỏ qua lấy mạng.
         val dsFactory: androidx.media3.datasource.DataSource.Factory =
-            if (offline && stream.contains(".m3u8")) {
-                CacheDataSource.Factory()
-                    .setCache(DownloadCache.get(this))
-                    .setUpstreamDataSourceFactory(httpFactory)
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            } else httpFactory
+            CacheDataSource.Factory()
+                .setCache(DownloadCache.get(this))
+                .setUpstreamDataSourceFactory(httpFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         val item = MediaItem.Builder()
             .setUri(if (stream.startsWith("/")) Uri.fromFile(java.io.File(stream)) else Uri.parse(stream))
             .apply {
@@ -133,7 +132,8 @@ class PlayerActivity : AppCompatActivity() {
             }.build()
         player = ExoPlayer.Builder(this)
             .setLoadControl(DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15000, 45000, 1500, 2500).build())
+                .setBufferDurationsMs(10000, 30000, 700, 1200)
+                .setPrioritizeTimeOverSizeThresholds(true).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build(); playerView.player = player
@@ -149,11 +149,11 @@ class PlayerActivity : AppCompatActivity() {
                     val proxy = if (usingProxy) BypassManager.currentProxyForPlayer() else null
                     val conn = (if (proxy != null) java.net.URL(stream).openConnection(proxy)
                         else java.net.URL(stream).openConnection()) as java.net.HttpURLConnection
-                    conn.connectTimeout = 6000; conn.readTimeout = 6000
+                    conn.connectTimeout = 2500; conn.readTimeout = 2500
                     conn.instanceFollowRedirects = true
                     headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
                     val ct = (conn.contentType ?: "").lowercase()
-                    val body = conn.inputStream.bufferedReader().use { it.readText().take(4096) }
+                    val body = conn.inputStream.bufferedReader().use { it.readText().take(1024) }
                     conn.disconnect()
                     body.contains("#EXTM3U") || ct.contains("mpegurl") || ct.contains("x-mpegurl")
                 }.getOrDefault(false)
@@ -329,7 +329,7 @@ class PlayerActivity : AppCompatActivity() {
         if (proxy != null) return ProxyHttpDataSource.Factory(headers, proxy)
         val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: ""
         return DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(8000).setReadTimeoutMs(8000)
+            .setConnectTimeoutMs(5000).setReadTimeoutMs(8000)
             .apply {
                 if (ua.isNotBlank()) setUserAgent(ua)
                 setDefaultRequestProperties(headers)

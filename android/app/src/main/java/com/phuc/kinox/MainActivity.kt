@@ -623,6 +623,7 @@ class MainActivity : AppCompatActivity() {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
+        if (!incognito) settings.cacheMode = WebSettings.LOAD_DEFAULT // cache trang/stream, load lại nhanh
         settings.allowContentAccess = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.setSupportMultipleWindows(true)
@@ -2309,7 +2310,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           if(v&&v.tagName==='VIDEO'){
             var all=document.querySelectorAll('video');
             if(!isAdBanner(v,all.length))window.__kinoxLastPlayedVideo=v;
-            setTimeout(function(){scan(true);},300);
+            report(srcOf(v),95);scan(true);setTimeout(function(){scan(true);},250);
           }
         },true);
         function isStream(u){var s=String(u||'').toLowerCase();
@@ -2322,7 +2323,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             KinoXBridge.streamDetectedCtx(String(u),score,location.href,location.origin);}catch(e){}}
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
-            if(v&&v.tagName==='VIDEO'){report(srcOf(v),90);setTimeout(function(){scan(true);},300);}},true);});
+            if(v&&v.tagName==='VIDEO'){report(srcOf(v),95);scan(true);}},true);});
         try{
           var desc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
           if(desc&&desc.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{
@@ -2396,7 +2397,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         window.__kinoxScan=scan;
         var spaTimer=null;
         function scanSoon(){if(spaTimer)clearTimeout(spaTimer);
-          spaTimer=setTimeout(function(){spaTimer=null;scan(true);},400);}
+          spaTimer=setTimeout(function(){spaTimer=null;scan(true);},120);}
         ['yt-navigate-finish','yt-page-data-updated','popstate','hashchange'].forEach(function(ev){
           window.addEventListener(ev,scanSoon,{passive:true});});
         try{
@@ -2607,6 +2608,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 else urlField.setText(url)
             }
             maybeApplyProxyProfile(url)
+            // Inject sớm để hook fetch/XHR bắt stream ngay, không chờ page finished.
+            view.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
         }
         override fun onPageFinished(view: WebView?, url: String?) {
             val tab = TabManager.tabs.firstOrNull { it.webView === view }

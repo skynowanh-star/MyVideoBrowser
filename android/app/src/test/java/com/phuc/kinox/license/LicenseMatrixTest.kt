@@ -832,6 +832,88 @@ class LicenseMatrixTest {
     }
 
     @Test
+    fun realExpiryBeforeTokenCap_revokesAfterFiveMinuteOfflineGrace_notThreeDayCap() = runBlocking {
+        // Phúc chốt 25/12: còn hạn thì trần offline 3 ngày giữ nguyên;
+        // hết hạn thật thì offline thêm tối đa 5 phút rồi thu hồi VIP,
+        // kể cả khi signed token/recheck còn tới trần 3 ngày.
+        val kp = generateMockKeyPair()
+        val did = "AABBCCDDEEFF001122334455"
+        var now = 1_800_000_000L
+        var elapsed = 10_000L
+        val realExp = now + 3600L // key thật còn 1 giờ
+        val tokenExp = now + LicenseConstants.OFFLINE_GRACE_MAX_SEC // token trần 3 ngày
+        val storage = InMemoryStorage()
+        val verifier = JvmCanonicalRs256Verifier(kp)
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, LicenseConstants.KINOX_MASK, now - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", LicenseConstants.KINOX_MASK)
+                    put("canonical_token", token)
+                    put("server_time", now * 1000L)
+                    put("expires_at", realExp * 1000L)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp * 1000L)
+                }
+                return HttpResponse(200, resp.toString(), now)
+            }
+        }
+        val mgr = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = verifier,
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { now },
+            elapsedMsProvider = { elapsed }
+        )
+        mgr.initialize()
+        val activated = mgr.activateKey("MOCK-REAL-EXP-1H")
+        assertTrue(activated.isVip)
+        assertEquals("real expiry wins over the later token cap", realExp, activated.expiresAtEpochSec)
+        assertEquals(3600L, activated.vipRemainingSec)
+        assertEquals(
+            "offline ceiling stays the separate 3-day cap while entitled",
+            LicenseConstants.OFFLINE_GRACE_MAX_SEC, activated.offlineRemainingSec
+        )
+
+        // Real expiry + 299s: still inside the 5-minute offline grace.
+        var advanceSec = 3600L + LicenseConstants.POST_EXPIRY_OFFLINE_GRACE_SEC - 1L
+        now += advanceSec
+        elapsed += advanceSec * 1000L
+        val inGrace = mgr.tickRemaining()
+        assertTrue("VIP may run at most 5m past real expiry", inGrace.isVip)
+        assertEquals(1L, inGrace.vipRemainingSec)
+        assertTrue(mgr.hasBypassProxyRelay())
+
+        // Real expiry + 300s: revoke to Free even though the native
+        // token and the 3-day offline ceiling are still running.
+        advanceSec = 1L
+        now += advanceSec
+        elapsed += advanceSec * 1000L
+        val revoked = mgr.tickRemaining()
+        assertFalse("VIP must revoke at real expiry + 5m", revoked.isVip)
+        assertEquals(LicenseStatus.EXPIRED, revoked.status)
+        assertEquals(realExp, revoked.expiresAtEpochSec)
+        assertEquals(0L, revoked.vipRemainingSec)
+        assertEquals(0L, revoked.offlineRemainingSec)
+        assertFalse(mgr.isVipActiveNow())
+        assertFalse(mgr.hasBypassProxyRelay())
+        assertFalse(mgr.hasFullAdBlock())
+
+        // Still EXPIRED (not offline-grace) well before the 3-day cap.
+        advanceSec = 24L * 3600L
+        now += advanceSec
+        elapsed += advanceSec * 1000L
+        val later = mgr.refreshOfflineState()
+        assertFalse(later.isVip)
+        assertEquals(LicenseStatus.EXPIRED, later.status)
+    }
+
+    @Test
     fun resignedApkDropsVipCleanlyWithoutCrash() {
         val kp = generateMockKeyPair()
         val storage = InMemoryStorage()

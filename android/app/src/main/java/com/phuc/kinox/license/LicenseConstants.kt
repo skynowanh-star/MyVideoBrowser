@@ -21,8 +21,15 @@ object LicenseConstants {
     const val BIT_FULL_ADBLOCK = 1 shl 14         // 16384: mức chặn quảng cáo đầy đủ
     const val BIT_INTRO_SKIP = 1 shl 15           // 32768: nhảy intro tùy chỉnh
 
-    // Offline grace ceiling: 3 days monotonic + 60s UI remaining ticker
+    // Offline grace ceiling while the key is still entitled: 3 days
+    // monotonic + 60s UI remaining ticker. This cap does NOT extend a
+    // key past its real expiry (see POST_EXPIRY_OFFLINE_GRACE_SEC).
     const val OFFLINE_GRACE_MAX_SEC = 3L * 24L * 3600L // 259,200s
+    // Phúc chốt 25/12: after the REAL key expiry, offline VIP may run
+    // at most 5 more minutes, then it auto-revokes to Free — even if
+    // the signed token / 3-day offline ceiling would run longer.
+    // While still entitled, the 3-day offline cap above is unchanged.
+    const val POST_EXPIRY_OFFLINE_GRACE_SEC = 5L * 60L // 300s
     const val CLOCK_ROLLBACK_TOLERANCE_SEC = 300L      // 5 minutes
     const val VIP_TICKER_INTERVAL_MS = 60_000L         // 60 seconds
 

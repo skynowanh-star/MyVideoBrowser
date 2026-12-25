@@ -183,22 +183,23 @@ class LicenseApiClient(
 
             // Real entitlement expiry vs token/offline expiry are different
             // values: expires_at is the real key expiry (epoch ms on the
-            // backend), while rs256_exp/token exp may be capped at the
-            // 3-day offline/recheck window. Taking rs256_exp first (old
-            // code) displayed the offline cap as the real expiry
-            // (30-day key shown as +3 days). Normalize ms->s for every
-            // field and keep the LATEST candidate as the real expiry;
-            // the native gate still decides VIP from the signed token.
-            val exp = listOf("expires_at", "expiresAt", "rs256_exp", "exp")
-                .mapNotNull { field ->
-                    if (json.has(field)) {
-                        json.optLong(field, 0L).takeIf { it > 0L }
-                            ?.let { LicenseConstants.normalizeEpochSec(it) }
-                    } else {
-                        null
-                    }
+            // backend), while rs256_exp/token exp is the signed-token /
+            // 3-day offline window. expires_at wins in BOTH directions:
+            // a 30-day key must not display the +3-day token cap, and a
+            // key expiring before the token cap must not be extended to
+            // that cap (post-expiry offline grace is only 5 minutes).
+            // rs256_exp/exp are fallback only when the server sent no
+            // real expiry. Normalize ms->s for every field; the native
+            // gate still decides VIP from the signed token.
+            fun epochField(field: String): Long? =
+                if (json.has(field)) {
+                    json.optLong(field, 0L).takeIf { it > 0L }
+                        ?.let { LicenseConstants.normalizeEpochSec(it) }
+                } else {
+                    null
                 }
-                .maxOrNull()
+            val exp = epochField("expires_at") ?: epochField("expiresAt")
+                ?: epochField("rs256_exp") ?: epochField("exp")
             val recheckBy = when {
                 json.has("recheck_by") -> json.optLong("recheck_by", 0L).takeIf { it > 0 }
                 json.has("recheckBy") -> json.optLong("recheckBy", 0L).takeIf { it > 0 }

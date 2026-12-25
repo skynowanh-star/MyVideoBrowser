@@ -340,7 +340,7 @@ class LicenseManager(
         return applyVerifyResult(
             res, deviceId, savedKey, recheckBySec, clock.lastVerifiedServerSec,
             realExpiresAtEpochSec = LicenseConstants.normalizeEpochSec(storage.getRealExpiresAtEpochSec()),
-            nowEpochSec = clock.nowEpochSec
+            nowEpochSec = effectiveNowSec(clock)
         )
     }
 
@@ -357,14 +357,28 @@ class LicenseManager(
             return cur
         }
         val clock = sampleMonotonicClock()
+        val nowSec = effectiveNowSec(clock)
+        // Real expiry + 5 minutes is a hard revoke deadline, even when
+        // the native token / 3-day offline ceiling is still running.
+        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), nowSec) ||
+            isBeyondPostExpiryGrace(cur.expiresAtEpochSec, nowSec)
+        ) {
+            return refreshOfflineState()
+        }
         val live = verifier.evaluateLiveStatus(clock.nowEpochSec, clock.elapsedMsSinceVerify)
         if (live.isVipActive) {
             // vipRemainingSec is the REAL entitlement remaining (from the
-            // server expiry in state), not the native token remaining
-            // which stops at the 3-day offline cap. Offline remaining
-            // stays the separate native value.
-            val realRemainingSec = (cur.expiresAtEpochSec - clock.nowEpochSec).coerceAtLeast(0L)
-            val displayVipRemainingSec = maxOf(live.vipRemainingSec, realRemainingSec)
+            // server expiry in state), not the native token remaining:
+            // the token may stop at the 3-day offline cap (30-day key)
+            // or run past a sooner real expiry (then only the 5-minute
+            // post-expiry grace remains). Offline remaining stays the
+            // separate native value.
+            val displayVipRemainingSec = if (cur.expiresAtEpochSec > 0L) {
+                effectiveRemainingSec(cur.expiresAtEpochSec, nowSec)
+            } else {
+                live.vipRemainingSec
+            }
+            val inPostExpiryGrace = cur.expiresAtEpochSec > 0L && nowSec >= cur.expiresAtEpochSec
             return updateState(
                 cur.copy(
                     tier = LicenseTier.VIP,
@@ -374,7 +388,11 @@ class LicenseManager(
                     offlineRemainingSec = live.offlineRemainingSec,
                     serverTimeAnchorSec = clock.lastVerifiedServerSec,
                     signatureTrusted = true,
-                    statusMessage = "VIP KinoX còn ${formatVipRemaining(displayVipRemainingSec)}"
+                    statusMessage = if (inPostExpiryGrace) {
+                        "Key đã hết hạn — offline thêm tối đa 5 phút, còn ${formatVipRemaining(displayVipRemainingSec)} rồi về Free."
+                    } else {
+                        "VIP KinoX còn ${formatVipRemaining(displayVipRemainingSec)}"
+                    }
                 )
             )
         }
@@ -469,6 +487,13 @@ class LicenseManager(
     fun isVipActiveNow(): Boolean {
         if (!verifier.isSignatureTrusted()) return false
         val clock = sampleMonotonicClock()
+        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), effectiveNowSec(clock)) ||
+            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, effectiveNowSec(clock))
+        ) {
+            // Real expiry + 5m passed: revoke even if native token lives on.
+            refreshOfflineState()
+            return false
+        }
         val active = verifier.isVipActive(clock.nowEpochSec, clock.elapsedMsSinceVerify)
         if (!active && _state.value.isVip) {
             refreshOfflineState()
@@ -480,6 +505,13 @@ class LicenseManager(
     fun hasFeature(bitMask: Int): Boolean {
         if (!verifier.isSignatureTrusted()) return false
         val clock = sampleMonotonicClock()
+        if (isBeyondPostExpiryGrace(storage.getRealExpiresAtEpochSec(), effectiveNowSec(clock)) ||
+            isBeyondPostExpiryGrace(_state.value.expiresAtEpochSec, effectiveNowSec(clock))
+        ) {
+            // Real expiry + 5m passed: revoke even if native token lives on.
+            refreshOfflineState()
+            return false
+        }
         val allowed = verifier.checkVipFeatureAllowed(bitMask, clock.nowEpochSec, clock.elapsedMsSinceVerify)
         if (!allowed && _state.value.isVip) {
             // Gracefully sync UI state & downgrade to Free if expired or offline ceiling just passed
@@ -492,6 +524,41 @@ class LicenseManager(
     fun hasGlassTransparency(): Boolean = hasFeature(LicenseConstants.BIT_GLASS_TRANSPARENCY)
     fun hasFullAdBlock(): Boolean = hasFeature(LicenseConstants.BIT_FULL_ADBLOCK)
     fun hasIntroSkip(): Boolean = hasFeature(LicenseConstants.BIT_INTRO_SKIP)
+
+    /**
+     * Effective "now" in server-epoch seconds: wall delta and monotonic
+     * elapsed since verify, whichever advanced further. A frozen/rolled
+     * wall clock must not stretch VIP (or the 5-minute post-expiry
+     * grace) beyond monotonic time; rollback samples (elapsed < 0)
+     * keep their fail-closed native handling.
+     */
+    private fun effectiveNowSec(clock: MonotonicClockSample): Long {
+        if (clock.elapsedMsSinceVerify < 0L) return clock.nowEpochSec
+        val monotonicNowSec = if (clock.lastVerifiedServerSec > 0L) {
+            clock.lastVerifiedServerSec + clock.elapsedMsSinceVerify / 1000L
+        } else {
+            clock.nowEpochSec
+        }
+        return maxOf(clock.nowEpochSec, monotonicNowSec)
+    }
+
+    /** True once real expiry + 5-minute offline grace has fully passed. */
+    private fun isBeyondPostExpiryGrace(realExpiresAtSec: Long, nowSec: Long): Boolean {
+        val expSec = LicenseConstants.normalizeEpochSec(realExpiresAtSec)
+        return expSec > 0L &&
+            nowSec >= expSec + LicenseConstants.POST_EXPIRY_OFFLINE_GRACE_SEC
+    }
+
+    /**
+     * Entitlement remaining for display/isVip: time to the real expiry,
+     * then only the remaining post-expiry grace (never token time).
+     */
+    private fun effectiveRemainingSec(expiresAtSec: Long, nowSec: Long): Long = when {
+        expiresAtSec <= 0L -> 0L
+        nowSec < expiresAtSec -> expiresAtSec - nowSec
+        else -> (expiresAtSec + LicenseConstants.POST_EXPIRY_OFFLINE_GRACE_SEC - nowSec)
+            .coerceAtLeast(0L)
+    }
 
     /** Offline recheck deadline: (anchor, anchor + 3d]; anything else
      *  (missing, already passed, or the real expiry sent by mistake)
@@ -528,12 +595,15 @@ class LicenseManager(
                     elapsedMsSinceVerify = 0L,
                     recheckByEpochSec = recheckBy
                 )
-                // Real expiry from the server (expires_at), falling back to
-                // the signed token exp only when the server sent nothing later.
-                val realExpiresAtSec = maxOf(
-                    apiResult.expiresAtEpochSec?.let { LicenseConstants.normalizeEpochSec(it) } ?: 0L,
-                    LicenseConstants.normalizeEpochSec(verifyRes.expiryEpochSec)
-                )
+                // Real expiry from the server (expires_at) is authoritative
+                // in both directions; signed token exp is fallback only
+                // when the server sent no real expiry. Never max() them:
+                // that would extend a soon-expiring key to the token /
+                // 3-day offline cap instead of real expiry + 5 minutes.
+                val realExpiresAtSec =
+                    apiResult.expiresAtEpochSec?.let { LicenseConstants.normalizeEpochSec(it) }
+                        ?.takeIf { it > 0L }
+                        ?: LicenseConstants.normalizeEpochSec(verifyRes.expiryEpochSec)
                 val stillEntitled = realExpiresAtSec > anchorServerSec &&
                     (verifyRes.rawMask and LicenseConstants.KINOX_MASK) != 0 &&
                     verifyRes.status in setOf(
@@ -617,32 +687,64 @@ class LicenseManager(
     ): LicenseUiState {
         val masked = maskKey(key)
         // Displayed expiry/remaining always come from the real server
-        // expiry; the signed token exp may stop at the 3-day offline cap
-        // and must not be shown as the key expiry. Native status still
-        // alone decides whether VIP features are unlocked.
-        val displayExpiresAtSec = maxOf(
-            LicenseConstants.normalizeEpochSec(realExpiresAtEpochSec),
-            LicenseConstants.normalizeEpochSec(res.expiryEpochSec)
-        )
+        // expiry when known; the signed token exp is fallback only. The
+        // token may stop at the 3-day offline cap (30-day key) or run
+        // past a sooner real expiry — neither may move the real expiry.
+        // Native status still gates features, and real expiry + 5
+        // minutes hard-revokes VIP even if native is still ACTIVE.
+        val displayExpiresAtSec =
+            LicenseConstants.normalizeEpochSec(realExpiresAtEpochSec).takeIf { it > 0L }
+                ?: LicenseConstants.normalizeEpochSec(res.expiryEpochSec)
         val realRemainingSec = (displayExpiresAtSec - nowEpochSec).coerceAtLeast(0L)
         val stillEntitled = displayExpiresAtSec > nowEpochSec
+        val beyondPostExpiryGrace = isBeyondPostExpiryGrace(displayExpiresAtSec, nowEpochSec)
+        val inPostExpiryGrace = !stillEntitled && !beyondPostExpiryGrace && displayExpiresAtSec > 0L
+        fun expiredState() = LicenseUiState(
+            tier = LicenseTier.FREE,
+            status = LicenseStatus.EXPIRED,
+            effectiveMask = 0,
+            rawMask = res.rawMask,
+            expiresAtEpochSec = displayExpiresAtSec,
+            recheckByEpochSec = recheckBySec,
+            serverTimeAnchorSec = serverAnchorSec,
+            vipRemainingSec = 0L,
+            offlineRemainingSec = 0L,
+            deviceId = deviceId,
+            maskedKey = masked,
+            isBusy = false,
+            statusMessage = "Key VIP đã hết hạn — đã chuyển về bản Free.",
+            signatureTrusted = true
+        )
         val next = when (res.status) {
-            LicenseConstants.NATIVE_STATUS_ACTIVE -> LicenseUiState(
-                tier = LicenseTier.VIP,
-                status = LicenseStatus.ACTIVE,
-                effectiveMask = res.effectiveMask,
-                rawMask = res.rawMask,
-                expiresAtEpochSec = displayExpiresAtSec,
-                recheckByEpochSec = recheckBySec,
-                serverTimeAnchorSec = serverAnchorSec,
-                vipRemainingSec = maxOf(res.vipRemainingSec, realRemainingSec),
-                offlineRemainingSec = res.offlineRemainingSec,
-                deviceId = deviceId,
-                maskedKey = masked,
-                isBusy = false,
-                statusMessage = "VIP KinoX còn ${formatVipRemaining(maxOf(res.vipRemainingSec, realRemainingSec))}",
-                signatureTrusted = true
-            )
+            LicenseConstants.NATIVE_STATUS_ACTIVE -> if (beyondPostExpiryGrace) {
+                expiredState()
+            } else {
+                val remainingSec = if (displayExpiresAtSec > 0L) {
+                    effectiveRemainingSec(displayExpiresAtSec, nowEpochSec)
+                } else {
+                    res.vipRemainingSec
+                }
+                LicenseUiState(
+                    tier = LicenseTier.VIP,
+                    status = LicenseStatus.ACTIVE,
+                    effectiveMask = res.effectiveMask,
+                    rawMask = res.rawMask,
+                    expiresAtEpochSec = displayExpiresAtSec,
+                    recheckByEpochSec = recheckBySec,
+                    serverTimeAnchorSec = serverAnchorSec,
+                    vipRemainingSec = remainingSec,
+                    offlineRemainingSec = res.offlineRemainingSec,
+                    deviceId = deviceId,
+                    maskedKey = masked,
+                    isBusy = false,
+                    statusMessage = if (inPostExpiryGrace) {
+                        "Key đã hết hạn — offline thêm tối đa 5 phút, còn ${formatVipRemaining(remainingSec)} rồi về Free."
+                    } else {
+                        "VIP KinoX còn ${formatVipRemaining(remainingSec)}"
+                    },
+                    signatureTrusted = true
+                )
+            }
             LicenseConstants.NATIVE_STATUS_EXPIRED -> if (stillEntitled) {
                 // Signed token hit its offline-capped exp but the real key
                 // expiry is still in the future: this is the 3-day offline
@@ -665,24 +767,16 @@ class LicenseManager(
                     signatureTrusted = true
                 )
             } else {
-                LicenseUiState(
-                    tier = LicenseTier.FREE,
-                    status = LicenseStatus.EXPIRED,
-                    effectiveMask = 0,
-                    rawMask = res.rawMask,
-                    expiresAtEpochSec = displayExpiresAtSec,
-                    recheckByEpochSec = recheckBySec,
-                    serverTimeAnchorSec = serverAnchorSec,
-                    vipRemainingSec = 0L,
-                    offlineRemainingSec = 0L,
-                    deviceId = deviceId,
-                    maskedKey = masked,
-                    isBusy = false,
-                    statusMessage = "Key VIP đã hết hạn — đã chuyển về bản Free.",
-                    signatureTrusted = true
-                )
+                // Native token expired at/after the real expiry. The
+                // 5-minute grace is a ceiling, not an extension past a
+                // native token that already ended: Free now.
+                expiredState()
             }
-            LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED -> LicenseUiState(
+            LicenseConstants.NATIVE_STATUS_OFFLINE_EXPIRED -> if (beyondPostExpiryGrace) {
+                // Past real expiry + 5m the key itself is done; do not
+                // report the 3-day offline ceiling / online recovery.
+                expiredState()
+            } else LicenseUiState(
                 tier = LicenseTier.FREE,
                 status = LicenseStatus.OFFLINE_GRACE_EXCEEDED,
                 effectiveMask = 0,
@@ -695,10 +789,13 @@ class LicenseManager(
                 deviceId = deviceId,
                 maskedKey = masked,
                 isBusy = false,
-                statusMessage = if (stillEntitled) {
-                    "VIP còn ${formatVipRemaining(realRemainingSec)} — quá trần offline 3 ngày hoặc lệch giờ, kết nối mạng để đồng bộ khôi phục VIP (chưa hết hạn thật)."
-                } else {
-                    "Quá trần offline 3 ngày hoặc lệch giờ — đã hạ về Free. Có mạng sẽ tự khôi phục VIP."
+                statusMessage = when {
+                    stillEntitled ->
+                        "VIP còn ${formatVipRemaining(realRemainingSec)} — quá trần offline 3 ngày hoặc lệch giờ, kết nối mạng để đồng bộ khôi phục VIP (chưa hết hạn thật)."
+                    inPostExpiryGrace ->
+                        "Key đã hết hạn và quá trần offline — đã hạ về Free."
+                    else ->
+                        "Quá trần offline 3 ngày hoặc lệch giờ — đã hạ về Free. Có mạng sẽ tự khôi phục VIP."
                 },
                 signatureTrusted = true
             )

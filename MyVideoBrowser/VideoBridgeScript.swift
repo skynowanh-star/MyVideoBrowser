@@ -1024,7 +1024,7 @@ enum VideoBridgeScript {
     })();
     """#
 
-    /// ONE Cốc Cốc-style glass pill (PiP only; Trình phát button removed) on window.top
+    /// ONE Cốc Cốc-style glass pill (Trình phát thin-line icon + PiP) on window.top
     /// that jumps to the video nearest the viewport centre (playing
     /// first), pinned outside its bottom-right edge — inside for tall
     /// vertical clips. Social feeds keep muted/loop short clips.
@@ -1140,7 +1140,11 @@ enum VideoBridgeScript {
           }, true);
           return b;
         };
+        const sep = document.createElement('div');
+        sep.style.cssText = 'all:initial;width:1px;height:18px;background:rgba(255,255,255,0.28);';
         pill.append(
+          mkBtn('<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5.8v12.4c0 .8.9 1.3 1.6.9l9.7-6.2c.6-.4.6-1.4 0-1.8L10.6 4.9C9.9 4.5 9 5 9 5.8z"/></svg><span>Trình phát</span>', 'Trình phát', 'launch'),
+          sep,
           mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff"/></svg>', 'Ghim PiP', 'pip')
         );
         shadow.appendChild(pill);

@@ -24,6 +24,8 @@ targets:
       path: MyVideoBrowser/Info.plist
       properties:
         CFBundleDisplayName: KinoX
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSFaceIDUsageDescription: KinoX dùng Face ID để khóa ứng dụng và bảo vệ lịch sử duyệt web của bạn.
         UILaunchScreen: {}
         UIApplicationSceneManifest:

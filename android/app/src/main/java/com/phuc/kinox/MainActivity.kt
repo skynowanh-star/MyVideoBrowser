@@ -15,6 +15,9 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,6 +35,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.phuc.kinox.license.KinoXFeature
+import com.phuc.kinox.license.KinoXVipGate
+import com.phuc.kinox.license.LicenseManager
+import com.phuc.kinox.license.LicenseStatus
+import com.phuc.kinox.license.VipLicenseSheet
 import kotlinx.coroutines.*
 import com.google.gson.Gson
 import com.google.gson.JsonParser
@@ -54,7 +62,7 @@ data class DetectedVideo(
 
 class MainActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
-    private lateinit var webView: WebView
+    @Volatile private lateinit var webView: WebView
     private lateinit var home: ScrollView
     private var homeGlow: View? = null
     private lateinit var addressBar: LinearLayout
@@ -64,6 +72,8 @@ class MainActivity : AppCompatActivity() {
     // v1.2.2: đang cuộn thì đóng băng BlurView realtime (gốc bóng ma/trùng khung),
     // dừng cuộn ~300ms mới bật lại; overlay tĩnh giữ thanh đọc được lúc cuộn.
     private var isScrolling = false
+    private var menuOpenFreeze = false
+    private var settingsSheets = 0
     private var scrollStopRunnable: Runnable? = null
     private val glassBackdrops = mutableListOf<GlassBackdropView>()
     private var cutoutInset = 0
@@ -71,7 +81,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toolbarWrap: FrameLayout
     private lateinit var urlField: EditText
     private lateinit var progress: ProgressBar
-    private lateinit var floatingBtn: Button
+    private lateinit var floatingBtn: PlayerGlassButton
+    private var nativePlayerWebView: WebView? = null
+    private var nativePlayerOpening = false
     private lateinit var pinBtn: ImageButton
     private lateinit var reloadBtn: ImageButton
     private lateinit var addressPill: LinearLayout
@@ -81,6 +93,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webContainer: FrameLayout
     private var nextEpisodeUrl: String? = null
     private var theaterPlaying = false
+    private val videoButtonCycle = VideoButtonCycle()
+    private val buttonTick = Runnable { renderVideoButton() }
+    private var rectRequestedAt = -1000L
+    private var touchVideoX = 0f
+    private var touchVideoY = 0f
+    private var touchStartedInVideo = false
+    private var suggestionTask: Runnable? = null
+    private var videoRect: FloatArray? = null // l,t,r,b,innerW,innerH
+    private var videoRectPlaying = false
+    private var videoRectAt = 0L
     private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
     private var homeHeaderGroup: LinearLayout? = null
@@ -93,6 +115,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var currentUserAgent = ""
     @Volatile private var blobOnlySource = false
     private var barsHidden = false
+    private var islandSavedUrl: String? = null // v1.2.7 Dynamic Island: giữ URL đầy đủ khi thu gọn
+    private var lastIslandToggleAt = 0L
+    private var toolbarHidden = false // v1.3.3: thanh đáy ẩn/hiện riêng theo cuộn
+    private var toolbarScrollAccum = 0
     private var scrollAccum = 0
     private var statusInset = 0
     private var navInset = 0
@@ -103,15 +129,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var theaterContainer: FrameLayout
     private var theaterWebView: WebView? = null
     private var theaterStartAt = 0.0
+    private var theaterAttempt = 0L
+    private var theaterTimeout: Runnable? = null
+    private lateinit var theaterLoading: ProgressBar
+    private var theaterReady = false
+    private var theaterStartedAt = 0L
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        resumeBrowserAfterNative()
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
-            toast("Đang chuyển sang chế độ Theater...")
+            android.util.Log.d("KinoX", "Native fallback received")
             val at = result.data?.getDoubleExtra("startAt", videoTime) ?: videoTime
             enterTheater(at)
         } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
             result.data?.getStringExtra("nextUrl")?.let { openNextEpisode(it) }
-        }
+        } else if (::webView.isInitialized && !theater) cleanupAfterPlayerExit()
     }
     @Volatile private var streamPriority = Int.MAX_VALUE
     private var videoTime = 0.0; private var videoDuration = 0.0
@@ -126,11 +158,118 @@ class MainActivity : AppCompatActivity() {
     private var lastProxyProfileHost = ""
     private var proxyReloadGuardUntil = 0L
     private val handler = Handler(Looper.getMainLooper())
+    private val IMG_EXT_RE = Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""")
+    private val STREAM_JUNK_RE = Regex("(trailer|thumb|poster|/ads?/|ad[-_]|analytics|favicon)")
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private lateinit var licenseManager: LicenseManager
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var homeVipBadge: TextView? = null
+    private var vipStateCollectorJob: Job? = null
+    private var lastOnlineReverifyMs = 0L
+    private var validatedLicenseNetwork: Network? = null
+    private var licenseRecoveryJob: Job? = null
+
+    private fun updateHomeVipBadge() {
+        val badge = homeVipBadge ?: return
+        if (!::licenseManager.isInitialized) return
+        val st = licenseManager.state.value
+        // Display only: the process ticker derives this checked state; WebView gates still enforce native deadlines.
+        val isVip = st.isVip
+        val (text, fg, bg) = when {
+            isVip -> Triple(
+                "★ VIP • còn ${LicenseManager.formatVipRemaining(st.vipRemainingSec)}",
+                Color.parseColor("#10B981"),
+                Color.argb(42, 16, 185, 129)
+            )
+            st.status == LicenseStatus.TAMPERED_RESIGNED -> Triple(
+                "⚠ Chữ ký APK không hợp lệ • Bản Free",
+                Color.parseColor("#EF4444"),
+                Color.argb(42, 239, 68, 68)
+            )
+            st.status == LicenseStatus.OFFLINE_GRACE_EXCEEDED -> Triple(
+                "Bản Free • Quá hạn offline 3 ngày",
+                Color.parseColor("#F59E0B"),
+                Color.argb(42, 245, 158, 11)
+            )
+            st.status == LicenseStatus.EXPIRED -> Triple(
+                "Bản Free • VIP đã hết hạn",
+                Color.parseColor("#F59E0B"),
+                Color.argb(42, 245, 158, 11)
+            )
+            else -> Triple(
+                "★ Bản Free • Kích hoạt VIP",
+                Color.parseColor("#F59E0B"),
+                Color.argb(38, 245, 158, 11)
+            )
+        }
+        if (badge.text.toString() == text && badge.currentTextColor == fg && badge.background != null) return
+        badge.text = text
+        badge.setTextColor(fg)
+        badge.background = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(bg)
+            setStroke(1, Color.argb(95, Color.red(fg), Color.green(fg), Color.blue(fg)))
+        }
+    }
+
+    private fun effectiveGlassTransparency(): Int =
+        KinoXVipGate.effectiveGlassTransparency(
+            Prefs.glassTransparency,
+            if (::licenseManager.isInitialized) licenseManager.hasGlassTransparency() else false
+        )
+
+    private fun effectiveIntroSkip(): Int =
+        KinoXVipGate.effectiveIntroSkipSeconds(
+            Prefs.introSkip,
+            if (::licenseManager.isInitialized) licenseManager.hasIntroSkip() else false
+        )
+
+    private fun openVipSheet(feature: KinoXFeature? = null) {
+        freezeSettingsSheet(true)
+        VipLicenseSheet.show(this, scope, highlightFeature = feature, onDismiss = { freezeSettingsSheet(false) }) {
+            applyEffectiveVipState()
+        }
+    }
+
+    /** Áp lại trạng thái Free/VIP êm ái, không làm kẹt Theater hoặc Sniffer đang chạy. */
+    private fun applyEffectiveVipState() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            runCatching { updateHomeVipBadge() }
+            runCatching { applyGlassTransparency() }
+            runCatching { glassBackdrops.forEach { it.transparency = effectiveGlassTransparency() / 100f } }
+            runCatching { BypassManager.apply() }
+            if (::theaterOverlay.isInitialized) theaterOverlay.updateIntroSkip()
+            runCatching { updateShield() }
+        }
+    }
+
+    private fun triggerBackgroundOnlineRecovery(force: Boolean = false) {
+        if (!::licenseManager.isInitialized || !licenseManager.hasSavedKey()) return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (cm?.let { it.getNetworkCapabilities(it.activeNetwork) }
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return
+        if (licenseRecoveryJob?.isActive == true || licenseManager.state.value.isBusy) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && lastOnlineReverifyMs > 0L && now - lastOnlineReverifyMs < 30_000L) return
+        lastOnlineReverifyMs = now
+        licenseRecoveryJob = lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { licenseManager.reverifyOnline() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                licenseManager.refreshOfflineState()
+            }
+            applyEffectiveVipState()
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); Prefs.init(this)
+        licenseManager = LicenseManager.getInstance(this)
+        licenseManager.onTierChanged = { applyEffectiveVipState() }
         // sessionId Sniffer bền: bắt đầu từ bộ đếm đã lưu, phiên mới không trùng id phiên cũ.
         playbackSessionId = Prefs.sessionCounter
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -162,23 +301,23 @@ class MainActivity : AppCompatActivity() {
             try {
                 runCatching { AdBlockManager.init() }
                 WatchHistoryManager.load(); SpeedDialManager.load(); DownloadManager.init(this@MainActivity)
-                if (BypassManager.mode != BypassMode.OFF) BypassManager.apply()
-                if (Prefs.remoteBlocklistUrl.startsWith("https://"))
-                    runCatching { RemoteBlocklist.refresh() }
+                if (BypassManager.effectiveMode() != BypassMode.OFF) BypassManager.apply()
             } catch (e: Exception) { }
-            withContext(Dispatchers.Main) { buildHome(); updateShield(); syncAddressChrome() }
+            // Local home/history is usable before any remote blocklist or license sync.
+            withContext(Dispatchers.Main) {
+                applyGlassTransparency(); buildHome(); updateShield(); syncAddressChrome()
+                triggerBackgroundOnlineRecovery()
+            }
+            if (licenseManager.hasFullAdBlockFast() && Prefs.remoteBlocklistUrl.startsWith("https://"))
+                runCatching { RemoteBlocklist.refresh() }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             statusInset = bars.top; navInset = bars.bottom; cutoutInset = maxOf(bars.left, bars.right)
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             layoutBars()
-            if (Prefs.addressBottom && ime > 0) {
-                (addressBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = ime + dp(8)
-                toolbarWrap.visibility = View.INVISIBLE
-            } else {
-                if (!theater && customView == null) toolbarWrap.visibility = View.VISIBLE
-            }
+            if (!theater && customView == null) toolbarWrap.visibility =
+                if (ime > 0 || toolbarHidden) View.INVISIBLE else View.VISIBLE
             addressBar.requestLayout(); toolbarWrap.requestLayout(); insets
         }
         ViewCompat.requestApplyInsets(root)
@@ -222,33 +361,52 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    /** Dimensity/Mali kén RenderEffect blur realtime: giữ kính scrim tĩnh + viền,
+     *  đẹp gần như cũ nhưng không ăn frame GPU. */
+    private val isMaliDimensity: Boolean by lazy {
+        val soc = (if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "") +
+            Build.HARDWARE + Build.BOARD + Build.MANUFACTURER
+        val v = soc.lowercase()
+        v.contains("dimensity") || v.contains("mediatek") || v.contains("mt6") ||
+            v.contains("mt8") || v.contains("mt9") || v.contains("mali")
+    }
     /** Kính lỏng xuyên thấu theo mẫu: nền trong suốt + sheen chéo + viền
      *  gradient 1.2dp/viền mảnh 0.5dp + bóng (GlassBackdropView).
      *  Không RenderEffect blur tự thân (cắt/mờ mép pill, không blur được nền sau). */
     private fun glassBackdrop(radiusDp: Int): GlassBackdropView = GlassBackdropView(this, Theme.dark(this)).apply {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        fastScrim = Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
-        transparency = Prefs.glassTransparency / 100f
+        fastScrim = isMaliDimensity || Build.VERSION.SDK_INT < 31 || am.isLowRamDevice ||
+            !(::licenseManager.isInitialized && licenseManager.hasGlassTransparency())
+        transparency = effectiveGlassTransparency() / 100f
+        agslEnabled = false // AGSL mỗi lần vẽ kính, lợi ích hình ảnh nhỏ, tắt cho mượt
         glassBackdrops.add(this)
     }
     /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
      *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12.
      *  Overlay/radius theo slider xuyên thấu: càng trong overlay càng nhẹ, blur càng sâu. */
     private fun blurOverlayColor(): Int {
-        val t = Prefs.glassTransparency / 100f
+        val t = effectiveGlassTransparency() / 100f
         return if (Theme.dark(this))
             Color.argb((40f - t * 34f).toInt().coerceIn(6, 40), 18, 24, 38)
         else Color.argb((52f - t * 42f).toInt().coerceIn(10, 52), 255, 255, 255)
     }
-    private fun blurRadiusFor(): Float = 6f + Prefs.glassTransparency / 100f * 12f
+    private fun blurRadiusFor(): Float = 4f + effectiveGlassTransparency() / 100f * 8f // cap thấp: blur realtime là tốn GPU nhất
     /** Áp slider kính ngay cho thanh URL + thanh tab đáy (BlurView + viền khúc xạ). */
     private fun applyGlassTransparency() {
-        val t = Prefs.glassTransparency / 100f
+        val t = effectiveGlassTransparency() / 100f
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
             blur.setOverlayColor(blurOverlayColor())
             blur.setBlurRadius(blurRadiusFor())
         }
+        // v1.3.3: thanh đáy nền đục hơn hẳn, hết trong suốt đè thumbnail.
+        toolbarBlur?.setOverlayColor(if (Theme.dark(this)) Color.argb(185, 15, 20, 32) else Color.argb(200, 255, 255, 255))
         rimOverlays.forEach { it.transparency = t }
+        val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
+        val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        glassBackdrops.forEach {
+            it.agslEnabled = false
+            it.fastScrim = isMaliDimensity || !glassVip || Build.VERSION.SDK_INT < 31 || am2.isLowRamDevice
+        }
         blurEnabledState = null; refreshBlurState()
     }
     private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
@@ -329,16 +487,20 @@ class MainActivity : AppCompatActivity() {
     /** Tắt blur khi video đang phát/máy yếu để tránh rớt FPS/đen video; overlay giữ nguyên. */
     private fun refreshBlurState() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val videoActive = ::floatingBtn.isInitialized && videoDuration > 0 &&
-            floatingBtn.visibility == View.VISIBLE
-        val enabled = !am.isLowRamDevice && !videoActive && !isScrolling
+        // videoRectPlaying giữ trạng thái phát kể cả khi pill đã tự ẩn;
+        // trước đây pill ẩn -> blur realtime bật lại giữa video, ăn frame.
+        val videoActive = videoRectPlaying || (videoDuration > 0 && (detectedVideos.isNotEmpty() || blobOnlySource))
+        // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
+        val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
+        val enabled = !nativePlayerOpening && nativePlayerWebView == null && glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
         if (blurEnabledState == enabled) return
         blurEnabledState = enabled
-        listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
+        listOfNotNull(toolbarBlur).forEach { blur ->
             blur.setBlurEnabled(enabled)
-            // Khi tắt blur, controller không vẽ overlay nữa nên giữ overlay bằng background.
+            val isToolbar = blur === toolbarBlur
             blur.setBackgroundColor(when {
                 enabled -> Color.TRANSPARENT
+                isToolbar -> if (Theme.dark(this)) Color.argb(225, 15, 20, 32) else Color.argb(235, 255, 255, 255)
                 isScrolling -> if (Theme.dark(this)) Color.argb(165, 18, 24, 38)
                     else Color.argb(175, 255, 255, 255)
                 else -> blurOverlayColor()
@@ -360,7 +522,7 @@ class MainActivity : AppCompatActivity() {
         scrollStopRunnable = r
         handler.postDelayed(r, 300)
     }
-    private fun onPageScroll(dy: Int) {
+    private fun onPageScroll(dy: Int, scrollY: Int = -1) {
         if (dy != 0 && !theater && customView == null) markScrolling()
         if (theater || customView != null || ::urlField.isInitialized && urlField.hasFocus()) return
         // Home KHÔNG auto-hide: cuộn/layout Home từng kích hoạt ẩn thanh ngay khi mở app
@@ -368,27 +530,68 @@ class MainActivity : AppCompatActivity() {
         if (::home.isInitialized && home.visibility == View.VISIBLE) {
             if (barsHidden) setBarsHidden(false); scrollAccum = 0; return
         }
-        if (abs(dy) < dp(12) && !barsHidden) { /* delta nhỏ: tích lũy */ }
-        scrollAccum += dy
-        if (scrollAccum > dp(90) && !barsHidden) { scrollAccum = 0; setBarsHidden(true) }
-        else if (dy < -dp(12) && barsHidden) { scrollAccum = 0; setBarsHidden(false) }
-        else if ((dy > 0 && scrollAccum < 0) || (dy < 0 && scrollAccum > 0)) scrollAccum = dy
-        refreshBlurState()
+        // v1.3.3 (Phúc chốt): Island nhỏ cố định giữa trên khi vào web,
+        // KHÔNG tự bung khi cuộn/về đầu trang; chỉ chạm Island mới bung nhập.
+        // URL is fixed; only the bottom toolbar responds to scrolling.
+        // Thanh đáy hysteresis riêng: cuộn xuống sâu ẩn, cuộn lên hiện lại.
+        toolbarScrollAccum += dy
+        if (toolbarScrollAccum > dp(64) && (scrollY < 0 || scrollY > 120)) { toolbarScrollAccum = 0; setToolbarHidden(true) }
+        else if (toolbarScrollAccum < -dp(40)) { toolbarScrollAccum = 0; setToolbarHidden(false) }
+        else if ((dy > 0 && toolbarScrollAccum < 0) || (dy < 0 && toolbarScrollAccum > 0)) toolbarScrollAccum = dy
     }
+    // v1.2.7 (Phúc chốt): thanh URL KHÔNG ẩn hẳn — thu gọn kiểu Dynamic Island:
+    // viên thuốc nhỏ giữa trên chỉ hiện domain ngắn, chạm vào bung full để nhập,
+    // cuộn lên đầu trang tự bung lại. Chỉ animate scale/alpha 220ms, không layout
+    // lại liên tục nên không giật/nóng.
     private fun setBarsHidden(hidden: Boolean) {
-        barsHidden = hidden
-        val bottom = Prefs.addressBottom
-        addressBar.animate().translationY(if (hidden) (if (bottom) dp(70) else -dp(70)).toFloat() else 0f)
-            .alpha(if (hidden) 0f else 1f).setDuration(220).start()
-        if (::toolbarWrap.isInitialized) toolbarWrap.animate()
-            .translationY(if (hidden) dp(80).toFloat() else 0f)
-            .alpha(if (hidden) 0f else 1f).setDuration(220).start()
+        // QA8: never collapse the URL on a normal page.
+        barsHidden = false
+        if (::addressBar.isInitialized && !theater && customView == null && home.visibility != View.VISIBLE)
+            showFixedAddress()
+    }
+    // v1.3.3: thanh đáy tự ẩn cuộn xuống / hiện cuộn lên, tách khỏi Island.
+    private fun setToolbarHidden(hidden: Boolean) {
+        if (toolbarHidden == hidden || !::toolbarWrap.isInitialized) return
+        toolbarHidden = hidden
+        if (hidden) toolbarWrap.animate().translationY(dp(90).toFloat()).alpha(0f)
+            .setDuration(200).withEndAction { if (toolbarHidden) toolbarWrap.visibility = View.INVISIBLE }.start()
+        else { toolbarWrap.visibility = View.VISIBLE
+            toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(200).start() }
+    }
+    // Vào web: Island nhỏ cố định ngay giữa trên, không chờ cuộn.
+    private fun collapseIslandFixed() = showFixedAddress()
+    private fun showFixedAddress() {
+        barsHidden = false; islandSavedUrl = null
+        addressBar.animate().cancel()
+        addressBar.scaleX = 1f; addressBar.scaleY = 1f
+        addressBar.alpha = 1f; addressBar.translationY = 0f
+        urlField.isFocusable = true; urlField.isFocusableInTouchMode = true
+        urlField.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+        (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT
+        addressBar.visibility = if (theater || customView != null) View.GONE else View.VISIBLE
+        layoutBars()
+    }
+    private fun shortDomain(raw: String): String {
+        val host = runCatching { android.net.Uri.parse(
+            if (raw.contains("://")) raw else "https://$raw").host }.getOrNull()
+        return host?.removePrefix("www.")?.removePrefix("m.")?.takeIf { it.isNotBlank() } ?: raw.take(16)
+    }
+    // Chạm viên thuốc thu gọn -> bung full + focus nhập URL.
+    private fun expandIslandForEdit() {
+        if (!barsHidden) return
+        scrollAccum = 0; lastIslandToggleAt = 0; setBarsHidden(false)
+        urlField.postDelayed({
+            urlField.requestFocus(); urlField.selectAll()
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .showSoftInput(urlField, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }, 190) // bung xong mới focus+IME
     }
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(incognito: Boolean = false): WebView = WebView(this).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
+        if (!incognito) settings.cacheMode = WebSettings.LOAD_DEFAULT // cache trang/stream, load lại nhanh
         settings.allowContentAccess = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.setSupportMultipleWindows(true)
@@ -401,10 +604,16 @@ class MainActivity : AppCompatActivity() {
         }
         applyWebPrefs(this)
         webViewClient = client; webChromeClient = chrome
-        addJavascriptInterface(Bridge(), "KinoXBridge")
+        addJavascriptInterface(Bridge(this), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
-        setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        setOnScrollChangeListener { _, _, scrollY, _, oldY -> onPageScroll(scrollY - oldY) }
+        // Không setLayerType HARDWARE cho WebView: ép buffer offscreen full màn,
+        // WebView tự tăng tốc phần cứng, layer thừa gây lag/nhiệt.
+        // Viewport căn giữa full width: không vệt đen lệch một bên.
+        isHorizontalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+        translationX = 0f; scaleX = 1f; scaleY = 1f
+        setPadding(0, 0, 0, 0)
+        setOnScrollChangeListener { _, _, scrollY, _, oldY -> if (::webView.isInitialized && this === webView) onPageScroll(scrollY - oldY, scrollY) }
         visibility = View.GONE
     }
 
@@ -418,10 +627,28 @@ class MainActivity : AppCompatActivity() {
             wv.settings.loadWithOverviewMode = true
         } else {
             wv.settings.userAgentString = defaultUa
-            wv.settings.useWideViewPort = false
-            wv.settings.loadWithOverviewMode = false
+            // Wide viewport + overview: trang vừa đúng bề ngang, không dồn lệch/cắt mép.
+            wv.settings.useWideViewPort = true
+            wv.settings.loadWithOverviewMode = true
         }
+        wv.settings.textZoom = 100
+        wv.translationX = 0f; wv.scaleX = 1f; wv.scaleY = 1f
     }
+    /** Chống lệch khung: meta viewport device-width + body không tràn ngang. */
+    private val viewportGuardJs: String =
+        "(function(){try{var m=document.querySelector('meta[name=viewport]');" +
+        "if(!m){m=document.createElement('meta');m.name='viewport';" +
+        "(document.head||document.documentElement).appendChild(m);}" +
+        "if(!/width=device-width/.test(m.content||''))" +
+        "m.content='width=device-width,initial-scale=1,viewport-fit=cover';" +
+        "var st=document.getElementById('kinox-viewport');" +
+        "if(!st){st=document.createElement('style');st.id='kinox-viewport';" +
+        "(document.head||document.documentElement).appendChild(st);" +
+        "st.textContent='html,body{margin:0!important;padding-left:0!important;" +
+        "padding-right:0!important;max-width:100%!important;overflow-x:hidden!important}';}" +
+        "if(document.documentElement.scrollLeft)document.documentElement.scrollLeft=0;" +
+        "if(document.body&&document.body.scrollLeft)document.body.scrollLeft=0;" +
+        "}catch(e){}})();"
     private fun forceDarkJs(): String = if (Prefs.forceDarkWeb && !theater)
         """(function(){var st=document.getElementById('kinox-force-dark');if(!st){st=document.createElement('style');st.id='kinox-force-dark';(document.head||document.documentElement).appendChild(st);}st.textContent='html{filter:invert(90%) hue-rotate(180deg)!important;background:#111!important}img,video,picture,iframe,canvas{filter:invert(100%) hue-rotate(180deg)!important}';})();"""
     else """(function(){var st=document.getElementById('kinox-force-dark');if(st)st.remove();})();"""
@@ -455,6 +682,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val onHome = home.visibility == View.VISIBLE
+        // v1.3.2: Home đã có ô tìm kiếm riêng, ẩn thanh URL trùng; chỉ hiện khi
+        // chạm ô Home để nhập (urlField focus) hoặc đã vào web (hideHome).
+        if (::addressBar.isInitialized && onHome && !(::urlField.isInitialized && urlField.hasFocus()))
+            addressBar.visibility = View.GONE
         if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         updateShield(); updateTabButton()
@@ -478,6 +709,7 @@ class MainActivity : AppCompatActivity() {
         resetDetectedVideos()
         videoTime = 0.0; videoDuration = 0.0; nextEpisodeUrl = null
         currentPageUrl = tab.url
+        currentUserAgent = tab.webView.settings.userAgentString
         floatingBtn.visibility = View.GONE
         urlField.setText(tab.url)
         if (tab.homeVisible || tab.url.isBlank()) showHome() else hideHome()
@@ -485,7 +717,7 @@ class MainActivity : AppCompatActivity() {
         if (!tab.homeVisible && tab.url.startsWith("http") && tab.webView.url.isNullOrBlank())
             tab.webView.loadUrl(tab.url)
         layoutBars(); syncAddressChrome(); saveSession()
-        if (!tab.homeVisible && tab.url.isNotBlank()) scanNextEpisode()
+        if (!tab.homeVisible && tab.url.isNotBlank()) { scanNextEpisode(); requestVideoRect() }
     }
     private fun closeTab(tab: BrowserTab) {
         val wasActive = tab.id == TabManager.activeId
@@ -557,7 +789,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildAddressBar() {
         addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false; clipToPadding = false; translationZ = dp(10).toFloat() }
         val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            elevation = dp(2).toFloat(); translationZ = dp(2).toFloat()
+            elevation = dp(4).toFloat(); translationZ = dp(4).toFloat()
             setPadding(dp(14), 0, dp(6), 0) }
         addressPill = pill
         bypassDot = View(this).apply {
@@ -570,13 +802,16 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE; contentDescription = "Ẩn danh"
         }
         pill.addView(incognitoIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(6) })
-        pill.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm" }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) })
+        pill.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Color.LTGRAY); contentDescription = "Tìm kiếm" }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) })
         urlField = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
-            setTextColor(Theme.text(this@MainActivity)); background = null; textSize = 15f
+            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY); background = null; textSize = 15f
             setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+            setSelectAllOnFocus(true) // chạm thanh URL: chọn hết ký tự, gõ đè luôn
+            setOnClickListener { if (barsHidden) expandIslandForEdit() else selectAll() }
             setOnEditorActionListener { _, _, _ -> navigate(urlField.text.toString()); true }
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -594,19 +829,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
         pill.addView(urlField, LinearLayout.LayoutParams(0, dp(44), 1f))
-        pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
+        pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Color.LTGRAY); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
         pill.addView(pinBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
-        reloadBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_reload); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Tải lại"; setPadding(dp(8), dp(8), dp(8), dp(8))
-            setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } }
+        reloadBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_reload); setColorFilter(Color.LTGRAY); background = null; visibility = View.GONE; contentDescription = "Tải lại"; setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener { urlField.clearFocus(); webView.reload() } }
         pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
         val pillWrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        addressBlur = realBlur(22); pillWrap.addView(addressBlur, FrameLayout.LayoutParams(-1, -1))
-        pillWrap.addView(RimOverlayView(22), FrameLayout.LayoutParams(-1, -1))
+        pillWrap.background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.rgb(31, 32, 37), Color.rgb(15, 16, 20), Color.rgb(28, 28, 33))).apply {
+            cornerRadius = dp(24).toFloat(); setStroke(dp(1), Color.rgb(161, 163, 172))
+        }
+        pillWrap.clipToOutline = true
         pillWrap.addView(pill, FrameLayout.LayoutParams(-1, -1))
-        addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(44)))
+        addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(48)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE }
         addressBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
+        addressBar.setOnClickListener { expandIslandForEdit() }
         root.addView(addressBar, FrameLayout.LayoutParams(-1, -2).apply { leftMargin = dp(16); rightMargin = dp(16) })
     }
     private fun navIconBtn(iconRes: Int, desc: String, click: () -> Unit) = ImageButton(this).apply {
@@ -656,11 +895,14 @@ class MainActivity : AppCompatActivity() {
         if (Theme.dark(this)) btnMoreMenu.setColorFilter(Color.WHITE)
         toolbar.addView(btnMoreMenu)
         wrap.addView(toolbar, FrameLayout.LayoutParams(-1, dp(54)))
+        wrap.setOnTouchListener { _, _ -> if (barsHidden) { scrollAccum = 0; setBarsHidden(false) }; false }
         root.addView(wrap, FrameLayout.LayoutParams(-1, dp(54), Gravity.BOTTOM).apply {
             leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(8) })
         updateShield()
     }
     private fun showUtilityMenu() {
+        menuOpenFreeze = true; blurEnabledState = null; refreshBlurState()
+        glassBackdrops.forEach { it.scrollingFreeze = true }
         // PopupWindow kính mờ chuẩn iOS: neo ngay trên góc phải nút •••, dùng cả ở Home lẫn WebView.
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
@@ -685,11 +927,18 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(dp(18), dp(18)))
             col.addView(r)
         }
-        // Thứ tự đúng iOS: Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
+        // Thứ tự đúng iOS: KinoX VIP / Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
+        val licMenuState = licenseManager.tickRemaining()
+        val vipNow = licMenuState.isVip && licenseManager.isVipActiveNow()
+        row(R.drawable.ic_menu_shield, "KinoX VIP",
+            if (vipNow) "VIP đang hoạt động • Còn ${LicenseManager.formatVipRemaining(licMenuState.vipRemainingSec)}"
+            else licMenuState.statusMessage, vipNow) {
+            openVipSheet()
+        }
         row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
         row(R.drawable.ic_menu_moon, "Ép nền tối web", null, Prefs.forceDarkWeb) { setForceDark(!Prefs.forceDarkWeb) }
         row(R.drawable.ic_menu_desktop, "Chế độ Máy tính", null, Prefs.desktopSite) { setDesktopSite(!Prefs.desktopSite) }
-        val bypassState = when (BypassManager.mode) {
+        val bypassState = when (BypassManager.effectiveMode()) {
             BypassMode.OFF -> "Tắt"; BypassMode.DPI -> "DPI"; else -> "Proxy" }
         row(R.drawable.ic_menu_shield, "Vượt chặn mạng", bypassState) { showSettings() }
         row(R.drawable.ic_menu_download, "Phim đã tải") {
@@ -698,22 +947,28 @@ class MainActivity : AppCompatActivity() {
         // Chặn QC 3 nấc + OFF, nhớ theo host; luôn hiện kể cả ở Home.
         val pageForQc = webView.url ?: currentPageUrl
         val hasPage = pageForQc.startsWith("http") && home.visibility != View.VISIBLE
-        val qcLevel = if (hasPage) AdBlockManager.levelFor(pageForQc) else Prefs.adBlockLevel
+        val qcLevel = if (hasPage) AdBlockManager.levelFor(pageForQc) else
+            KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLevel, licenseManager.hasFullAdBlock())
         row(R.drawable.ic_menu_shield, "Chặn quảng cáo — Trang này",
             if (hasPage) "Nấc: ${qcLevel.label} (chạm để đổi)" else "Mở trang web để chọn nấc cho trang đó",
             qcLevel != AdBlockLevel.OFF) {
             if (!hasPage) { toast("Mở trang web rồi chọn nấc chặn QC cho trang đó"); return@row }
             showAdBlockLevelDialog(pageForQc)
         }
-        // Hồ sơ Vượt chặn theo host: lưu mode hiện tại, quay lại host tự áp.
+        // Hồ sơ Vượt chặn theo host: lưu mode hiện tại, quay lại host tự áp (VIP bit12).
         val profile = if (hasPage) ProxyProfiles.profileFor(pageForQc) else null
         row(R.drawable.ic_menu_shield, "Hồ sơ Vượt chặn — Trang này",
             when {
                 !hasPage -> "Mở trang web để lưu hồ sơ cho trang đó"
+                !licenseManager.hasBypassProxyRelay() -> "VIP — lưu hồ sơ vượt chặn theo trang"
                 profile != null -> "Đã lưu: ${profile.name} (chạm để đổi/xóa)"
-                else -> "Chưa lưu — chạm để lưu mode ${BypassManager.mode.name} cho host này"
-            }, profile != null) {
+                else -> "Chưa lưu — chạm để lưu mode ${BypassManager.effectiveMode().name} cho host này"
+            }, profile != null && licenseManager.hasBypassProxyRelay()) {
             if (!hasPage) { toast("Mở trang web rồi lưu hồ sơ Vượt chặn cho trang đó"); return@row }
+            if (!licenseManager.hasBypassProxyRelay()) {
+                openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+                return@row
+            }
             showProxyProfileDialog(pageForQc)
         }
         val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
@@ -725,21 +980,32 @@ class MainActivity : AppCompatActivity() {
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
         val xOff = btnMoreMenu.width - menuWidth + dp(24)
         val yOff = -(col.measuredHeight + btnMoreMenu.height + dp(8))
+        popup.setOnDismissListener {
+            menuOpenFreeze = false
+            handler.postDelayed({ glassBackdrops.forEach { it.scrollingFreeze = false; it.invalidate() }
+                blurEnabledState = null; refreshBlurState() }, 300)
+        }
         popup.showAsDropDown(btnMoreMenu, xOff, yOff)
     }
     private fun showAdBlockLevelDialog(page: String) {
         val cur = AdBlockManager.levelFor(page)
+        val hasFull = licenseManager.hasFullAdBlock()
+        val vipSuffix = if (hasFull) "" else " [VIP]"
         val labels = arrayOf(
             "Tắt cho trang này (anti-adblock)", "Nhẹ — tracker/quảng cáo cơ bản",
-            "Vừa — thêm pop-under & lớp phủ", "Mạnh — thêm banner fixed/GIF",
-            if (cur == AdBlockLevel.OFF) "Bật nhanh lại nấc ${Prefs.adBlockLastLevel.label}"
+            "Vừa — thêm pop-under & lớp phủ$vipSuffix", "Mạnh — thêm banner fixed/GIF$vipSuffix",
+            if (cur == AdBlockLevel.OFF) "Bật nhanh lại nấc ${KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLastLevel, hasFull).label}"
             else "Tắt nhanh chặn QC trang này")
         AlertDialog.Builder(this).setTitle("Chặn quảng cáo — nấc ${cur.label}")
             .setItems(labels) { _, i ->
                 val next = when (i) {
                     0 -> AdBlockLevel.OFF; 1 -> AdBlockLevel.LIGHT
                     2 -> AdBlockLevel.MEDIUM; 3 -> AdBlockLevel.STRICT
-                    else -> if (cur == AdBlockLevel.OFF) Prefs.adBlockLastLevel else AdBlockLevel.OFF
+                    else -> if (cur == AdBlockLevel.OFF) KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLastLevel, hasFull) else AdBlockLevel.OFF
+                }
+                if (next.ordinal > AdBlockLevel.LIGHT.ordinal && !hasFull) {
+                    openVipSheet(KinoXFeature.FULL_ADBLOCK)
+                    return@setItems
                 }
                 AdBlockManager.setLevelForHost(page, next)
                 toast("Chặn QC trang này: ${next.label}")
@@ -747,18 +1013,22 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("Hủy", null).show()
     }
     private fun showProxyProfileDialog(page: String) {
+        if (!licenseManager.hasBypassProxyRelay()) {
+            openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+            return
+        }
         val host = AdBlockManager.hostOf(page)
         val cur = ProxyProfiles.profileFor(page)
         val labels = arrayOf(
-            "Lưu mode hiện tại (${BypassManager.mode.name}) cho $host",
+            "Lưu mode hiện tại (${BypassManager.effectiveMode().name}) cho $host",
             "Xóa hồ sơ của $host")
         AlertDialog.Builder(this)
             .setTitle("Hồ sơ Vượt chặn" + if (cur != null) " — đang lưu ${cur.name}" else "")
             .setItems(labels) { _, i ->
                 if (i == 0) {
-                    ProxyProfiles.save(page, BypassManager.mode)
+                    ProxyProfiles.save(page, BypassManager.effectiveMode())
                     lastProxyProfileHost = host
-                    toast("Đã lưu hồ sơ ${BypassManager.mode.name} cho $host")
+                    toast("Đã lưu hồ sơ ${BypassManager.effectiveMode().name} cho $host")
                 } else {
                     ProxyProfiles.clear(page)
                     if (lastProxyProfileHost == host) lastProxyProfileHost = ""
@@ -767,13 +1037,14 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("Hủy", null).show()
     }
     /** Điều hướng tới host có hồ sơ: tự áp mode qua BypassManager, guard chống reload-loop.
-     *  Đường proxy riêng của Trình phát (ProxyHttpDataSource) đọc BypassManager.currentProxy()
+     *  Đường proxy riêng của Trình phát (ProxyHttpDataSource) đọc BypassManager.currentProxyForPlayer()
      *  nên tự đi theo hồ sơ, không sửa luồng phát. */
     private fun maybeApplyProxyProfile(url: String?) {
+        if (!licenseManager.hasBypassProxyRelay()) return
         if (url.isNullOrBlank() || !url.startsWith("http")) return
         val host = AdBlockManager.hostOf(url); if (host.isBlank()) return
         val profile = ProxyProfiles.profileFor(url) ?: return
-        if (profile == BypassManager.mode || host == lastProxyProfileHost) return
+        if (profile == BypassManager.effectiveMode() || host == lastProxyProfileHost) return
         lastProxyProfileHost = host
         when {
             profile == BypassMode.AUTO_PROXY && BypassManager.autoHost.isBlank() -> huntProxy()
@@ -805,22 +1076,127 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels) { _, i -> openPlayer(videos[i]) }
             .setNegativeButton("Hủy", null).show()
     }
+    /** YouTube feed/trang chủ: ẩn nút Trình phát, chỉ /watch|/shorts|/live|/embed. */
+    private fun isYouTubeNonWatchPage(): Boolean {
+        val u = runCatching { Uri.parse(webView.url ?: currentPageUrl) }.getOrNull() ?: return false
+        val host = u.host ?: ""; val path = u.path ?: ""
+        return (host == "youtube.com" || host.endsWith(".youtube.com")) &&
+            !path.startsWith("/watch") && !path.startsWith("/shorts") &&
+            !path.startsWith("/live") && !path.startsWith("/embed")
+    }
+    private fun buttonAllowed(): Boolean =
+        ::floatingBtn.isInitialized && ::webView.isInitialized && ::home.isInitialized &&
+            home.visibility != View.VISIBLE && !theater && !nativePlayerOpening && nativePlayerWebView == null && customView == null && !isYouTubeNonWatchPage()
+
+    private fun showFloatingBtn() {
+        if (!buttonAllowed()) return
+        if (videoRect == null || android.os.SystemClock.uptimeMillis() - videoRectAt > 5000)
+            requestVideoRect()
+        else if (videoButtonCycle.phase(android.os.SystemClock.uptimeMillis()) != VideoButtonCycle.Phase.HIDDEN)
+            renderVideoButton()
+    }
+    private fun requestVideoRect() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - rectRequestedAt < 350L) return
+        rectRequestedAt = now
+        runCatching { webView.evaluateJavascript("if(window.__kinoxRect)window.__kinoxRect();", null) }
+    }
+    private fun videoBounds(): FloatArray? {
+        val r = videoRect ?: return null
+        if (android.os.SystemClock.uptimeMillis() - videoRectAt > 6500 || webView.width <= 0 || r[4] <= 0f) return null
+        val w = IntArray(2); val rootPos = IntArray(2)
+        webView.getLocationOnScreen(w); root.getLocationOnScreen(rootPos)
+        val scale = webView.width / r[4]
+        val x = (w[0] - rootPos[0]).toFloat()
+        val y = (w[1] - rootPos[1] + webView.paddingTop).toFloat()
+        return floatArrayOf(x + r[0]*scale, y + r[1]*scale, x + r[2]*scale, y + r[3]*scale)
+    }
+    private fun renderVideoButton() {
+        handler.removeCallbacks(buttonTick)
+        if (!::floatingBtn.isInitialized) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val phase = videoButtonCycle.phase(now)
+        val bounds = if (buttonAllowed()) videoBounds() else null
+        if (phase == VideoButtonCycle.Phase.HIDDEN || bounds == null) {
+            floatingBtn.visibility = View.GONE; return
+        }
+        val compact = phase == VideoButtonCycle.Phase.ICON
+        val width = dp(48)
+        val height = dp(48)
+        floatingBtn.compact = compact
+        var bottom = root.height - navInset
+        if (::toolbarWrap.isInitialized && toolbarWrap.visibility == View.VISIBLE && !toolbarHidden)
+            bottom = minOf(bottom, toolbarWrap.top)
+        val top = if (addressBar.visibility == View.VISIBLE) addressBar.bottom else statusInset
+        val pos = VideoButtonGeometry.inside(bounds[0], bounds[1], bounds[2], bounds[3],
+            root.width, top, bottom, width, height, dp(8), dp(48))
+        if (pos == null) floatingBtn.visibility = View.GONE
+        else {
+            val lp = floatingBtn.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != width || lp.height != height || lp.leftMargin != pos.first || lp.topMargin != pos.second) {
+                lp.width = width; lp.height = height; lp.leftMargin = pos.first; lp.topMargin = pos.second
+                floatingBtn.layoutParams = lp
+            }
+            floatingBtn.visibility = View.VISIBLE
+        }
+        videoButtonCycle.nextDelay(now)?.let { handler.postDelayed(buttonTick, it) }
+    }
+    private fun clearVideoButton() {
+        handler.removeCallbacks(buttonTick)
+        videoButtonCycle.reset(); videoRect = null; videoRectAt = 0; rectRequestedAt = -1000L
+        val wasPlaying = videoRectPlaying
+        videoRectPlaying = false
+        if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
+        if (wasPlaying && ::addressBar.isInitialized) refreshBlurState()
+    }
+    private fun touchInVideo(rawX: Float, rawY: Float): Boolean {
+        if (!buttonAllowed()) return false
+        val b = videoBounds() ?: return false
+        val origin = IntArray(2); root.getLocationOnScreen(origin)
+        val x = rawX - origin[0]; val y = rawY - origin[1]
+        if (addressBar.visibility == View.VISIBLE && x >= addressBar.left && x <= addressBar.right &&
+            y >= addressBar.top && y <= addressBar.bottom) return false
+        if (toolbarWrap.visibility == View.VISIBLE && !toolbarHidden && y >= toolbarWrap.top) return false
+        return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]
+    }
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchVideoX = ev.rawX; touchVideoY = ev.rawY
+                touchStartedInVideo = touchInVideo(ev.rawX, ev.rawY)
+            }
+            MotionEvent.ACTION_UP -> {
+                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                if (touchStartedInVideo && kotlin.math.abs(ev.rawX-touchVideoX) <= slop &&
+                    kotlin.math.abs(ev.rawY-touchVideoY) <= slop && touchInVideo(ev.rawX, ev.rawY)) {
+                    videoButtonCycle.touch(android.os.SystemClock.uptimeMillis()); renderVideoButton()
+                    requestVideoRect()
+                }
+                touchStartedInVideo = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                if (kotlin.math.abs(ev.rawX-touchVideoX) > slop || kotlin.math.abs(ev.rawY-touchVideoY) > slop)
+                    touchStartedInVideo = false
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> touchStartedInVideo = false
+        }
+        return super.dispatchTouchEvent(ev)
+    }
     private fun buildFloating() {
-        floatingBtn = Button(this).apply {
-            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 14f
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
-            compoundDrawablePadding = dp(6)
-            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(160, 13, 17, 26)); setStroke(2, Color.parseColor("#38BDF8")) }
-            visibility = View.GONE; setOnClickListener { openPlayer() }
+        floatingBtn = PlayerGlassButton(this).apply {
+            visibility = View.GONE
+            contentDescription = "Mở Trình phát KinoX"
+            setOnClickListener { openPlayer() }
             setOnLongClickListener { showVideoPicker(); true }
         }
-        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(44), Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(14); bottomMargin = dp(130) })
+        root.addView(floatingBtn, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.LEFT))
+        floatingBtn.elevation = dp(5).toFloat()
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
             onExit = { exitTheater() }
+            onControlsHidden = { restoreVideoImmersive() }
             onNextEpisode = { nextEpisodeUrl?.let { openNextEpisode(it) } }
             onDownload = { downloadCurrent() }
             onTogglePlay = { theaterCmd("playpause", 0.0) }
@@ -861,6 +1237,8 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
         }
         theaterContainer.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
+        theaterLoading = ProgressBar(this).apply { visibility = View.GONE }
+        theaterContainer.addView(theaterLoading, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
         root.addView(theaterContainer, FrameLayout.LayoutParams(-1, -1))
     }
     private fun theaterCmd(type: String, value: Double) {
@@ -874,29 +1252,50 @@ class MainActivity : AppCompatActivity() {
                 .setAspectRatio(android.util.Rational(16, 9)).build())
         } catch (e: Exception) { toast("Thiết bị không hỗ trợ PiP") }
     }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        restoreVideoImmersive()
+        // v1.2.9: xoay ngang/fullscreen ẩn bars hết đè video; dọc khôi phục + relayout hết lệch khung.
+        val landscape = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        if (::addressBar.isInitialized) addressBar.visibility =
+            if ((theater || customView != null) ||
+                (::home.isInitialized && home.visibility == View.VISIBLE &&
+                    !(::urlField.isInitialized && urlField.hasFocus()))) View.GONE else View.VISIBLE
+        if (::toolbarWrap.isInitialized) toolbarWrap.visibility =
+            if (theater || customView != null) View.GONE
+            else if (toolbarHidden) View.INVISIBLE else View.VISIBLE
+        if (!theater && customView == null && ::home.isInitialized && home.visibility != View.VISIBLE) showFixedAddress()
+        if (!landscape && ::toolbarWrap.isInitialized && !toolbarHidden) { toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f }
+        if (!theater && customView == null) runCatching { layoutBars() }
+        if (::theaterOverlay.isInitialized) { theaterOverlay.requestLayout(); theaterOverlay.invalidate() }
+        if (::floatingBtn.isInitialized) floatingBtn.requestLayout()
+    }
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean,
                                                newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (::theaterOverlay.isInitialized)
             theaterOverlay.visibility = if (isInPictureInPictureMode) View.GONE
-                else if (theater) View.VISIBLE else View.GONE
+                else if (theater && theaterReady) View.VISIBLE else View.GONE
+        if (!isInPictureInPictureMode) restoreVideoImmersive()
+    }
+    private fun restoreVideoImmersive() {
+        if ((theater || customView != null) && !isInPictureInPictureMode && !isFinishing) enterFullscreen()
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) restoreVideoImmersive()
     }
     private fun enterFullscreen() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val attrs = window.attributes
-            attrs.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            window.attributes = attrs
-        }
         if (::theaterContainer.isInitialized) theaterContainer.setPadding(0, 0, 0, 0)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsetsCompat.Type.systemBars())
-        }
+        immersiveVideo(window)
     }
     private fun exitFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, true)
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            window.attributes = attrs
+        }
         WindowInsetsControllerCompat(window, window.decorView)
             .show(WindowInsetsCompat.Type.systemBars())
     }
@@ -910,6 +1309,13 @@ class MainActivity : AppCompatActivity() {
             leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(120); gravity = Gravity.BOTTOM })
     }
     private fun showSuggestions(q: String) {
+        suggestionTask?.let { handler.removeCallbacks(it) }
+        if (!::suggestBox.isInitialized) return
+        if (q.isBlank() || !urlField.hasFocus()) { suggestBox.visibility = View.GONE; return }
+        val task = Runnable { if (urlField.hasFocus() && urlField.text.toString() == q) renderSuggestions(q) }
+        suggestionTask = task; handler.postDelayed(task, 120)
+    }
+    private fun renderSuggestions(q: String) {
         if (q.isBlank() || !urlField.hasFocus()) { suggestBox.visibility = View.GONE; return }
         val matches = (WatchHistoryManager.all().map { it.title to it.url } + SpeedDialManager.all().map { it.title to it.url })
             .filter { it.first.contains(q, true) || it.second.contains(q, true) }.distinctBy { it.second }.take(5)
@@ -926,25 +1332,27 @@ class MainActivity : AppCompatActivity() {
         suggestBox.visibility = View.VISIBLE
     }
     private fun layoutBars() {
-        val bottom = Prefs.addressBottom
-        // Edge-to-edge: cộng inset thật của status/nav bar, pill không bị cắt nửa.
+        val fullscreen = theater || customView != null
         val topSafe = if (statusInset > 0) statusInset else dp(24)
         val navSafe = if (navInset > 0) navInset else dp(24)
+        val topPad = topSafe + dp(56)
+        val botPad = navSafe + dp(70)
         (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
-            gravity = if (bottom) Gravity.BOTTOM else Gravity.TOP
-            topMargin = if (bottom) 0 else topSafe + dp(6)
-            bottomMargin = if (bottom) navSafe + dp(8) + dp(54) + dp(8) else 0 }
-        addressBar.requestLayout()
-        if (::toolbarWrap.isInitialized) {
-            (toolbarWrap.layoutParams as FrameLayout.LayoutParams).bottomMargin = navSafe + dp(8)
-            toolbarWrap.requestLayout()
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = topSafe + dp(4); bottomMargin = 0
+            leftMargin = maxOf(dp(12), cutoutInset); rightMargin = leftMargin
         }
-        val topPad = if (bottom) topSafe + dp(6) else topSafe + dp(56)
-        val botPad = if (bottom) navSafe + dp(124) else navSafe + dp(70)
-        TabManager.tabs.forEach { it.webView.setPadding(0, topPad, 0, 0) }; home.setPadding(0, topPad, 0, botPad)
-        if (::floatingBtn.isInitialized)
-            (floatingBtn.layoutParams as FrameLayout.LayoutParams).bottomMargin =
-                navSafe + if (bottom) dp(138) else dp(78)
+        addressBar.requestLayout()
+        (toolbarWrap.layoutParams as FrameLayout.LayoutParams).bottomMargin = navSafe + dp(8)
+        toolbarWrap.requestLayout()
+        // Separate the browser viewport from the address chrome; no overlay/padding trick.
+        val margin = if (fullscreen) 0 else topPad
+        val lp = webContainer.layoutParams as FrameLayout.LayoutParams
+        if (lp.topMargin != margin) { lp.topMargin = margin; webContainer.layoutParams = lp }
+        webContainer.setPadding(0, 0, 0, 0)
+        TabManager.tabs.forEach { if (it.webView.paddingTop != 0) it.webView.setPadding(0, 0, 0, 0) }
+        home.setPadding(0, topPad, 0, botPad)
+        if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE) renderVideoButton()
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -959,7 +1367,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun updateShield() {
         if (!::bypassDot.isInitialized) return
-        when (BypassManager.mode) {
+        when (BypassManager.effectiveMode()) {
             BypassMode.OFF -> bypassDot.visibility = View.GONE
             BypassMode.DPI -> {
                 bypassDot.visibility = View.VISIBLE
@@ -975,6 +1383,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Smart sniffer state (thread-safe) ----------
     private fun resetDetectedVideos() {
+        clearVideoButton()
         playbackSessionId++; Prefs.sessionCounter = playbackSessionId
         blobOnlySource = false
         detectedVideos.clear(); detectedVideoUrl = null
@@ -992,6 +1401,7 @@ class MainActivity : AppCompatActivity() {
     private fun upsertDetectedVideo(candidate: DetectedVideo): Boolean {
         if (candidate.url.isBlank() || isAdVideoUrl(candidate.url)) return false
         if (candidate.url.startsWith("blob:")) { blobOnlySource = true; return false }
+        if (!mediaCandidate(candidate.url)) return false
         if (candidate.sessionId != 0L && candidate.sessionId != playbackSessionId) return false
         if (candidate.pageUrl.isNotBlank() && currentPageUrl.isNotBlank() &&
             mainDomain(Uri.parse(candidate.pageUrl).host) != mainDomain(Uri.parse(currentPageUrl).host) &&
@@ -1017,6 +1427,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Home ----------
     private fun showHome() {
+        clearVideoButton()
         barsHidden = false; scrollAccum = 0
         // Start Page: ẩn addressBar, chỉ hiện khi chạm search giả / hideHome.
         if (::urlField.isInitialized && urlField.hasFocus()) {
@@ -1024,7 +1435,7 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
                 .hideSoftInputFromWindow(urlField.windowToken, 0)
         }
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
         addressBar.visibility = View.GONE
         toolbarWrap.animate().cancel(); toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f
         toolbarWrap.visibility = View.VISIBLE
@@ -1035,8 +1446,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun hideHome() {
         home.visibility = View.GONE; homeGlow?.visibility = View.GONE; webView.visibility = View.VISIBLE
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
-        addressBar.visibility = View.VISIBLE
+        collapseIslandFixed() // v1.3.3: vào web Island nhỏ cố định giữa trên
         activeTab()?.homeVisible = false
         syncAddressChrome()
     }
@@ -1060,11 +1470,27 @@ class MainActivity : AppCompatActivity() {
         })
         header.addView(label("Trình duyệt thông minh", 14f, Theme.sub(this)).apply {
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(22) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(10) }
+        })
+        homeVipBadge = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            isClickable = true
+            setOnClickListener { openVipSheet() }
+        }
+        updateHomeVipBadge()
+        header.addView(homeVipBadge, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(16)
         })
         val fakeSearch = FrameLayout(this).apply {
             isClickable = true; contentDescription = "Tìm kiếm hoặc nhập URL"
             elevation = dp(6).toFloat()
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat()
+                setColor(Color.argb(215, 18, 24, 38))
+                setStroke(1, Color.argb(90, 255, 255, 255)) }
             setOnClickListener {
                 homeHeaderGroup?.visibility = View.INVISIBLE
                 addressBar.visibility = View.VISIBLE
@@ -1082,9 +1508,9 @@ class MainActivity : AppCompatActivity() {
         }
         fakeRow.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_nav_search)
-            setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm"
+            setColorFilter(Color.WHITE); contentDescription = "Tìm kiếm"
         }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
-        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Theme.sub(this)),
+        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Color.WHITE),
             LinearLayout.LayoutParams(0, -2, 1f))
         fakeSearch.addView(fakeRow, FrameLayout.LayoutParams(-1, -1))
         header.addView(fakeSearch, LinearLayout.LayoutParams(-1, dp(48)).apply { bottomMargin = dp(28) })
@@ -1189,7 +1615,7 @@ class MainActivity : AppCompatActivity() {
     private fun togglePin() {
         val url = webView.url ?: return
         val pinned = SpeedDialManager.toggle(webView.title ?: "", url)
-        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Theme.sub(this)); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
+        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Color.LTGRAY); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
     }
 
     // ---------- Navigation ----------
@@ -1227,12 +1653,13 @@ class MainActivity : AppCompatActivity() {
         val saved = WatchHistoryManager.item(page)
         val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
-        val streamUrl = selected?.url ?: detectedVideoUrl
+        if (theater || nativePlayerOpening || nativePlayerWebView != null) return
+        val streamUrl = (selected?.url ?: detectedVideoUrl)?.takeIf { mediaCandidate(it) }
         if (streamUrl == null && blobOnlySource &&
             !page.contains("youtube.com") && !page.contains("facebook.com")) {
-            toast("Nguồn này chỉ phát được trên web"); enterTheater(startAt); return
+            enterTheater(startAt); return
         }
-        if (streamUrl == null && videoDuration <= 0) { toast("Chạm Play trên web 1 lần để nạp nguồn"); return }
+        if (streamUrl == null && videoDuration <= 0) { enterTheater(startAt); return }
         val session = ++playbackSessionId
         // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
         val useTheater = streamUrl == null ||
@@ -1247,56 +1674,114 @@ class MainActivity : AppCompatActivity() {
             val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: page
             putIfMissing("Origin", try { val u = Uri.parse(referer); "${u.scheme}://${u.host}" } catch (e: Exception) { "" })
             putIfMissing("User-Agent", webView.settings.userAgentString ?: "")
-            // Cookie khớp cả stream + iframe (Referer) + trang cha.
-            val cookie = runCatching {
-                listOfNotNull(CookieManager.getInstance().getCookie(streamUrl ?: ""),
-                    CookieManager.getInstance().getCookie(referer),
-                    CookieManager.getInstance().getCookie(page)).distinct().joinToString("; ")
-            }.getOrDefault("")
-            if (cookie.isNotBlank()) headers["Cookie"] = cookie
-            // Chỉ pause web, không sửa CSS/DOM thẻ video.
-            webView.evaluateJavascript(
-                "document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}});", null)
-            playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
-                putExtra("stream", streamUrl); putExtra("pageUrl", page)
-                putExtra("title", webView.title ?: "")
-                putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
-                putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
-                putExtra("startAt", startAt); putExtra("sessionId", session) })
+            // Do not leak parent-page cookies to an unrelated media host.
+            headers.keys.filter { it.equals("Cookie", true) || it.equals("Range", true) }.forEach { headers.remove(it) }
+            val cookie = runCatching { CookieManager.getInstance().getCookie(streamUrl!!) }.getOrNull()
+            if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
+            nativePlayerOpening = true
+            nativePlayerWebView = webView
+            refreshBlurState()
+            floatingBtn.visibility = View.GONE
+            val browser = webView
+            val launchPlayer = Runnable {
+                if (!nativePlayerOpening || nativePlayerWebView !== browser || isFinishing || isDestroyed) return@Runnable
+                nativePlayerOpening = false
+                browser.onPause()
+                try {
+                    playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
+                        putExtra("stream", streamUrl); putExtra("pageUrl", page)
+                        putExtra("incognito", isIncognitoActive())
+                        putExtra("title", browser.title ?: "")
+                        putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
+                        putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
+                        putExtra("startAt", startAt); putExtra("sessionId", session)
+                    })
+                } catch (_: Exception) {
+                    resumeBrowserAfterNative()
+                    toast("Không thể mở trình phát. Vui lòng thử lại.")
+                }
+            }
+            // Pause same-origin media and guard against page scripts immediately restarting it.
+            val frameHost = selected?.frameHost ?: detectedVideos.firstOrNull { it.url == streamUrl }?.frameHost.orEmpty()
+            browser.evaluateJavascript(suspendBrowserMediaJs(frameHost = frameHost), null)
+            handler.postDelayed(launchPlayer, 120)
         }
     }
+    private fun suspendBrowserMediaJs(frameHost: String = "", frameUrl: String = ""): String = """
+        (function(){
+          if(window.__kinoxSuspendMedia)return;
+          var stops=[], host=${Gson().toJson(frameHost)}, exact=${Gson().toJson(frameUrl)};
+          function stop(doc,depth){
+            if(depth>4)return;
+            try{doc.querySelectorAll('video,audio').forEach(function(v){
+              v.pause();var cb=function(){try{v.pause();}catch(e){}};
+              v.addEventListener('play',cb,true);stops.push(function(){v.removeEventListener('play',cb,true);});
+            });
+            doc.querySelectorAll('iframe').forEach(function(f){
+              try{
+                if(f.contentDocument){stop(f.contentDocument,depth+1);return;}
+                var u=new URL(f.src,doc.baseURI), r=f.getBoundingClientRect();
+                if(exact?u.href===exact:(host&&u.hostname===host&&r.width>=120&&r.height>=68)){
+                  var old=f.getAttribute('src');f.setAttribute('src','about:blank');
+                  stops.push(function(){if(f.isConnected&&f.getAttribute('src')==='about:blank'){
+                    if(old===null)f.removeAttribute('src');else f.setAttribute('src',old);}});
+                }
+              }catch(e){}
+            });
+            }catch(e){}
+          }
+          stop(document,0);
+          window.__kinoxSuspendMedia=function(){stops.forEach(function(f){f();});window.__kinoxSuspendMedia=null;};
+        })();
+    """.trimIndent()
+    private fun resumeBrowserAfterNative() {
+        nativePlayerOpening = false
+        val browser = nativePlayerWebView ?: return
+        nativePlayerWebView = null
+        runCatching { browser.onResume(); browser.evaluateJavascript("if(window.__kinoxSuspendMedia)window.__kinoxSuspendMedia();",null) }
+        blurEnabledState = null; refreshBlurState()
+    }
     private fun enterTheater(startAt: Double) {
-        theater = true; theaterStartAt = startAt; hideHome()
+        if (theater) return
+        theater = true; theaterStartAt = startAt; theaterReady = false; val attempt = ++theaterAttempt
+        theaterStartedAt = android.os.SystemClock.elapsedRealtime()
+        hideHome()
+        blurEnabledState = null; refreshBlurState()
         webView.visibility = View.VISIBLE
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addressBar.visibility = View.GONE; toolbarWrap.visibility = View.GONE
         floatingBtn.visibility = View.GONE; suggestBox.visibility = View.GONE
+        layoutBars()
         webView.setPadding(0, 0, 0, 0)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         theaterContainer.setBackgroundColor(Color.BLACK)
         theaterContainer.setPadding(0, 0, 0, 0)
         theaterContainer.visibility = View.VISIBLE
         enterFullscreen()
-        theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+        theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
+        theaterOverlay.updateIntroSkip()
         theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
-        theaterOverlay.update(videoTime, videoDuration, false)
-        runCatching { webView.evaluateJavascript(forceDarkJs(), null) }
+        theaterOverlay.update(videoTime, videoDuration, true)
+        theaterOverlay.visibility = View.GONE
+        theaterLoading.visibility = View.VISIBLE; theaterLoading.bringToFront()
+        val timeout = Runnable { if (theater && theaterAttempt == attempt && !theaterReady) failTheater() }
+        theaterTimeout = timeout; handler.postDelayed(timeout, 20000)
         registerTheaterPlayback()
         theaterOverlay.bringToFront()
-        toast("Theater KinoX" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
+        android.util.Log.d("KinoX", "Theater loading attempt=$attempt")
         // Tìm nguồn video: direct thì điều khiển webView chính, iframe thì nạp riêng
         // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
         val probe = """(function() {
           var v = window.__kinoxBestVideo || window.__kinoxLastPlayedVideo || document.querySelector('video');
-          if (v && (v.currentSrc || v.src)) return JSON.stringify({type: 'direct', time: v.currentTime || 0});
+          if (v && (v.currentSrc || v.src) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100)) return JSON.stringify({type: 'direct'});
           var iframes = Array.from(document.querySelectorAll('iframe'));
-          var best = iframes.filter(f => f.src && f.src.startsWith('http') && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
+          var best = iframes.filter(f => f.src && f.src.startsWith('http') && f.clientWidth>=120 && f.clientHeight>=68 && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
                             .sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
-          if (best) return JSON.stringify({type: 'iframe', src: best.src});
+          if (best) {try{if(new URL(best.src,location.href).origin===location.origin && best.contentDocument)return JSON.stringify({type:'direct'});}catch(e){} return JSON.stringify({type: 'iframe', src: best.src});}
           return JSON.stringify({type: 'none'});
         })();"""
         webView.evaluateJavascript(probe) { raw ->
-            if (!theater) return@evaluateJavascript
+            if (!theater || theaterAttempt != attempt) return@evaluateJavascript
             var type = "none"; var src = ""
             try {
                 val inner = JsonParser.parseString(raw).asString
@@ -1307,20 +1792,21 @@ class MainActivity : AppCompatActivity() {
             if (type == "iframe" && src.startsWith("http")) startTheaterWebView(src, startAt)
             else {
                 // Direct/none: container trong suốt để thấy webView chính bên dưới.
-                theaterContainer.setBackgroundColor(Color.TRANSPARENT)
                 webView.evaluateJavascript(theaterJs(startAt), null)
             }
-            theaterOverlay.bringToFront()
+            theaterLoading.bringToFront()
         }
     }
     @SuppressLint("SetJavaScriptEnabled")
     private fun startTheaterWebView(iframeSrc: String, startAt: Double) {
         destroyTheaterWebView()
+        runCatching { webView.evaluateJavascript(suspendBrowserMediaJs(frameUrl = iframeSrc), null) }
         runCatching { webView.onPause() }
         val tw = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.userAgentString = this@MainActivity.webView.settings.userAgentString
             settings.mediaPlaybackRequiresUserGesture = false
             settings.allowContentAccess = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
@@ -1346,7 +1832,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                     android.util.Log.e("KinoX", "theaterWebView render gone, didCrash=" + (detail?.didCrash() ?: false))
-                    runOnUiThread { if (theater) exitTheater() }
+                    runOnUiThread { if (theater) failTheater() }
                     return true
                 }
             }
@@ -1360,66 +1846,12 @@ class MainActivity : AppCompatActivity() {
         theaterWebView = tw
         theaterContainer.setBackgroundColor(Color.BLACK)
         theaterContainer.addView(tw, 0, FrameLayout.LayoutParams(-1, -1))
-        theaterOverlay.bringToFront()
+        theaterLoading.bringToFront()
         val referer = currentPageUrl.ifBlank { webView.url ?: "" }
         if (referer.isNotBlank()) tw.loadUrl(iframeSrc, mapOf("Referer" to referer))
         else tw.loadUrl(iframeSrc)
     }
-    private fun theaterWebJs(startAt: Double): String = """
-        (function(){
-          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,ytm-pivot-bar-renderer,'+
-            '.player-controls-content,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,'+
-            '.ytp-gradient-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.plyr__controls,'+
-            '.art-bottom,.art-controls,.dplayer-controller,video::-webkit-media-controls'+
-            '{display:none!important;opacity:0!important;pointer-events:none!important}'+
-            'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
-            'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
-            'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;'+
-            'background:#000!important;object-fit:var(--kinox-fit,contain)!important}';
-          function hideControls(){
-            try{
-              if(!document.getElementById('kinox-theater-style')){
-                var st=document.createElement('style');st.id='kinox-theater-style';
-                st.textContent=CSS;(document.head||document.documentElement).appendChild(st);
-              }
-            }catch(e){}
-          }
-          function report(v){
-            try{KinoXTheaterBridge.state(v.currentTime||0,v.duration||0,!!v.paused);}catch(e){}
-          }
-          var sought=false;
-          function arm(){
-            hideControls();
-            var v=document.querySelector('video');
-            if(!v)return;
-            window.__kinoxVideo=v;
-            v.controls=false;
-            if(!sought&&$startAt>0&&v.duration&&Math.abs((v.currentTime||0)-$startAt)>3){
-              try{v.currentTime=$startAt;sought=true;}catch(e){}
-            }
-            v.muted=false;v.volume=1.0;
-            if(v.paused){var p=v.play();if(p&&p.catch)p.catch(function(){});}
-            report(v);
-          }
-          window.__kinoxCmd=function(type,val){
-            var v=window.__kinoxVideo||document.querySelector('video');
-            if(!v)return;
-            try{
-              if(type==='playpause'){v.paused?v.play():v.pause();}else if(type==='play'){v.play();}
-              else if(type==='seekto'){v.currentTime=Math.min((v.duration||val)-1,Math.max(0,val));}
-              else if(type==='seekby'){v.currentTime=Math.min((v.duration||1e9)-1,Math.max(0,(v.currentTime||0)+val));}
-              else if(type==='rate'){v.playbackRate=val;}
-              else if(type==='pause'){v.pause();}
-              else if(type==='loop'){v.loop=!!val;}
-              else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}
-              report(v);
-            }catch(e){}
-          };
-          arm();
-          if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
-          window.__kinoxTheaterTimer=setInterval(arm,500);
-        })();
-    """.trimIndent()
+    private fun theaterWebJs(startAt: Double): String = theaterJs(startAt)
     private fun destroyTheaterWebView() {
         val tw = theaterWebView ?: return
         theaterWebView = null
@@ -1434,114 +1866,178 @@ class MainActivity : AppCompatActivity() {
     }
     private fun theaterJs(startAt: Double): String = """
         (function(){
-          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,ytm-pivot-bar-renderer,'+
-            '.player-controls-content,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,'+
-            '.ytp-gradient-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.plyr__controls,'+
-            '.art-bottom,.art-controls,.dplayer-controller,video::-webkit-media-controls'+
-            '{display:none!important;opacity:0!important;pointer-events:none!important}'+
-            'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
-            'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
-            'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;'+
-            'background:#000!important;object-fit:var(--kinox-fit,contain)!important}';
-          function hideControls(doc){
+          if(window.__kinoxTheaterToken===$theaterAttempt&&window.__kinoxTheaterTimer)return;
+          if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
+          if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();
+          window.__kinoxTheaterToken=$theaterAttempt;
+          var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0, frameReady=false, lastTime=-1, frameAsked=false;
+          var restore=[], cssDocs=[];
+          function remember(el){
+            if(!el||restore.some(function(r){return r.el===el;}))return;
+            restore.push({el:el,style:el.getAttribute('style'),poster:el.getAttribute('poster'),controls:el.hasAttribute('controls')});
+          }
+          function full(el){
+            remember(el);
+            el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
+              'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;background:#000!important;';
+          }
+          function find(doc,frames,depth){
+            if(depth>4)return [];
+            var all=[];
             try{
-              if(!doc.getElementById('kinox-theater-style')){
-                var st=doc.createElement('style');st.id='kinox-theater-style';
-                st.textContent=CSS;(doc.head||doc.documentElement).appendChild(st);
-              }
+              Array.from(doc.querySelectorAll('video')).forEach(function(q){
+                if(q.currentSrc||q.src||q.querySelector('source'))all.push({v:q,frames:frames});
+              });
+              Array.from(doc.querySelectorAll('iframe')).forEach(function(f){
+                try{if(f.contentDocument)all=all.concat(find(f.contentDocument,frames.concat(f),depth+1));}catch(e){}
+              });
             }catch(e){}
+            return all;
           }
-          function report(v){
-            try{KinoXTheaterBridge.state(v.currentTime||0,v.duration||0,!!v.paused);}catch(e){}
+          function report(){
+            if(!v)return;
+            try{KinoXTheaterBridge.state(token,v.currentTime||0,Number.isFinite(v.duration)?v.duration:0,!!v.paused,armed&&frameReady&&v.readyState>=2&&v.videoWidth>0);}catch(e){}
           }
-          function armVideo(v,doc){
-            window.__kinoxVideo=v;
-            hideControls(doc);
-            v.controls=false;
-            if($startAt>0&&Math.abs((v.currentTime||0)-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
-            v.muted=false;v.volume=1.0;
-            var p=v.play();if(p&&p.catch)p.catch(function(){v.muted=true;v.play();});
-            setTimeout(function(){v.muted=false;v.volume=1.0;
-              var b=doc.querySelector('.ytp-unmute,.ytm-mute-button[aria-pressed="true"],[aria-label="Unmute"],[aria-label="Bật tiếng"]');
-              if(b)b.click();},400);
-            if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
-            window.__kinoxTheaterTimer=setInterval(function(){
-              v.controls=false;hideControls(doc);report(v);
-            },500);
-            report(v);
+          function play(){
+            if(!v||!wantPlay||!v.paused||Date.now()-lastTry<1000)return;
+            lastTry=Date.now();try{var a=v.play();if(a&&a.catch)a.catch(function(){});}catch(e){}
           }
-          var v=window.__activeVideo||document.querySelector('video');
-          var el=v;
-          if(!el){
-            var fs=document.querySelectorAll('iframe');var best=null,ba=0;
-            fs.forEach(function(f){var r=f.getBoundingClientRect();var a=r.width*r.height;
-              if(a>ba){ba=a;best=f;}});
-            el=best;window.__kinoxIframe=best;
-          }
-          if(el){
-            if(el.dataset.kinoxOldCss===undefined)el.dataset.kinoxOldCss=el.style.cssText||'';
-            window.__kinoxTheaterEl=el;
-            el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;'+
-              'height:100vh!important;z-index:2147483647!important;background:#000!important;';
-          }
-          hideControls(document);
-          if(v){armVideo(v,document);}
-          else if(window.__kinoxIframe){
-            try{
-              var idoc=window.__kinoxIframe.contentDocument;
-              var iv=idoc&&idoc.querySelector('video');
-              if(iv)armVideo(iv,idoc);
-            }catch(e){/* iframe cross-origin: overlay vẫn chạy, lệnh qua postMessage */}
+          function arm(){
+            if(!v||!v.isConnected){
+              var list=find(document,[],0);
+              list.sort(function(a,b){
+                function score(x){var r=x.v.getBoundingClientRect();return (x.v.paused?0:1e9)+(x.v.readyState>=2?1e8:0)+r.width*r.height;}
+                return score(b)-score(a);
+              });
+              if(!list.length)return;
+              v=list[0].v;window.__kinoxVideo=v;window.__kinoxFrameChain=list[0].frames;sought=false;armed=false;frameReady=false;frameAsked=false;lastTime=-1;
+            }
+            if(!sought&&v.readyState>=1&&Number.isFinite(v.duration)){
+              sought=true;if($startAt>0&&$startAt<v.duration-1&&Math.abs(v.currentTime-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
+            }
+            play();
+            if(!armed&&v.readyState>=2&&v.videoWidth>0&&!v.paused&&!v.seeking){
+              window.__kinoxFrameChain.forEach(full);full(v);v.removeAttribute('poster');v.controls=false;
+              var d=v.ownerDocument,st=d.createElement('style');st.id='kinox-theater-style';
+              st.textContent='.ytp-chrome-top,.ytp-chrome-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.vjs-big-play-button,.jw-display,.plyr__controls,.plyr__control--overlaid,.art-controls,.dplayer-controller,video::-webkit-media-controls{display:none!important;pointer-events:none!important}';
+              (d.head||d.documentElement).appendChild(st);cssDocs.push(st);
+              v.style.setProperty('object-fit','contain','important');armed=true;lastTime=v.currentTime;
+               if(v.requestVideoFrameCallback&&!frameAsked){frameAsked=true;var target=v;
+                 target.requestVideoFrameCallback(function(){if(v===target&&window.__kinoxTheaterToken===token){frameReady=true;report();}});}
+             }
+             if(armed&&!frameAsked&&!v.paused&&!v.seeking&&v.readyState>=2&&lastTime>=0&&v.currentTime>lastTime+0.04){
+               frameReady=true;
+
+            }
+            report();
           }
           window.__kinoxCmd=function(type,val){
-            var vid=window.__kinoxVideo;
-            if(!vid&&window.__kinoxIframe){
-              try{vid=window.__kinoxIframe.contentDocument.querySelector('video');}catch(e){}
-            }
-            if(vid){
-              try{
-                if(type==='playpause'){vid.paused?vid.play():vid.pause();}else if(type==='play'){vid.play();}
-                else if(type==='seekto'){vid.currentTime=Math.min((vid.duration||val)-1,Math.max(0,val));}
-                else if(type==='seekby'){vid.currentTime=Math.min((vid.duration||1e9)-1,Math.max(0,(vid.currentTime||0)+val));}
-                else if(type==='rate'){vid.playbackRate=val;}
-                else if(type==='pause'){vid.pause();}
-                else if(type==='loop'){vid.loop=!!val;}
-                else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');
-                  try{vid.ownerDocument.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}catch(e){}}
-                report(vid);
-              }catch(e){}
-              return;
-            }
-            var f=window.__kinoxIframe;
-            if(f&&f.contentWindow){
-              try{f.contentWindow.postMessage({kinox:type,value:val},'*');}catch(e){}
-            }
+            if(!v)return;
+            try{
+              if(type==='playpause'){wantPlay=v.paused;wantPlay?v.play():v.pause();}
+              else if(type==='play'){wantPlay=true;v.play();}
+              else if(type==='pause'){wantPlay=false;v.pause();}
+              else if(type==='seekto'){v.currentTime=Math.max(0,Math.min(v.duration||val,val));}
+              else if(type==='seekby'){v.currentTime=Math.max(0,Math.min(v.duration||1e9,v.currentTime+val));}
+              else if(type==='rate'){v.playbackRate=val;}
+              else if(type==='loop'){v.loop=!!val;}
+              else if(type==='aspect'){v.style.setProperty('object-fit',val?'cover':'contain','important');}
+              report();
+            }catch(e){}
           };
+          window.__kinoxRestoreTheater=function(){
+            cssDocs.forEach(function(st){st.remove();});
+            restore.forEach(function(r){
+              if(r.style===null)r.el.removeAttribute('style');else r.el.setAttribute('style',r.style);
+              if(r.el.tagName==='VIDEO'){
+                if(r.poster===null)r.el.removeAttribute('poster');else r.el.setAttribute('poster',r.poster);
+                r.el.controls=r.controls;
+              }
+            });
+            window.__kinoxRestoreTheater=null;window.__kinoxVideo=null;window.__kinoxCmd=null;window.__kinoxTheaterToken=null;
+          };
+          arm();window.__kinoxTheaterTimer=setInterval(arm,350);
         })();
     """.trimIndent()
+    /** v1.3.0: thoát Trình phát/Theater dọn sạch PiP/miniplayer dính trên feed,
+        ẩn nút khi về feed, bars relayout không chồng chéo. */
+    private fun cleanupAfterPlayerExit() {
+        clearVideoButton()
+        if (isYouTubeNonWatchPage()) {
+            resetDetectedVideos(); videoTime = 0.0; videoDuration = 0.0
+            if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
+        }
+        runCatching { webView.evaluateJavascript(playerExitCleanupJs(), null) }
+        // Bars về trạng thái chuẩn, không Island/alpha/translation sót chồng nhau.
+        scrollAccum = 0; lastIslandToggleAt = 0; toolbarHidden = false; toolbarScrollAccum = 0
+        if (::home.isInitialized && home.visibility == View.VISIBLE) {
+            barsHidden = false; islandSavedUrl?.let { if (::urlField.isInitialized) urlField.setText(it); islandSavedUrl = null }
+            if (::addressBar.isInitialized) { addressBar.animate().cancel(); addressBar.scaleX = 1f; addressBar.scaleY = 1f; addressBar.alpha = 1f; addressBar.translationY = 0f; (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT; addressBar.visibility = View.GONE }
+        } else collapseIslandFixed() // v1.3.3: thoát player Island vẫn nhỏ cố định
+        if (::toolbarWrap.isInitialized) { toolbarWrap.animate().cancel()
+            toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f; toolbarWrap.visibility = View.VISIBLE }
+        layoutBars(); syncAddressChrome()
+    }
+    private fun playerExitCleanupJs(): String = """
+        (function(){
+          try{if(document.pictureInPictureElement&&document.exitPictureInPicture)document.exitPictureInPicture();}catch(e){}
+          try{if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();}catch(e){}
+          try{var st=document.getElementById('kinox-theater-style');if(st)st.remove();
+            document.documentElement.style.removeProperty('--kinox-fit');
+            document.documentElement.style.overflow='';document.body.style.overflow='';
+            var el=window.__kinoxTheaterEl;
+            if(el){el.style.cssText=el.dataset.kinoxOldCss||'';delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}
+          }catch(e){}
+          // Đóng miniplayer/PiP web dính trên feed (YouTube ytd/ytm-miniplayer).
+          try{
+            var feed=!location.pathname.startsWith('/watch')&&!location.pathname.startsWith('/shorts')&&
+              !location.pathname.startsWith('/live')&&!location.pathname.startsWith('/embed');
+            document.querySelectorAll('.ytp-miniplayer-close-button,[aria-label="Close miniplayer"],[aria-label="Đóng trình phát thu nhỏ"]')
+              .forEach(function(b){try{b.click();}catch(e){}});
+            document.querySelectorAll('ytd-miniplayer,ytm-miniplayer,.ytp-miniplayer-ui,.miniplayer')
+              .forEach(function(m){
+                m.querySelectorAll('video').forEach(function(v){try{v.pause();v.removeAttribute('src');v.load();}catch(e){}});
+                m.style.display='none';m.remove();
+              });
+            if(feed)document.querySelectorAll('video').forEach(function(v){
+              v.style.position='';v.style.inset='';v.style.width='';v.style.height='';
+              v.style.zIndex='';v.style.maxWidth='';v.style.maxHeight='';
+            });
+          }catch(e){}
+        })();
+    """.trimIndent()
+    override fun onResume() {
+        super.onResume()
+        // Quay lại từ PlayerActivity: dọn PiP/miniplayer + nút/bars như thoát Theater.
+        if (!theater && customView == null && ::webView.isInitialized && nativePlayerWebView == null && !nativePlayerOpening) cleanupAfterPlayerExit()
+        restoreVideoImmersive()
+    }
+    private fun failTheater() {
+        if (!theater) return
+        android.util.Log.w("KinoX", "Theater failed")
+        exitTheater()
+        toast("Không thể phát nguồn này, vui lòng đổi server khác")
+    }
     private fun exitTheater() {
+        theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+        theaterAttempt++; theaterReady = false
+        theaterLoading.visibility = View.GONE
         val hadTheaterWebView = theaterWebView != null
         theater = false
+        blurEnabledState = null; refreshBlurState()
         theaterOverlay.hide()
         destroyTheaterWebView()
         theaterContainer.visibility = View.GONE
         if (customView != null) chrome.onHideCustomView()
-        if (hadTheaterWebView) runCatching { webView.onResume() }
-        addressBar.visibility = View.VISIBLE; toolbarWrap.visibility = View.VISIBLE
+        if (hadTheaterWebView) runCatching { webView.onResume(); webView.evaluateJavascript("if(window.__kinoxSuspendMedia)window.__kinoxSuspendMedia();",null) }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         exitFullscreen()
-        layoutBars()
-        if (!hadTheaterWebView) webView.evaluateJavascript(
-            "(function(){if(window.__kinoxCmd)window.__kinoxCmd('rate',1);window.__kinoxCmd('loop',0);" +
-            "if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}" +
-            "var st=document.getElementById('kinox-theater-style');if(st)st.remove();" +
-            "document.documentElement.style.removeProperty('--kinox-fit');" +
-            "var el=window.__kinoxTheaterEl;if(el){el.style.cssText=el.dataset.kinoxOldCss||'';" +
-            "delete el.dataset.kinoxOldCss;window.__kinoxTheaterEl=null;}})();", null)
-        if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
-            floatingBtn.visibility = View.VISIBLE
+        cleanupAfterPlayerExit()
+        if (home.visibility != View.VISIBLE && !isYouTubeNonWatchPage() &&
+            (detectedVideoUrl != null || videoDuration > 0))
+            showFloatingBtn() // qua gate feed YouTube
         applyForceDarkAll()
-        if (!theaterPlaying) PlaybackControl.stop(this)
+        theaterPlaying = false; PlaybackControl.stop(this)
     }
     private fun registerTheaterPlayback() {
         PlaybackControl.handler = object : PlaybackControl.Handler {
@@ -1556,6 +2052,10 @@ class MainActivity : AppCompatActivity() {
         val stream = detectedVideoUrl
         if (stream.isNullOrBlank()) { toast("Chưa bắt được link phim để tải"); return }
         val headers = HashMap(detectedVideoHeaders)
+        // Refresh only when initiating a real download, not on every intercepted request.
+        headers.keys.filter { it.equals("Cookie", true) || it.equals("Range", true) }.forEach { headers.remove(it) }
+        runCatching { CookieManager.getInstance().getCookie(stream) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
         if (headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = currentPageUrl
         if (headers.keys.none { it.equals("User-Agent", true) })
             headers["User-Agent"] = webView.settings.userAgentString ?: ""
@@ -1627,9 +2127,11 @@ class MainActivity : AppCompatActivity() {
         if (currentUserAgent.isNotBlank()) m["User-Agent"] = currentUserAgent
         return m
     }
-    inner class Bridge {
+    inner class Bridge(private val owner: WebView) {
+        private fun active() = ::webView.isInitialized && owner === webView
         @JavascriptInterface fun videoDetected(time: Double, duration: Double) {
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 // v1.2.2: feed/trang chủ YouTube không hiện nút Trình phát
                 // (preview autoplay gây nhiễu + re-scan khi cuộn); chỉ trang xem.
                 val u = runCatching { Uri.parse(webView.url ?: "") }.getOrNull()
@@ -1641,7 +2143,7 @@ class MainActivity : AppCompatActivity() {
                     floatingBtn.visibility = View.GONE; return@runOnUiThread
                 }
                 videoTime = time; if (duration > 0) videoDuration = duration
-                if (home.visibility != View.VISIBLE && !theater && customView == null) floatingBtn.visibility = View.VISIBLE
+                if (home.visibility != View.VISIBLE && !theater && customView == null) showFloatingBtn()
                 val now = System.currentTimeMillis()
                 if (now - lastSave >= 5000 && !isIncognitoActive()) { lastSave = now
                     webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", time, duration) } }
@@ -1649,15 +2151,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
         @JavascriptInterface fun streamDetected(url: String, score: Int) {
+            if (!active()) return
             // score: m3u8 ~100, mp4 ~40 -> mp4 ngắn/lạ không ghi đè m3u8 chính.
-            val changed = upsertDetectedVideo(DetectedVideo(url = url, score = score))
+            val changed = upsertDetectedVideo(DetectedVideo(url = url, score = score, sessionId = playbackSessionId))
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                    detectedVideos.isNotEmpty()) showFloatingBtn()
                 if (changed) maybeAutoPlay()
             }
         }
         @JavascriptInterface fun streamDetectedCtx(url: String, score: Int, referer: String, origin: String) {
+            if (!active()) return
             val hdrs = mutableMapOf<String, String>()
             if (referer.isNotBlank()) hdrs["Referer"] = referer
             if (origin.isNotBlank()) hdrs["Origin"] = origin
@@ -1668,21 +2173,46 @@ class MainActivity : AppCompatActivity() {
                 pageUrl = currentPageUrl, frameHost = Uri.parse(referer).host ?: "",
                 sessionId = playbackSessionId))
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                    detectedVideos.isNotEmpty()) showFloatingBtn()
                 if (changed) maybeAutoPlay()
             }
         }
-        @JavascriptInterface fun blobDetected() { blobOnlySource = true }
-        @JavascriptInterface fun noVideoDetected() {
-            // Scan xác nhận không còn video hợp lệ (vd rời /watch về feed):
-            // ẩn nút, trừ khi đã bắt được stream thật (player iframe web phim).
+        @JavascriptInterface fun videoRect(l: Double, t: Double, r: Double, b: Double,
+                                           iw: Double, ih: Double, playing: Boolean, identity: String, frame: Boolean) {
             runOnUiThread {
-                if (detectedVideos.isEmpty() && !theater && customView == null)
-                    floatingBtn.visibility = View.GONE
+                if (!active()) return@runOnUiThread
+                if (frame && detectedVideos.isEmpty()) return@runOnUiThread
+                if (!listOf(l,t,r,b,iw,ih).all { it.isFinite() } || iw <= 0 || ih <= 0 ||
+                    r-l < 120 || b-t < 68 || isYouTubeNonWatchPage()) {
+                    clearVideoButton(); return@runOnUiThread
+                }
+                videoRect = floatArrayOf(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(), iw.toFloat(), ih.toFloat())
+                val changed = videoRectPlaying != playing
+                videoRectPlaying = playing; videoRectAt = android.os.SystemClock.uptimeMillis()
+                if (changed) refreshBlurState()
+                if (buttonAllowed()) {
+                    videoButtonCycle.observe(identity, videoRectAt)
+                    renderVideoButton()
+                }
             }
         }
+        @JavascriptInterface fun videoRectGone() {
+            runOnUiThread { if (active()) clearVideoButton() }
+        }
+        @JavascriptInterface fun pageScrolled(dy: Int, y: Int) {
+            runOnUiThread {
+                if (active() && webView.scrollY == 0 && y != 0)
+                    onPageScroll((dy * resources.displayMetrics.density).toInt(), 0)
+            }
+        }
+        @JavascriptInterface fun blobDetected() { if (active()) blobOnlySource = true }
+        @JavascriptInterface fun noVideoDetected() {
+            runOnUiThread { if (active() && videoRect == null && !theater && customView == null) clearVideoButton() }
+        }
         @JavascriptInterface fun videoCandidates(json: String) {
+            if (!active()) return
             try {
                 val arr = JsonParser.parseString(json).asJsonArray
                 for (el in arr) {
@@ -1700,14 +2230,24 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) { }
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    detectedVideos.isNotEmpty()) floatingBtn.visibility = View.VISIBLE
+                    detectedVideos.isNotEmpty()) showFloatingBtn()
             }
         }
     }
     inner class TheaterBridge {
-        @JavascriptInterface fun state(time: Double, duration: Double, paused: Boolean) {
+        @JavascriptInterface fun state(attempt: Long, time: Double, duration: Double, paused: Boolean, ready: Boolean) {
             runOnUiThread {
+                if (!theater || attempt != theaterAttempt) return@runOnUiThread
+                if (!theaterReady) {
+                    if (!ready) return@runOnUiThread
+                    theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+                    android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
+                    theaterLoading.visibility = View.GONE
+                    if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
+                    theaterOverlay.visibility = View.VISIBLE; theaterOverlay.bringToFront(); restoreVideoImmersive()
+                }
                 videoTime = time; if (duration > 0) videoDuration = duration
                 if (theater) theaterOverlay.update(time, duration, paused)
                 theaterPlaying = !paused
@@ -1718,8 +2258,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxScan)window.__kinoxScan();return;}window.__kinox=1;
-        try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
+    /** Quét nền delta: LIGHT/OFF 5000ms, Vừa/Mạnh 4000ms (luôn >=2500ms). */
+    private fun scanIntervalJs(): String {
+        val lv = AdBlockManager.levelFor(currentPageUrl)
+        val ms = if (lv.ordinal <= AdBlockLevel.LIGHT.ordinal) 8000 else 7000 // v1.2.9 máy yếu: quét thưa hơn
+        return "window.__kinoxScanMs=$ms;"
+    }
+    // v1.2.6: bắt cuộn trong trang (SPA như Google cuộn nội bộ, WebView scrollY=0)
+    // để thanh URL tự ẩn/hiện; throttle 100ms, chỉ báo khi delta đủ lớn.
+    private val scrollWatchJs = """(function(){if(window.__kinoxScroll)return;window.__kinoxScroll=1;
+var ly=window.scrollY||0,lt=0;window.addEventListener('scroll',function(){var y=window.scrollY||0;
+var dy=y-ly;ly=y;var n=Date.now();if(n-lt<100&&Math.abs(dy)<24)return;lt=n;
+try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive:true});})();"""
+    private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxRect)window.__kinoxRect();return;}window.__kinox=1;
+        var COMPAT=/(^|\.)google\.(com|[a-z]{2}|com\.[a-z]{2}|co\.[a-z]{2})$|(^|\.)facebook\.com$/i.test(location.hostname);
+        if(!COMPAT)try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
         Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
         document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(e){}
         var AD=['banner','ads','advert','promo','sponsor','popup','doubleclick','exoclick','gif','preview','short_ad','vast','vpaid'];
@@ -1772,31 +2325,75 @@ class MainActivity : AppCompatActivity() {
           if(v&&v.tagName==='VIDEO'){
             var all=document.querySelectorAll('video');
             if(!isAdBanner(v,all.length))window.__kinoxLastPlayedVideo=v;
-            setTimeout(function(){scan(true);},300);
+            report(srcOf(v),95);scan(true);setTimeout(function(){scan(true);},250);
           }
         },true);
-        function isStream(u){var s=String(u||'').toLowerCase();
-          return s.indexOf('.m3u8')>=0||s.indexOf('.mp4')>=0||s.indexOf('mpegurl')>=0||
-            s.indexOf('muxed')>=0||s.indexOf('playlist')>=0;}
+        function isStream(u){try{var p=new URL(u,location.href);return /^https?:$/.test(p.protocol)&&/\.(m3u8|mp4|webm)$/i.test(p.pathname);}catch(e){return false;}}
+        var recentMedia=new Map();
         function report(u,score){try{
           if(!u)return;
           if(String(u).indexOf('blob:')===0){KinoXBridge.blobDetected();return;}
-          if(isStream(u)&&!adUrl(u))
-            KinoXBridge.streamDetectedCtx(String(u),score,location.href,location.origin);}catch(e){}}
+          if(isStream(u)&&!adUrl(u)){
+            var href=new URL(u,location.href).href,now=Date.now(),old=recentMedia.get(href);
+            if(old&&now-old.at<1000&&old.score>=score)return;
+            if(recentMedia.size>=64)recentMedia.clear();
+            recentMedia.set(href,{at:now,score:score});
+            KinoXBridge.streamDetectedCtx(href,score,location.href,location.origin);
+          }}catch(e){}}
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
-            if(v&&v.tagName==='VIDEO'){report(srcOf(v),90);setTimeout(function(){scan(true);},300);}},true);});
-        try{
+            if(v&&v.tagName==='VIDEO'){report(srcOf(v),95);scan(true);}},true);});
+        if(!COMPAT)try{
           var desc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
           if(desc&&desc.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{
             get:desc.get,set:function(v){report(v,80);return desc.set.call(this,v);}});}
         }catch(e){}
         var ox=XMLHttpRequest.prototype.open;
-        XMLHttpRequest.prototype.open=function(m,u){report(u,String(u).indexOf('.m3u8')>=0?100:40);return ox.apply(this,arguments);};
+        function maybeReport(u){var s=String(u||'');if(s.indexOf('.m3u8')>=0||s.indexOf('.mp4')>=0||s.indexOf('mpegurl')>=0)report(s,90);}
+        if(!COMPAT)XMLHttpRequest.prototype.open=function(m,u){maybeReport(u);return ox.apply(this,arguments);};
         var of=window.fetch;
-        window.fetch=function(u){try{var s=typeof u==='string'?u:u.url;report(s,String(s).indexOf('.m3u8')>=0?100:40);}catch(e){}return of.apply(this,arguments);};
+        if(!COMPAT)window.fetch=function(u){try{maybeReport(typeof u==='string'?u:u.url);}catch(e){}return of.apply(this,arguments);};
+        var lastRectKey='',rectRaf=0,rectSent=0,videoIds=new WeakMap(),seq=0;
+        function reportRect(force){
+          try{
+            var all=Array.from(document.querySelectorAll('video'));
+            var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
+            var best=null,bs=-1e9;
+            valid.forEach(function(v){var r=v.getBoundingClientRect();
+              var sc=scoreVideo(v)+Math.min(r.width*r.height/10000,120);
+              if(sc>bs){bs=sc;best=v;}});
+            var frame=false;
+            if(!best&&!IS_YT&&!COMPAT){
+              var frames=document.querySelectorAll('iframe[src*="/embed/"],[class*="player" i] iframe,[id*="player" i] iframe');
+              for(var j=0;j<frames.length;j++){var fr=frames[j].getBoundingClientRect();
+                if(fr.width>=220&&fr.height>=130){best=frames[j];frame=true;break;}}
+            }
+            if(!best||!ytWatchPage()){if(force===true||lastRectKey!=='gone'){lastRectKey='gone';
+              try{KinoXBridge.videoRectGone();}catch(e){}}return;}
+            var r=best.getBoundingClientRect();
+            if(!videoIds.has(best))videoIds.set(best,++seq);
+            var identity=location.pathname+location.search+'#'+videoIds.get(best);
+            var key=[identity,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),
+              best.paused?0:1].join(',');
+            if(force!==true&&key===lastRectKey&&Date.now()-rectSent<3500)return;lastRectKey=key;rectSent=Date.now();
+            KinoXBridge.videoRect(r.left,r.top,r.right,r.bottom,
+              window.innerWidth,window.innerHeight,!frame&&!best.paused&&best.currentTime>0,identity,frame);
+          }catch(e){}
+        }
+        window.__kinoxRect=function(){reportRect(true);};
+        var lastRectAt=0;
+        function rectSoon(){var n=Date.now();if(rectRaf||n-lastRectAt<150)return;lastRectAt=n;
+          rectRaf=requestAnimationFrame(function(){rectRaf=0;reportRect();});}
+        window.addEventListener('scroll',rectSoon,{passive:true,capture:true});
+        window.addEventListener('resize',rectSoon,{passive:true});
+        ['play','pause','playing','loadedmetadata'].forEach(function(ev){
+          document.addEventListener(ev,function(e){
+            if(e.target&&e.target.tagName==='VIDEO')setTimeout(reportRect,120);},true);});
+        setInterval(reportRect,2000);
+        var lastCompatScan=0;
         function scan(force){
-          if(!force&&Date.now()-lastScrollAt<350)return;
+          if(COMPAT){var n=Date.now();if(n-lastCompatScan<500){reportRect();return;}lastCompatScan=n;}
+          if(!force&&(document.hidden||Date.now()-lastScrollAt<900))return;
           try{
             var all=Array.from(document.querySelectorAll('video'));
             var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
@@ -1810,31 +2407,42 @@ class MainActivity : AppCompatActivity() {
               }
             });
             if(cands.length)KinoXBridge.videoCandidates(JSON.stringify(cands));
+            reportRect();
             var best=null,bs=-1e9;
             valid.forEach(function(v){var sc=scoreVideo(v);if(sc>bs){bs=sc;best=v;}});
             if(best&&ytWatchPage()){window.__activeVideo=best;window.__kinoxBestVideo=best;window.__kinoxEmptyScans=0;
               try{KinoXBridge.videoDetected(best.currentTime||0,best.duration||0);}catch(e){}}
+            else if(ytWatchPage()&&document.querySelector('iframe[src], [class*="player" i] iframe, [id*="player" i] iframe, [class*="player" i] video')){window.__kinoxEmptyScans=0;
+              try{KinoXBridge.videoDetected(0,0);}catch(e){}}
             else{window.__kinoxEmptyScans=(window.__kinoxEmptyScans||0)+1;
               if(window.__kinoxEmptyScans>=2){try{KinoXBridge.noVideoDetected();}catch(e){}}}
+            if(COMPAT)return;
             var perf=performance.getEntriesByType('resource');
             if(lastPerfIdx>perf.length)lastPerfIdx=0;
-            for(var pi=lastPerfIdx;pi<perf.length;pi++){
-              report(perf[pi].name,String(perf[pi].name).indexOf('.m3u8')>=0?90:30);}
+            for(var pi=lastPerfIdx;pi<perf.length;pi++){var pn=perf[pi].name;
+              if(pn.indexOf('.m3u8')>=0||pn.indexOf('.mp4')>=0)report(pn,90);}
             lastPerfIdx=perf.length;
           }catch(e){}
         }
         window.__kinoxScan=scan;
         var spaTimer=null;
         function scanSoon(){if(spaTimer)clearTimeout(spaTimer);
-          spaTimer=setTimeout(function(){spaTimer=null;scan(true);setTimeout(function(){scan(true);},1000);},300);}
+          spaTimer=setTimeout(function(){spaTimer=null;scan(true);},120);}
         ['yt-navigate-finish','yt-page-data-updated','popstate','hashchange'].forEach(function(ev){
           window.addEventListener(ev,scanSoon,{passive:true});});
-        try{
+        if(!COMPAT)try{
           var hp=history.pushState,hr=history.replaceState;
           history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
           history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
         }catch(e){}
-        scan(true);setInterval(function(){scan(false);},2500);})();"""
+        // Detect new sources as the browser observes them; keep the sparse scan as recovery.
+        if(!COMPAT&&window.PerformanceObserver)try{
+          var mediaObserver=new PerformanceObserver(function(list){
+            list.getEntries().forEach(function(e){if(isStream(e.name))report(e.name,90);});
+          });
+          mediaObserver.observe({entryTypes:['resource']});
+        }catch(e){}
+        scan(true);setInterval(function(){scan(false);},COMPAT?10000:(window.__kinoxScanMs||8000));})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {
@@ -1879,24 +2487,29 @@ class MainActivity : AppCompatActivity() {
           }catch(err){}
         },true);
         var KEYS=['float','sticky-ad','catfish','balloon','popup','overlay-ad','banner-ad','ad-box','quangcao','qc-'];
+        function protectedEl(el){
+          try{
+            if(el.querySelector&&el.querySelector('video,iframe'))return true;
+            if(el.closest&&el.closest('header,nav,[role="navigation"],[role="dialog"],form'))return true;
+            if(el.querySelector&&el.querySelector('input,textarea,select'))return true;
+            var t=(el.textContent||'').trim();
+            if(/server\s*#?\s*\d/i.test(t)&&t.length<80)return true;
+          }catch(e){}
+          return false;
+        }
+        var adSelector=KEYS.map(function(k){return '[id*="'+k+'" i],[class*="'+k+'" i]';}).join(',');
         function cleanup(){
           try{
             var mainVideo=window.__kinoxBestVideo||window.__kinoxLastPlayedVideo;
-            function protectedEl(el){
-              try{
-                if(el.querySelector&&el.querySelector('video,iframe'))return true;
-                if(el.closest&&el.closest('header,nav,[role="navigation"],[role="dialog"],form'))return true;
-                if(el.querySelector&&el.querySelector('input,textarea,select'))return true;
-                var t=(el.textContent||'').trim();
-                if(/server\s*#?\s*\d/i.test(t)&&t.length<80)return true;
-              }catch(e){}
-              return false;
-            }
-            document.querySelectorAll('body *').forEach(function(el){
+            // Chỉ ứng viên overlay: con trực tiếp body + selector khóa quảng cáo.
+            // Quét body* + getComputedStyle từng phần tử là thủ phạm lag chính.
+            var cand=new Set(document.querySelectorAll('body>*'));
+            document.querySelectorAll(adSelector).forEach(function(el){cand.add(el);});
+            Array.from(cand).slice(0,400).forEach(function(el){
               if(mainVideo&&(el===mainVideo||el.contains(mainVideo)))return;
-              if(protectedEl(el))return;
               var cs=getComputedStyle(el);
               if(cs.position!=='fixed'&&cs.position!=='sticky')return;
+              if(protectedEl(el))return;
               var z=parseInt(cs.zIndex||'0',10)||0;
               var r=el.getBoundingClientRect();
               var idc=((el.id||'')+' '+(el.className&&el.className.baseVal!==undefined?'':(el.className||''))).toLowerCase();
@@ -1920,10 +2533,9 @@ class MainActivity : AppCompatActivity() {
         function cleanupStacked(){
           if(LEVEL<3)return;
           try{
-            document.querySelectorAll('div,section,center,footer').forEach(function(el){
-              if(protectedEl(el))return;
+            Array.from(document.querySelectorAll('section,center,footer,body>div')).slice(0,200).forEach(function(el){
               var links=el.querySelectorAll?el.querySelectorAll('a[target="_blank"] img'):[];
-              if(links.length>=2){
+              if(links.length>=2&&!protectedEl(el)){
                 var out=false;
                 el.querySelectorAll('a[href]').forEach(function(a){
                   if(a.hostname&&location.hostname&&a.hostname!==location.hostname)out=true;});
@@ -1935,9 +2547,12 @@ class MainActivity : AppCompatActivity() {
         cleanup();cleanupStacked();
         var timer=null;
         try{
-          new MutationObserver(function(){
-            if(timer)clearTimeout(timer);
-            timer=setTimeout(function(){cleanup();cleanupStacked();},300);
+          new MutationObserver(function(muts){
+            if(timer)return; // throttle, không debounce reset liên tục
+            var big=false;
+            for(var i=0;i<muts.length;i++){if(muts[i].addedNodes.length>2){big=true;break;}}
+            if(!big)return;
+            timer=setTimeout(function(){timer=null;if(!document.hidden){cleanup();cleanupStacked();}},5000);
           }).observe(document.documentElement,{childList:true,subtree:true});
         }catch(e){}
         })();"""
@@ -1947,26 +2562,23 @@ class MainActivity : AppCompatActivity() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             try {
                 val url = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
-                if (AdBlockManager.isAdUrl(url, currentPageUrl)) {
+                if (AdBlockManager.isAdUrl(url, if (view === webView) currentPageUrl else request?.requestHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
+                if (!::webView.isInitialized || view !== webView) return super.shouldInterceptRequest(view, request)
                 val lower = url.lowercase()
-                val isStream = (lower.contains(".m3u8") || lower.contains(".mp4") ||
-                    lower.contains("mpegurl") || lower.contains("muxed") || lower.contains("playlist")) &&
-                    !lower.startsWith("blob:") && !AdBlockManager.isAdUrl(url, currentPageUrl) &&
-                    !Regex("""\.(png|jpe?g|gif|webp|svg|ico)(\?|$)""").containsMatchIn(lower) &&
-                    !isAdVideoUrl(url) &&
-                    !Regex("""(trailer|thumb|poster|/ads?/|ad[-_]|analytics|favicon)""").containsMatchIn(lower)
+                // Cổng nhanh: đa số request không phải stream, thoát ngay không regex.
+                val maybeStream = mediaCandidate(url) && request?.isForMainFrame != true
+                if (!maybeStream) return super.shouldInterceptRequest(view, request)
+                val isStream = !lower.startsWith("blob:") &&
+                    !IMG_EXT_RE.containsMatchIn(lower) && !isAdVideoUrl(url) &&
+                    !STREAM_JUNK_RE.containsMatchIn(lower)
                 if (isStream) {
                     val headers = HashMap<String, String>()
                     request?.requestHeaders?.let { headers.putAll(it) }
                     val pageUrl = currentPageUrl
-                    val cookie = runCatching {
-                        val fromVideo = CookieManager.getInstance().getCookie(url)
-                        val fromPage = if (pageUrl.isNotEmpty()) CookieManager.getInstance().getCookie(pageUrl) else null
-                        listOfNotNull(fromVideo, fromPage).distinct().joinToString("; ")
-                    }.getOrNull()
-                    if (!cookie.isNullOrEmpty() && headers.keys.none { it.equals("Cookie", true) }) headers["Cookie"] = cookie
+                    // openPlayer refreshes CookieManager for the selected media URL.
+                    // No synchronous cookie-store round trip on the WebView request thread.
                     if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotEmpty()) headers["Referer"] = pageUrl
                     val ref = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: pageUrl
                     if (headers.keys.none { it.equals("Origin", true) }) {
@@ -1987,11 +2599,11 @@ class MainActivity : AppCompatActivity() {
                             sessionId = playbackSessionId))
                     }
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed &&
+                        if (view === webView && !isFinishing && !isDestroyed &&
                             home.visibility != View.VISIBLE && !theater && customView == null) {
-                            floatingBtn.visibility = View.VISIBLE
+                            showFloatingBtn()
                         }
-                        if (!isFinishing && !isDestroyed) maybeAutoPlay()
+                        if (view === webView && !isFinishing && !isDestroyed) maybeAutoPlay()
                     }
                 }
             } catch (_: Throwable) {
@@ -2019,25 +2631,34 @@ class MainActivity : AppCompatActivity() {
             if (tab != null && url != null) { tab.url = url }
             if (view !== webView) return
             currentPageUrl = url ?: ""
+            markScrolling() // chuyen trang: scrim tinh, refresh sau 300ms
             antiAdblockRunnable?.let { handler.removeCallbacks(it) }
             resetDetectedVideos(); nextEpisodeUrl = null
             progress.visibility = View.VISIBLE
-            if (url != null && home.visibility != View.VISIBLE) urlField.setText(url)
+            if (url != null && home.visibility != View.VISIBLE) {
+                if (barsHidden) { islandSavedUrl = url; urlField.setText(shortDomain(url)); urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER }
+                else urlField.setText(url)
+            }
             maybeApplyProxyProfile(url)
+            // Inject sớm để hook fetch/XHR bắt stream ngay, không chờ page finished.
+            view.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
         }
         override fun onPageFinished(view: WebView?, url: String?) {
             val tab = TabManager.tabs.firstOrNull { it.webView === view }
             if (tab != null && url != null) {
                 tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
             }
-            currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
-            view?.evaluateJavascript(bridgeJs, null)
+            if (view === webView) currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
+            view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
+            view?.evaluateJavascript(scrollWatchJs, null)
             val lv = AdBlockManager.levelFor(url)
-            if (lv != AdBlockLevel.OFF) {
+            val compat = WebCompatibility.lightPage(AdBlockManager.hostOf(url))
+            if (lv != AdBlockLevel.OFF && !compat) {
                 view?.evaluateJavascript(AdBlockManager.cssJs(lv), null)
                 view?.evaluateJavascript(adBlockJs(url), null)
             }
             view?.evaluateJavascript(forceDarkJs(), null)
+            if (!compat) view?.evaluateJavascript(viewportGuardJs, null)
             if (view !== webView) return
             currentPageUrl = url ?: ""
             progress.visibility = View.GONE
@@ -2045,7 +2666,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isIncognitoActive()) {
                     Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
                 }
-                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Theme.sub(this@MainActivity))
+                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Color.LTGRAY)
                 scanNextEpisode()
                 scheduleAntiAdblockHint(url)
             }
@@ -2063,26 +2684,27 @@ class MainActivity : AppCompatActivity() {
             // SPA (YouTube) đổi trang không qua onPageFinished: inject lại
             // bridgeJs, guard trong JS biến lần inject này thành re-scan.
             if (view === webView) {
-                view?.evaluateJavascript(bridgeJs, null)
+                view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
                 // Đổi route SPA: reset timer anti-adblock theo trang mới.
                 if (!url.isNullOrBlank() && url.startsWith("http")) {
                     currentPageUrl = url
                     scheduleAntiAdblockHint(url)
+                    if (isYouTubeNonWatchPage()) cleanupAfterPlayerExit()
                 }
             }
         }
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
-            if (view === webView) view?.evaluateJavascript(bridgeJs, null)
+            if (view === webView) view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame != true) return
             val code = error?.errorCode ?: return
             if (code == ERROR_CONNECT || code == ERROR_TIMEOUT || code == ERROR_HOST_LOOKUP || code == ERROR_FAILED_SSL_HANDSHAKE) {
                 val url = request.url.toString()
-                if (BypassManager.mode == BypassMode.DPI && lastFallbackUrl != url) {
+                if (BypassManager.effectiveMode() == BypassMode.DPI && licenseManager.hasBypassProxyRelay() && lastFallbackUrl != url) {
                     lastFallbackUrl = url
-                    if (BypassManager.autoFallback) huntProxy()
+                    if (BypassManager.autoFallback && licenseManager.hasBypassProxyRelay()) huntProxy()
                     else AlertDialog.Builder(this@MainActivity).setTitle("Trang bị chặn sâu?")
                         .setPositiveButton("Săn Proxy Free") { _, _ -> huntProxy() }
                         .setNegativeButton("Bỏ qua", null).show()
@@ -2167,17 +2789,22 @@ class MainActivity : AppCompatActivity() {
         builder.show()
     }
     private fun huntProxy() {
-        toast("DPI không qua, đang săn Proxy Free...")
+        if (!licenseManager.hasBypassProxyRelay()) {
+            openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+            return
+        }
+        toast("Đang thử kết nối lại…")
         scope.launch {
             val found = FreeProxyHunter.findFastest()
             if (found != null) {
                 BypassManager.autoHost = found.first; BypassManager.autoPort = found.second
                 BypassManager.mode = BypassMode.AUTO_PROXY; BypassManager.apply(); updateShield(); webView.reload()
-            } else toast("Không tìm thấy Proxy Free")
+            } else toast("Không thể kết nối. Vui lòng thử lại.")
         }
     }
     private val chrome = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            if (!::webView.isInitialized || view !== webView) return
             progress.progress = newProgress
             progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
         }
@@ -2206,11 +2833,13 @@ class MainActivity : AppCompatActivity() {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             enterFullscreen()
             if (!theater) {
-                theater = true
-                theaterOverlay.show(webView.title ?: currentPageUrl, Prefs.introSkip)
+                theater = true; theaterReady = true
+                theaterLoading.visibility = View.GONE
+                theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
                 webView.evaluateJavascript(theaterJs(0.0), null)
             }
             theaterOverlay.bringToFront()
+            restoreVideoImmersive()
         }
         override fun onHideCustomView() {
             val v = customView ?: return
@@ -2222,7 +2851,7 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 exitFullscreen(); layoutBars()
                 if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
-                    floatingBtn.visibility = View.VISIBLE
+                    showFloatingBtn()
             }
         }
     }
@@ -2246,7 +2875,16 @@ class MainActivity : AppCompatActivity() {
             val b = Button(this).apply { text = opt; textSize = 13f; background = null
                 setTextColor(Theme.text(this@MainActivity))
                 if (i == selected) background = glass(dp(8).toFloat(), Theme.card(this@MainActivity))
-                setOnClickListener { onPick(i) } }
+                setOnClickListener {
+                    onPick(i)
+                    if (!opt.contains("🔒")) {
+                        for (j in 0 until seg.childCount) {
+                            val child = seg.getChildAt(j)
+                            child.background = if (j == i) glass(dp(8).toFloat(), Theme.card(this@MainActivity)) else null
+                            child.animate().alpha(0.85f).setDuration(80).withEndAction { child.animate().alpha(1f).setDuration(100).start() }.start()
+                        }
+                    }
+                } }
             seg.addView(b, LinearLayout.LayoutParams(0, dp(36), 1f))
         }
         row.addView(seg, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
@@ -2272,11 +2910,16 @@ class MainActivity : AppCompatActivity() {
         }
         wrap.addView(box); return wrap
     }
-    /** Slider độ xuyên thấu kính 10–100% + preset + live preview thanh kính thật trên dải màu. */
+    /** Slider độ xuyên thấu kính 10–100% + preset + live preview thanh kính thật trên dải màu (VIP bit13). */
     private fun glassSettingsRow(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12)) }
-        val title = label("Độ xuyên thấu kính: ${Prefs.glassTransparency}%", 15f, Theme.text(this))
+        val hasGlassVip = licenseManager.hasGlassTransparency()
+        val effGlass = effectiveGlassTransparency()
+        val title = label(
+            if (hasGlassVip) "Độ xuyên thấu kính: $effGlass%"
+            else "Độ xuyên thấu kính: $effGlass% (Free cố định • VIP để tùy chỉnh)",
+            15f, Theme.text(this))
         box.addView(title)
         // Preview: dải màu poster mẫu + viên thuốc GlassBackdropView thật + chữ mẫu.
         val preview = FrameLayout(this).apply {
@@ -2300,10 +2943,15 @@ class MainActivity : AppCompatActivity() {
             leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10) })
         box.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(10) })
         val seek = SeekBar(this).apply {
-            max = 90; progress = Prefs.glassTransparency - 10
+            max = 90; progress = effGlass - 10
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
+                    if (!licenseManager.hasGlassTransparency()) {
+                        sb?.progress = effectiveGlassTransparency() - 10
+                        openVipSheet(KinoXFeature.GLASS_TRANSPARENCY)
+                        return
+                    }
                     val v = p + 10
                     Prefs.glassTransparency = v
                     title.text = "Độ xuyên thấu kính: $v%"
@@ -2318,10 +2966,14 @@ class MainActivity : AppCompatActivity() {
         val presets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf("Trong veo" to 90, "Cân bằng" to 68, "Đậm" to 35).forEach { (name, v) ->
             presets.addView(Button(this).apply {
-                text = name; textSize = 13f
+                text = if (!hasGlassVip && v != 68) "$name 🔒" else name; textSize = 13f
                 background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
                 setTextColor(Theme.text(this@MainActivity))
                 setOnClickListener {
+                    if (v != 68 && !licenseManager.hasGlassTransparency()) {
+                        openVipSheet(KinoXFeature.GLASS_TRANSPARENCY)
+                        return@setOnClickListener
+                    }
                     Prefs.glassTransparency = v
                     seek.progress = v - 10
                     title.text = "Độ xuyên thấu kính: $v%"
@@ -2334,14 +2986,20 @@ class MainActivity : AppCompatActivity() {
         box.addView(presets, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return box
     }
-    /** URL danh sách chặn từ xa (ETag + cache); trống = chỉ danh sách tích hợp. */
+    /** URL danh sách chặn từ xa (ETag + cache); trống = chỉ danh sách tích hợp (VIP bit14). */
     private fun blocklistSettingsRow(): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12)) }
-        box.addView(label("Danh sách chặn từ xa", 15f, Theme.text(this)))
+        val hasFullAdBlock = licenseManager.hasFullAdBlock()
+        box.addView(label(
+            if (hasFullAdBlock) "Danh sách chặn từ xa" else "Danh sách chặn từ xa 🔒 VIP",
+            15f, Theme.text(this)))
         val status = label(
-            if (AdBlockManager.remoteDomains.isEmpty()) "Đang dùng danh sách tích hợp"
-            else "Cache: ${AdBlockManager.remoteDomains.size} domain",
+            when {
+                !hasFullAdBlock -> "Bản Free dùng danh sách chặn cơ bản tích hợp"
+                AdBlockManager.remoteDomains.isEmpty() -> "Đang dùng danh sách tích hợp"
+                else -> "Cache: ${AdBlockManager.remoteDomains.size} domain"
+            },
             12f, Theme.sub(this))
         val input = EditText(this).apply {
             hint = "URL HTTPS (để trống = tích hợp)"
@@ -2354,6 +3012,10 @@ class MainActivity : AppCompatActivity() {
             background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
             setTextColor(Theme.text(this@MainActivity))
             setOnClickListener {
+                if (!licenseManager.hasFullAdBlock()) {
+                    openVipSheet(KinoXFeature.FULL_ADBLOCK)
+                    return@setOnClickListener
+                }
                 val url = input.text.toString().trim()
                 if (url != Prefs.remoteBlocklistUrl) Prefs.remoteBlocklistEtag = ""
                 Prefs.remoteBlocklistUrl = url
@@ -2381,35 +3043,90 @@ class MainActivity : AppCompatActivity() {
         box.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return box
     }
+    private fun freezeSettingsSheet(open: Boolean) {
+        settingsSheets = (settingsSheets + if (open) 1 else -1).coerceAtLeast(0)
+        blurEnabledState = null; refreshBlurState()
+        if (!open) restoreVideoImmersive()
+    }
     private fun showSettings() {
+        freezeSettingsSheet(true)
         val dialog = BottomSheetDialog(this)
-        val scroll = ScrollView(this)
+        dialog.setOnDismissListener { freezeSettingsSheet(false) }
+        val scroll = ScrollView(this).apply {
+            setOnScrollChangeListener { _, _, y, _, old -> if (y != old) markScrolling() }
+        }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
-        col.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER })
+        // Tiêu đề Cài đặt + số hiệu phiên bản chữ nhỏ ở góc phải (chỉ UI)
+        val settingsHeader = FrameLayout(this)
+        settingsHeader.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER },
+            FrameLayout.LayoutParams(-1, -2))
+        val cornerVer = try { val pi = packageManager.getPackageInfo(packageName, 0)
+            "v${pi.versionName} (${pi.longVersionCode})" } catch (e: Exception) { "" }
+        settingsHeader.addView(label(cornerVer, 10f, Theme.sub(this)).apply { gravity = Gravity.END },
+            FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+        col.addView(settingsHeader)
+
+        val licState = licenseManager.tickRemaining()
+        val isVipSettings = licState.isVip
+        val vipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setOnClickListener { dialog.dismiss(); openVipSheet() }
+        }
+        val vipTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        vipTexts.addView(label(
+            if (isVipSettings) "★  KinoX VIP • Còn ${LicenseManager.formatVipRemaining(licState.vipRemainingSec)}"
+            else "★  KinoX VIP (Bản Free)",
+            15f, if (isVipSettings) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"), true))
+        vipTexts.addView(label(
+            if (isVipSettings) "Offline còn: ${LicenseManager.formatOfflineRemaining(licState.offlineRemainingSec)} • Chạm để xem chi tiết"
+            else licState.statusMessage,
+            12f, Theme.sub(this)))
+        vipRow.addView(vipTexts, LinearLayout.LayoutParams(0, -2, 1f))
+        vipRow.addView(label("›", 18f, Theme.sub(this)))
+        col.addView(card("BẢN QUYỀN KINOX VIP", vipRow))
+
         col.addView(card("GIAO DIỆN",
             segmentRow("Chế độ hiển thị", listOf("Tối", "Sáng", "Hệ thống"),
                 listOf("dark", "light", "system").indexOf(Prefs.theme).coerceAtLeast(0)) {
                 Prefs.theme = listOf("dark", "light", "system")[it]; applyTheme(); dialog.dismiss(); showSettings() },
-            segmentRow("Thanh địa chỉ", listOf("Mép trên", "Mép dưới"), if (Prefs.addressBottom) 1 else 0) {
-                Prefs.addressBottom = it == 1; layoutBars() },
             switchRow("Ép nền tối cho web", Prefs.forceDarkWeb) { setForceDark(it) },
             switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) },
             glassSettingsRow()))
+
+        val hasFullAdBlock = licenseManager.hasFullAdBlock()
+        val effAdLevel = KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLevel, hasFullAdBlock)
+        val hasIntroVip = licenseManager.hasIntroSkip()
+        val effIntro = effectiveIntroSkip()
         col.addView(card("TRẢI NGHIỆM XEM",
-            switchRow("Chặn quảng cáo & Pop-up", Prefs.adBlockLevel != AdBlockLevel.OFF) {
-                Prefs.adBlockLevel = if (it) Prefs.adBlockLastLevel else AdBlockLevel.OFF; webView.reload() },
-            segmentRow("Nấc chặn QC", listOf("Tắt", "Nhẹ", "Vừa", "Mạnh"),
-                Prefs.adBlockLevel.ordinal) { i ->
-                val lv = AdBlockLevel.values()[i]; Prefs.adBlockLevel = lv
+            switchRow("Chặn quảng cáo & Pop-up", effAdLevel != AdBlockLevel.OFF) {
+                val target = if (it) KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLastLevel, hasFullAdBlock) else AdBlockLevel.OFF
+                Prefs.adBlockLevel = target; webView.reload() },
+            segmentRow("Nấc chặn QC",
+                if (hasFullAdBlock) listOf("Tắt", "Nhẹ", "Vừa", "Mạnh") else listOf("Tắt", "Nhẹ", "Vừa🔒", "Mạnh🔒"),
+                effAdLevel.ordinal) { i ->
+                val lv = AdBlockLevel.values()[i]
+                if (lv.ordinal > AdBlockLevel.LIGHT.ordinal && !licenseManager.hasFullAdBlock()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.FULL_ADBLOCK); return@segmentRow
+                }
+                Prefs.adBlockLevel = lv
                 if (lv != AdBlockLevel.OFF) Prefs.adBlockLastLevel = lv
                 if (home.visibility != View.VISIBLE) webView.reload() },
-            segmentRow("Nhảy Intro", listOf("60s", "85s", "90s", "120s"),
-                listOf(60, 85, 90, 120).indexOf(Prefs.introSkip).coerceAtLeast(0)) {
-                Prefs.introSkip = listOf(60, 85, 90, 120)[it] },
+            segmentRow("Nhảy Intro",
+                if (hasIntroVip) listOf("60s", "85s", "90s", "120s") else listOf("60s", "85s🔒", "90s🔒", "120s🔒"),
+                listOf(60, 85, 90, 120).indexOf(effIntro).coerceAtLeast(0)) { i ->
+                val secs = listOf(60, 85, 90, 120)[i]
+                if (secs != 60 && !licenseManager.hasIntroSkip()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.INTRO_SKIP); return@segmentRow
+                }
+                Prefs.introSkip = secs },
             blocklistSettingsRow()))
+
+        val hasBypassVip = licenseManager.hasBypassProxyRelay()
+        val effBypass = BypassManager.effectiveMode()
         val manualBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(6), dp(14), dp(12))
-            visibility = if (BypassManager.mode == BypassMode.MANUAL_PROXY) View.VISIBLE else View.GONE }
+            visibility = if (effBypass == BypassMode.MANUAL_PROXY) View.VISIBLE else View.GONE }
         val hostIn = EditText(this).apply { hint = "Host"; setText(BypassManager.manualHost); setTextColor(Theme.text(this@MainActivity)) }
         val portIn = EditText(this).apply { hint = "Port"; setText(BypassManager.manualPort.takeIf { it > 0 }?.toString() ?: "")
             inputType = android.text.InputType.TYPE_CLASS_NUMBER; setTextColor(Theme.text(this@MainActivity)) }
@@ -2420,22 +3137,38 @@ class MainActivity : AppCompatActivity() {
         manualBox.addView(hostIn); manualBox.addView(portIn); manualBox.addView(userIn); manualBox.addView(passIn)
         manualBox.addView(Button(this).apply { text = "Lưu & kết nối"
             setOnClickListener {
+                if (!licenseManager.hasBypassProxyRelay()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY); return@setOnClickListener
+                }
                 BypassManager.manualHost = hostIn.text.toString().trim()
                 BypassManager.manualPort = portIn.text.toString().toIntOrNull() ?: 0
                 BypassManager.manualUser = userIn.text.toString(); BypassManager.manualPass = passIn.text.toString()
                 BypassManager.mode = BypassMode.MANUAL_PROXY; BypassManager.apply(); updateShield(); webView.reload() } })
         val changeProxy = Button(this).apply { text = "Đổi Proxy Free khác"; background = null
             setTextColor(Theme.accent(this@MainActivity))
-            visibility = if (BypassManager.mode == BypassMode.AUTO_PROXY) View.VISIBLE else View.GONE
+            visibility = if (effBypass == BypassMode.AUTO_PROXY) View.VISIBLE else View.GONE
             setOnClickListener { huntProxy() } }
         col.addView(card("VƯỢT CHẶN MẠNG",
-            segmentRow("Chế độ", listOf("Tắt", "DPI", "Proxy", "Tay"), BypassManager.mode.ordinal) { i ->
+            segmentRow("Chế độ",
+                if (hasBypassVip) listOf("Tắt", "DPI", "Proxy", "Tay") else listOf("Tắt", "DPI🔒", "Proxy🔒", "Tay🔒"),
+                effBypass.ordinal) { i ->
+                if (i >= 1 && !licenseManager.hasBypassProxyRelay()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY); return@segmentRow
+                }
                 BypassManager.mode = BypassMode.values()[i]
                 manualBox.visibility = if (i == 3) View.VISIBLE else View.GONE
                 changeProxy.visibility = if (i == 2) View.VISIBLE else View.GONE
                 if (i == 2 && BypassManager.autoHost.isBlank()) huntProxy()
                 else { BypassManager.apply(); updateShield(); if (home.visibility != View.VISIBLE) webView.reload() } },
-            switchRow("Tự săn Proxy khi DPI lỗi", BypassManager.autoFallback) { BypassManager.autoFallback = it },
+            switchRow(
+                if (hasBypassVip) "Tự săn Proxy khi DPI lỗi" else "Tự săn Proxy khi DPI lỗi 🔒",
+                hasBypassVip && BypassManager.autoFallback) {
+                if (it && !licenseManager.hasBypassProxyRelay()) {
+                    dialog.dismiss(); openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+                } else {
+                    BypassManager.autoFallback = it
+                }
+            },
             changeProxy, manualBox))
         val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14)); setOnClickListener { showDeleteData() } }
@@ -2454,6 +3187,22 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             deleteRow))
+
+        // Thông tin ứng dụng + Liên hệ hỗ trợ (VI/EN/ID/TH) — chỉ UI, không chạm lõi
+        val lang = java.util.Locale.getDefault().language.lowercase()
+        fun t(vi:String,en:String,id:String,th:String)=when(lang){"vi"->vi;"id","in"->id;"th"->th;else->en}
+        val ver = try { val pi=packageManager.getPackageInfo(packageName,0); "${pi.versionName} (${pi.longVersionCode})" } catch(e:Exception){"-"}
+        fun linkRow(text:String,url:String):LinearLayout{
+            val r=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(14),dp(12),dp(14),dp(12));setOnClickListener{try{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}catch(e:Exception){toast(url)}}}
+            r.addView(label(text,14f,Theme.accent(this@MainActivity)),LinearLayout.LayoutParams(0,-2,1f)); r.addView(label("›",18f,Theme.sub(this))); return r }
+        val aboutBox=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(14),dp(10),dp(14),dp(6))}
+        aboutBox.addView(label("KinoX • "+t("Phiên bản","Version","Versi","เวอร์ชัน")+" $ver",15f,Theme.text(this),true))
+        aboutBox.addView(label(t("Trình duyệt video nhẹ, mượt, chặn quảng cáo. Hỗ trợ qua các kênh chính thức bên dưới.","Light, smooth video browser with ad blocking. Support via official channels below.","Browser video ringan dan lancar dengan pemblokir iklan. Dukungan melalui kanal resmi di bawah.","เบราว์เซอร์วิดีโอเบา ลื่น พร้อมบล็อกโฆษณา ติดต่อผ่านช่องทางทางการด้านล่าง"),12f,Theme.sub(this)))
+        col.addView(card(t("THÔNG TIN ỨNG DỤNG","ABOUT","TENTANG APLIKASI","เกี่ยวกับแอป"),aboutBox,
+            linkRow("Facebook Page: P2M Keymapper","https://www.facebook.com/search/top?q=P2M%20Keymapper"),
+            linkRow("Telegram: @p2mkeymapper","https://t.me/p2mkeymapper"),
+            linkRow("Threads: @hoangphuct1999","https://www.threads.net/@hoangphuct1999")))
+        addSheetFeedback(col)
         scroll.addView(col); dialog.setContentView(scroll); dialog.show()
     }
     private fun showDeleteData() {
@@ -2471,12 +3220,25 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onPause() {
         super.onPause(); saveSession()
+        scrollStopRunnable?.let { handler.removeCallbacks(it) }
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         // Phát nền: KHÔNG webView.onPause() khi đang phát, để tiếng chạy tiếp khi khóa màn hình.
         if (videoDuration > 0 && !isIncognitoActive())
             webView.url?.let { WatchHistoryManager.save(it, webView.title ?: "", videoTime, videoDuration) }
     }
     override fun onStop() {
         super.onStop(); stoppedAt = System.currentTimeMillis()
+        scrollStopRunnable?.let { handler.removeCallbacks(it) }
+        antiAdblockRunnable?.let { handler.removeCallbacks(it) }
+        vipStateCollectorJob?.cancel(); vipStateCollectorJob = null
+        networkCallback?.let { cb ->
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(cb)
+            }
+            networkCallback = null
+        }
+        validatedLicenseNetwork = null
         if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
     override fun onStart() {
@@ -2486,8 +3248,53 @@ class MainActivity : AppCompatActivity() {
             AppLockManager.unlockedThisSession = false
             AppLockManager.lockAndPrompt(this, root)
         }
+        if (::licenseManager.isInitialized) {
+            licenseManager.refreshOfflineState()
+            applyEffectiveVipState()
+            // The manager owns the process-wide local expiry ticker.
+            vipStateCollectorJob?.cancel()
+            vipStateCollectorJob = lifecycleScope.launch {
+                var previousMask = -1
+                licenseManager.state.collect { state ->
+                    updateHomeVipBadge()
+                    val mask = if (state.isVip) state.effectiveMask else 0
+                    if (previousMask != mask) {
+                        previousMask = mask
+                        applyEffectiveVipState()
+                    }
+                }
+            }
+            // Tự động khôi phục VIP ngay khi có mạng trở lại
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        lifecycleScope.launch {
+                            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                                if (validatedLicenseNetwork == network) validatedLicenseNetwork = null
+                            } else if (validatedLicenseNetwork != network) {
+                                validatedLicenseNetwork = network
+                                triggerBackgroundOnlineRecovery(force = true)
+                            }
+                        }
+                    }
+                    override fun onLost(network: Network) {
+                        lifecycleScope.launch {
+                            if (validatedLicenseNetwork == network) validatedLicenseNetwork = null
+                        }
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                networkCallback = cb
+            }
+            if (!licenseManager.state.value.isVip && licenseManager.hasSavedKey()) {
+                triggerBackgroundOnlineRecovery(force = true)
+            }
+        }
     }
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        if (::licenseManager.isInitialized) licenseManager.onTierChanged = null
         scope.cancel(); destroyTheaterWebView()
         PlaybackControl.stop(this)
         TabManager.tabs.forEach { runCatching { it.webView.destroy() } }

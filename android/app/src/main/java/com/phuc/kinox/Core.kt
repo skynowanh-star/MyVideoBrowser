@@ -128,11 +128,19 @@ object AdBlockManager {
     private val cleanDomains = listOf("youtube.com","google.com","facebook.com","x.com","github.com")
     fun isCleanDomain(url: String?): Boolean {
         val host = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        return cleanDomains.any { host == it || host.endsWith(".$it") }
+        return isCleanHost(host)
     }
+    private fun isCleanHost(host: String) =
+        WebCompatibility.lightPage(host) || cleanDomains.any { host == it || host.endsWith(".$it") }
     fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
     fun levelFor(url: String?): AdBlockLevel {
-        val host = hostOf(url)
+        val raw = rawLevelFor(url)
+        if (raw.ordinal <= AdBlockLevel.LIGHT.ordinal) return raw
+        val canFull = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlockFast() == true
+        return com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
+    }
+    fun rawLevelFor(url: String?): AdBlockLevel = rawLevelForHost(hostOf(url))
+    private fun rawLevelForHost(host: String): AdBlockLevel {
         if (host.isNotBlank()) {
             for (e in Prefs.adBlockHostLevels) {
                 val h = e.substringBefore("="); val lv = e.substringAfter("=", "")
@@ -158,27 +166,39 @@ object AdBlockManager {
         setLevelForHost(url, if (off) AdBlockLevel.OFF else Prefs.adBlockLastLevel)
     private val lightDomains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","google-analytics.com","googletagmanager.com","connect.facebook.net")
     private val strictPatterns = listOf("catfish","sticky-ad","balloon","quangcao","ad-banner","banner-ad","popup-ad")
-    private fun isStreamUrl(lower: String): Boolean =
-        listOf(".m3u8", ".mp4", ".ts", ".m4s").any { lower.contains(it) }
+    private val mediaMarkers = arrayOf(".m3u8", ".mp4", ".ts", ".m4s")
+    private val domainSet = domains.toHashSet()
+    private val lightDomainSet = lightDomains.toHashSet()
+    private fun isStreamUrl(lower: String): Boolean = mediaMarkers.any { lower.contains(it) }
+    private fun hostMatches(host: String, rules: Set<String>): Boolean {
+        var h = host
+        while (h.isNotEmpty()) {
+            if (h in rules) return true
+            val dot = h.indexOf('.')
+            if (dot < 0) return false
+            h = h.substring(dot + 1)
+        }
+        return false
+    }
     fun isAdUrl(url: String?, pageUrl: String? = null): Boolean = shouldBlock(url, pageUrl)
     fun shouldBlock(url: String?, pageUrl: String? = null): Boolean {
         if (url.isNullOrBlank()) return false
-        val level = levelFor(pageUrl ?: url)
-        if (level == AdBlockLevel.OFF) return false
+        val host = hostOf(url)
+        val pageHost = if (pageUrl != null) hostOf(pageUrl) else host
+        if (pageUrl != null && WebCompatibility.firstParty(pageHost, host)) return false
+        val raw = rawLevelForHost(pageHost)
+        if (raw == AdBlockLevel.OFF) return false
         val lower = url.lowercase()
         if (isStreamUrl(lower)) return false
-        val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        val doms = if (level == AdBlockLevel.LIGHT) lightDomains else domains
-        if (doms.any { host == it || host.endsWith(".$it") }) return true
-        if (host.isNotBlank() && remoteDomains.isNotEmpty()) {
-            var h = host
-            while (true) {
-                if (h in remoteDomains) return true
-                val dot = h.indexOf('.'); if (dot < 0) break
-                h = h.substring(dot + 1); if (!h.contains('.')) { if (h in remoteDomains) return true; break }
-            }
-        }
-        if (isCleanDomain(url)) return false
+        val canFull = (raw.ordinal > AdBlockLevel.LIGHT.ordinal || remoteDomains.isNotEmpty()) &&
+            com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlockFast() == true
+        val level = com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
+        val doms = if (level == AdBlockLevel.LIGHT) lightDomainSet else domainSet
+        if (hostMatches(host, doms)) return true
+        val canRemote = com.phuc.kinox.license.KinoXVipGate.allowRemoteBlocklist(canFull)
+        val remote = remoteDomains
+        if (canRemote && remote.isNotEmpty() && hostMatches(host, remote)) return true
+        if (isCleanHost(host)) return false
         if (level == AdBlockLevel.LIGHT) return false
         if (patterns.any { lower.contains(it) }) return true
         return level == AdBlockLevel.STRICT && strictPatterns.any { lower.contains(it) }
@@ -345,6 +365,8 @@ object SpeedDialManager {
 
 enum class BypassMode { OFF, DPI, AUTO_PROXY, MANUAL_PROXY }
 object BypassManager {
+    private val proxyExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var authenticatorInstalled = false
     var mode: BypassMode
         get() = try { BypassMode.valueOf(Prefs.sp.getString("bypass_mode", "OFF") ?: "OFF") } catch (e: Exception) { BypassMode.OFF }
         set(v) = Prefs.sp.edit().putString("bypass_mode", v.name).apply()
@@ -357,8 +379,21 @@ object BypassManager {
     var manualUser: String get() = Prefs.sp.getString("bypass_manual_user", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_user", v).apply()
     var manualPass: String get() = Prefs.sp.getString("bypass_manual_pass", "") ?: ""; set(v) = Prefs.sp.edit().putString("bypass_manual_pass", v).apply()
 
+    /** Mode hiệu lực sau VIP gate bit12: Free luôn OFF, VIP mở DPI/Auto/Manual Proxy. */
+    fun canUseDpiOrProxy(): Boolean =
+        com.phuc.kinox.license.KinoXVipGate.canUseDpiOrProxy(
+            com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true)
+
+    /** Free ép false: không start LocalDpiProxy, kết nối/phát trực tiếp. */
+    val dpiEnabled: Boolean get() = canUseDpiOrProxy() && effectiveMode() == BypassMode.DPI
+
+    fun effectiveMode(): BypassMode {
+        val canVip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true
+        return com.phuc.kinox.license.KinoXVipGate.effectiveBypassMode(mode, canVip)
+    }
+
     /** Proxy java.net cho ExoPlayer đi xuyên cùng cấu hình Vượt chặn; null khi tắt/thiếu endpoint. */
-    fun currentProxy(): Proxy? = when (mode) {
+    fun currentProxy(): Proxy? = when (effectiveMode()) {
         BypassMode.OFF -> null
         BypassMode.DPI -> if (LocalDpiProxy.port > 0)
             Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", LocalDpiProxy.port)) else null
@@ -368,18 +403,33 @@ object BypassManager {
             Proxy(if (manualType == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP,
                 InetSocketAddress(manualHost, manualPort)) else null
     }
+
+    /** Proxy/relay riêng cho Trình phát ExoPlayer (cần VIP bit12); Free trả null để phát trực tiếp êm ái. */
+    fun currentProxyForPlayer(): Proxy? {
+        val canVip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasBypassProxyRelay() == true
+        if (!com.phuc.kinox.license.KinoXVipGate.allowPlayerProxyRelay(canVip)) return null
+        return currentProxy()
+    }
+
     fun installProxyAuthenticator() {
-        if (mode != BypassMode.MANUAL_PROXY || manualUser.isBlank()) return
+        if (effectiveMode() != BypassMode.MANUAL_PROXY || manualUser.isBlank()) { clearProxyAuthenticator(); return }
         Authenticator.setDefault(object : Authenticator() {
             override fun getPasswordAuthentication(): PasswordAuthentication? =
-                if (requestingHost == manualHost) PasswordAuthentication(manualUser, manualPass.toCharArray()) else null
+                if (requestorType == Authenticator.RequestorType.PROXY && requestingHost == manualHost && requestingPort == manualPort && canUseDpiOrProxy()) PasswordAuthentication(manualUser, manualPass.toCharArray()) else null
         })
+        authenticatorInstalled = true
+    }
+    private fun clearProxyAuthenticator() {
+        if (authenticatorInstalled) { Authenticator.setDefault(null); authenticatorInstalled = false }
     }
     fun apply() {
+        val effective = effectiveMode()
+        if (effective != BypassMode.MANUAL_PROXY) clearProxyAuthenticator()
+        if (effective != BypassMode.DPI) LocalDpiProxy.stop()
         LocalDpiProxy.clearDnsCache()
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
-        val exec = Executors.newSingleThreadExecutor()
-        when (mode) {
+        val exec = proxyExecutor
+        when (effective) {
             BypassMode.OFF -> { LocalDpiProxy.stop(); ProxyController.getInstance().clearProxyOverride(exec) {} }
             BypassMode.DPI -> { val port = LocalDpiProxy.start(); if (port > 0) setProxy("127.0.0.1", port, exec) }
             BypassMode.AUTO_PROXY -> { LocalDpiProxy.stop(); if (autoHost.isNotBlank() && autoPort > 0) setProxy(autoHost, autoPort, exec) }
@@ -387,46 +437,89 @@ object BypassManager {
         }
     }
     private fun setProxy(host: String, port: Int, exec: java.util.concurrent.Executor) {
-        val scheme = if (mode == BypassMode.MANUAL_PROXY && manualType == "SOCKS5") "socks5" else "http"
+        val scheme = if (effectiveMode() == BypassMode.MANUAL_PROXY && manualType == "SOCKS5") "socks5" else "http"
         val builder = ProxyConfig.Builder().addProxyRule("$scheme://$host:$port")
         ProxyController.getInstance().setProxyOverride(builder.build(), exec) {}
     }
 }
 
 object LocalDpiProxy {
-    private var server: ServerSocket? = null
+    private val activeSockets = mutableSetOf<Socket>()
+    @Volatile private var server: ServerSocket? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile var port: Int = 0; private set
-    private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
-    fun clearDnsCache() { dnsCache.clear() }
-    fun start(): Int {
+    private data class DnsEntry(val ip: String, val expiresAt: Long)
+    private val dnsCache = ConcurrentHashMap<String, DnsEntry>()
+    private val dnsLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
+    private val dnsGeneration = java.util.concurrent.atomic.AtomicLong()
+    fun clearDnsCache() { dnsGeneration.incrementAndGet(); dnsCache.clear() }
+    @Synchronized fun start(): Int {
+        if (!BypassManager.canUseDpiOrProxy()) { stop(); return 0 }
         if (server != null && !server!!.isClosed) return port
         return try {
             val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")); server = s; port = s.localPort
-            scope.launch { while (!s.isClosed) { try { val client = s.accept(); launch { handle(client) } } catch (e: Exception) { break } } }
+            scope.launch {
+                while (!s.isClosed) {
+                    try {
+                        val client = s.accept()
+                        val accepted = synchronized(this@LocalDpiProxy) {
+                            if (server === s && !s.isClosed) { activeSockets.add(client); true } else false
+                        }
+                        if (accepted) launch { handle(client, s) } else client.close()
+                    } catch (_: Exception) { break }
+                }
+            }
             port
         } catch (e: Exception) { 0 }
     }
-    fun stop() { try { server?.close() } catch (e: Exception) {}; server = null; port = 0; clearDnsCache() }
+    @Synchronized fun stop() {
+        runCatching { server?.close() }; server = null; port = 0
+        activeSockets.forEach { runCatching { it.close() } }; activeSockets.clear()
+        clearDnsCache()
+    }
     private suspend fun doh(host: String): String = withContext(Dispatchers.IO) {
         if (host.matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) return@withContext host
-        dnsCache[host]?.let { (ip, at) -> if (System.currentTimeMillis() - at < 5 * 60_000L) return@withContext ip }
+        val key = host.lowercase(java.util.Locale.ROOT)
+        fun cached(): String? = dnsCache[key]?.takeIf {
+            it.expiresAt > android.os.SystemClock.elapsedRealtime()
+        }?.ip
+        cached()?.let { return@withContext it }
+        val lock = dnsLocks[(key.hashCode() and Int.MAX_VALUE) % dnsLocks.size]
+        lock.lock()
         try {
-            val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
-            conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
-            val text = conn.inputStream.bufferedReader().readText()
-            val answers = JSONObject(text).optJSONArray("Answer")
-            if (answers != null) for (i in 0 until answers.length()) {
-                val a = answers.getJSONObject(i); if (a.optInt("type") == 1) {
-                    val ip = a.optString("data", host)
-                    if (ip.isNotBlank()) dnsCache[host] = ip to System.currentTimeMillis()
-                    return@withContext ip
+            cached()?.let { return@withContext it }
+            val generation = dnsGeneration.get()
+            var ip = host
+            var ttlMs = 2000L // Short failure cache only; retry DoH shortly.
+            try {
+                val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
+                conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
+                val text = try { conn.inputStream.bufferedReader().use { it.readText() } }
+                    finally { conn.disconnect() }
+                val answers = JSONObject(text).optJSONArray("Answer")
+                if (answers != null) for (i in 0 until answers.length()) {
+                    val answer = answers.getJSONObject(i)
+                    if (answer.optInt("type") == 1) {
+                        val address = answer.optString("data", "").trim()
+                        if (address.isNotEmpty()) {
+                            ip = address
+                            ttlMs = answer.optLong("TTL", 60L).coerceIn(0L, 300L) * 1000L
+                            break
+                        }
+                    }
                 }
+            } catch (_: Exception) { }
+            // A mode change/stop invalidates in-flight lookups; don't resurrect stale cache.
+            if (generation == dnsGeneration.get() && ttlMs > 0) {
+                if (dnsCache.size >= 512) dnsCache.entries.removeIf {
+                    it.value.expiresAt <= android.os.SystemClock.elapsedRealtime()
+                }
+                if (dnsCache.size < 512) dnsCache[key] = DnsEntry(ip, android.os.SystemClock.elapsedRealtime() + ttlMs)
             }
-            host
-        } catch (e: Exception) { host }
+            ip
+        } finally { lock.unlock() }
     }
-    private suspend fun handle(client: Socket) {
+    private suspend fun handle(client: Socket, owner: ServerSocket) {
         var remote: Socket? = null
         try {
             val input = client.getInputStream(); val reader = BufferedReader(InputStreamReader(input))
@@ -436,9 +529,16 @@ object LocalDpiProxy {
             if (parts.size < 2 || parts[0] != "CONNECT") return
             val target = parts[1]; val host = target.substringBeforeLast(":"); val tPort = target.substringAfterLast(":").toIntOrNull() ?: 443
             val ip = doh(host)
-            remote = Socket(); remote.connect(InetSocketAddress(ip, tPort), 5000)
+            val connectedSocket = Socket().apply { tcpNoDelay = true }
+            remote = connectedSocket
+            val accepted = synchronized(this@LocalDpiProxy) {
+                if (server === owner && !owner.isClosed) { activeSockets.add(connectedSocket); true } else false
+            }
+            if (!accepted) return
+            client.tcpNoDelay = true
+            connectedSocket.connect(InetSocketAddress(ip, tPort), 5000)
             client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray()); client.getOutputStream().flush()
-            val r = remote
+            val r = connectedSocket
             val up = scope.async {
                 val buf = ByteArray(16384); var firstPacket = true
                 try { while (true) { val n = input.read(buf); if (n <= 0) break
@@ -447,15 +547,21 @@ object LocalDpiProxy {
                         r.getOutputStream().write(buf, 2, n - 2)
                     } else r.getOutputStream().write(buf, 0, n)
                     r.getOutputStream().flush(); firstPacket = false } } catch (e: Exception) {}
+                finally { runCatching { r.shutdownOutput() } }
             }
             val down = scope.async {
                 val buf = ByteArray(16384)
                 try { while (true) { val n = r.getInputStream().read(buf); if (n <= 0) break
                     client.getOutputStream().write(buf, 0, n); client.getOutputStream().flush() } } catch (e: Exception) {}
+                finally { runCatching { client.close() }; runCatching { r.close() } }
             }
-            up.await(); down.cancel()
+            // Let the final response drain after upstream half-close; downstream EOF closes both.
+            up.await(); down.await()
         } catch (e: Exception) {
-        } finally { try { client.close() } catch (e: Exception) {}; try { remote?.close() } catch (e: Exception) {} }
+        } finally {
+            runCatching { client.close() }; runCatching { remote?.close() }
+            synchronized(this@LocalDpiProxy) { activeSockets.remove(client); remote?.let { activeSockets.remove(it) } }
+        }
     }
 }
 

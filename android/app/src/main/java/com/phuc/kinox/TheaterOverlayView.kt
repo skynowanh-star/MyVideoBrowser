@@ -29,6 +29,7 @@ import kotlin.math.abs
 class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     var onExit: () -> Unit = {}
+    var onControlsHidden: () -> Unit = {}
     var onTogglePlay: () -> Unit = {}
     var onPauseRequest: () -> Unit = {}
     var onSeekTo: (Double) -> Unit = {}
@@ -54,6 +55,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private var currentTime = 0.0
     private var duration = 0.0
     private var paused = true
+    private var renderedPaused: Boolean? = null
     private var scrubbing = false
     private var locked = false
     private var webMode = false
@@ -102,7 +104,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         typeface = Typeface.MONOSPACE; fontFeatureSettings = "tnum"; text = "0:00"
     }
     private val hud = TextView(context).apply {
-        setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+        setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER; maxLines = 3
+        ellipsize = android.text.TextUtils.TruncateAt.END
         background = glass(16); setPadding(dp(20), dp(12), dp(20), dp(12))
         visibility = View.GONE
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -139,6 +142,10 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     private val hideRunnable = Runnable { setControlsVisible(false) }
     private val hudRunnable = Runnable { hud.visibility = View.GONE }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        requestLayout(); invalidate()
+    }
 
     init {
         Prefs.init(context)
@@ -263,7 +270,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             compoundDrawablePadding = dp(5)
             isClickable = true
             setOnClickListener {
-                onSeekBy(introSkip.toDouble()); showHud("Nhảy Intro +${introSkip}s"); pokeControls() }
+                updateIntroSkip(); onSeekBy(introSkip.toDouble()); showHud("Nhảy Intro +${introSkip}s"); pokeControls() }
         }
         nextPill = TextView(context).apply {
             text = "Tập sau"; textSize = 13f; setTextColor(Color.WHITE)
@@ -284,7 +291,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         addView(pillRow, LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(16); bottomMargin = dp(12 + 48 + 12) })
 
-        addView(hud, LayoutParams(-2, -2, Gravity.CENTER).apply { bottomMargin = dp(120) })
+        addView(hud, LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(72); leftMargin = dp(24); rightMargin = dp(24) })
         addView(boostPill, LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = dp(72) })
 
@@ -418,6 +426,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private fun closeMenu() {
         menuScroll.visibility = View.GONE
         menuScrim.visibility = View.GONE
+        onControlsHidden()
     }
 
     private fun cycleRate() {
@@ -572,6 +581,15 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         } else pokeControls()
     }
 
+    fun updateIntroSkip() {
+        val vip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasIntroSkip() == true
+        val seconds = com.phuc.kinox.license.KinoXVipGate.effectiveIntroSkipSeconds(Prefs.introSkip, vip)
+        if (introSkip != seconds) {
+            introSkip = seconds
+            introPill.text = "+${introSkip}s"
+        }
+    }
+
     fun show(title: String, introSkipSeconds: Int) {
         titleLabel.text = title
         titleLabel.visibility =
@@ -616,12 +634,21 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             pillRow.visibility = View.VISIBLE
     }
     fun update(time: Double, dur: Double, isPaused: Boolean) {
-        currentTime = time; if (dur > 0) duration = dur; paused = isPaused
-        playBtn.setImageResource(if (paused) R.drawable.ic_player_play else R.drawable.ic_player_pause)
+        currentTime = time; if (dur > 0) duration = dur
+        paused = isPaused
+        if (renderedPaused != isPaused) {
+            renderedPaused = isPaused
+            playBtn.setImageResource(if (paused) R.drawable.ic_player_play else R.drawable.ic_player_pause)
+        }
         if (!scrubbing) {
-            if (duration > 0) seekBar.progress = (currentTime * 1000 / duration).toInt().coerceIn(0, 1000)
-            currentLabel.text = fmtTime(currentTime)
-            totalLabel.text = fmtTime(duration)
+            if (duration > 0) {
+                val progress = (currentTime * 1000 / duration).toInt().coerceIn(0, 1000)
+                if (seekBar.progress != progress) seekBar.progress = progress
+            }
+            val current = fmtTime(currentTime)
+            val total = fmtTime(duration)
+            if (!android.text.TextUtils.equals(currentLabel.text, current)) currentLabel.text = current
+            if (!android.text.TextUtils.equals(totalLabel.text, total)) totalLabel.text = total
         }
         refreshNextPill()
     }

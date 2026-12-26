@@ -1051,12 +1051,15 @@ class LicenseMatrixTest {
         assertTrue("VIP may run at most 5m past real expiry", inGrace.isVip)
         assertEquals(1L, inGrace.vipRemainingSec)
         assertTrue(mgr.hasBypassProxyRelay())
+        assertTrue(mgr.hasFullAdBlockFast())
 
         // Real expiry + 300s: revoke to Free even though the native
         // token and the 3-day offline ceiling are still running.
         advanceSec = 1L
         now += advanceSec
         elapsed += advanceSec * 1000L
+        // The request hot path must reject at the boundary even before the UI ticker.
+        assertFalse(mgr.hasFullAdBlockFast())
         val revoked = mgr.tickRemaining()
         assertFalse("VIP must revoke at real expiry + 5m", revoked.isVip)
         assertEquals(LicenseStatus.EXPIRED, revoked.status)

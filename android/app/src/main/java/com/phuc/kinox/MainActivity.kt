@@ -1741,6 +1741,7 @@ class MainActivity : AppCompatActivity() {
                 "document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}});", null)
             playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
                 putExtra("stream", streamUrl); putExtra("pageUrl", page)
+                putExtra("incognito", isIncognitoActive())
                 putExtra("title", webView.title ?: "")
                 putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
                 putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
@@ -2049,6 +2050,10 @@ class MainActivity : AppCompatActivity() {
         val stream = detectedVideoUrl
         if (stream.isNullOrBlank()) { toast("Chưa bắt được link phim để tải"); return }
         val headers = HashMap(detectedVideoHeaders)
+        // Refresh only when initiating a real download, not on every intercepted request.
+        headers.keys.filter { it.equals("Cookie", true) || it.equals("Range", true) }.forEach { headers.remove(it) }
+        runCatching { CookieManager.getInstance().getCookie(stream) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
         if (headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = currentPageUrl
         if (headers.keys.none { it.equals("User-Agent", true) })
             headers["User-Agent"] = webView.settings.userAgentString ?: ""
@@ -2322,11 +2327,17 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           }
         },true);
         function isStream(u){try{var p=new URL(u,location.href);return /^https?:$/.test(p.protocol)&&/\.(m3u8|mp4|webm)$/i.test(p.pathname);}catch(e){return false;}}
+        var recentMedia=new Map();
         function report(u,score){try{
           if(!u)return;
           if(String(u).indexOf('blob:')===0){KinoXBridge.blobDetected();return;}
-          if(isStream(u)&&!adUrl(u))
-            KinoXBridge.streamDetectedCtx(new URL(u,location.href).href,score,location.href,location.origin);}catch(e){}}
+          if(isStream(u)&&!adUrl(u)){
+            var href=new URL(u,location.href).href,now=Date.now(),old=recentMedia.get(href);
+            if(old&&now-old.at<1000&&old.score>=score)return;
+            if(recentMedia.size>=64)recentMedia.clear();
+            recentMedia.set(href,{at:now,score:score});
+            KinoXBridge.streamDetectedCtx(href,score,location.href,location.origin);
+          }}catch(e){}}
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
             if(v&&v.tagName==='VIDEO'){report(srcOf(v),95);scan(true);}},true);});
@@ -2474,29 +2485,29 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           }catch(err){}
         },true);
         var KEYS=['float','sticky-ad','catfish','balloon','popup','overlay-ad','banner-ad','ad-box','quangcao','qc-'];
+        function protectedEl(el){
+          try{
+            if(el.querySelector&&el.querySelector('video,iframe'))return true;
+            if(el.closest&&el.closest('header,nav,[role="navigation"],[role="dialog"],form'))return true;
+            if(el.querySelector&&el.querySelector('input,textarea,select'))return true;
+            var t=(el.textContent||'').trim();
+            if(/server\s*#?\s*\d/i.test(t)&&t.length<80)return true;
+          }catch(e){}
+          return false;
+        }
+        var adSelector=KEYS.map(function(k){return '[id*="'+k+'" i],[class*="'+k+'" i]';}).join(',');
         function cleanup(){
           try{
             var mainVideo=window.__kinoxBestVideo||window.__kinoxLastPlayedVideo;
-            function protectedEl(el){
-              try{
-                if(el.querySelector&&el.querySelector('video,iframe'))return true;
-                if(el.closest&&el.closest('header,nav,[role="navigation"],[role="dialog"],form'))return true;
-                if(el.querySelector&&el.querySelector('input,textarea,select'))return true;
-                var t=(el.textContent||'').trim();
-                if(/server\s*#?\s*\d/i.test(t)&&t.length<80)return true;
-              }catch(e){}
-              return false;
-            }
             // Chỉ ứng viên overlay: con trực tiếp body + selector khóa quảng cáo.
             // Quét body* + getComputedStyle từng phần tử là thủ phạm lag chính.
             var cand=new Set(document.querySelectorAll('body>*'));
-            KEYS.forEach(function(k){document.querySelectorAll(
-              '[id*="'+k+'" i],[class*="'+k+'" i]').forEach(function(el){cand.add(el);});});
+            document.querySelectorAll(adSelector).forEach(function(el){cand.add(el);});
             Array.from(cand).slice(0,400).forEach(function(el){
               if(mainVideo&&(el===mainVideo||el.contains(mainVideo)))return;
-              if(protectedEl(el))return;
               var cs=getComputedStyle(el);
               if(cs.position!=='fixed'&&cs.position!=='sticky')return;
+              if(protectedEl(el))return;
               var z=parseInt(cs.zIndex||'0',10)||0;
               var r=el.getBoundingClientRect();
               var idc=((el.id||'')+' '+(el.className&&el.className.baseVal!==undefined?'':(el.className||''))).toLowerCase();
@@ -2521,9 +2532,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           if(LEVEL<3)return;
           try{
             Array.from(document.querySelectorAll('section,center,footer,body>div')).slice(0,200).forEach(function(el){
-              if(protectedEl(el))return;
               var links=el.querySelectorAll?el.querySelectorAll('a[target="_blank"] img'):[];
-              if(links.length>=2){
+              if(links.length>=2&&!protectedEl(el)){
                 var out=false;
                 el.querySelectorAll('a[href]').forEach(function(a){
                   if(a.hostname&&location.hostname&&a.hostname!==location.hostname)out=true;});
@@ -2565,11 +2575,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     val headers = HashMap<String, String>()
                     request?.requestHeaders?.let { headers.putAll(it) }
                     val pageUrl = currentPageUrl
-                    val cookie = runCatching {
-                        val fromVideo = CookieManager.getInstance().getCookie(url)
-                        fromVideo
-                    }.getOrNull()
-                    if (!cookie.isNullOrEmpty() && headers.keys.none { it.equals("Cookie", true) }) headers["Cookie"] = cookie
+                    // openPlayer refreshes CookieManager for the selected media URL.
+                    // No synchronous cookie-store round trip on the WebView request thread.
                     if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotEmpty()) headers["Referer"] = pageUrl
                     val ref = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: pageUrl
                     if (headers.keys.none { it.equals("Origin", true) }) {

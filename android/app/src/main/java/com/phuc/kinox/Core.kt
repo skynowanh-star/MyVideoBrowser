@@ -128,8 +128,10 @@ object AdBlockManager {
     private val cleanDomains = listOf("youtube.com","google.com","facebook.com","x.com","github.com")
     fun isCleanDomain(url: String?): Boolean {
         val host = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        return WebCompatibility.lightPage(host) || cleanDomains.any { host == it || host.endsWith(".$it") }
+        return isCleanHost(host)
     }
+    private fun isCleanHost(host: String) =
+        WebCompatibility.lightPage(host) || cleanDomains.any { host == it || host.endsWith(".$it") }
     fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
     fun levelFor(url: String?): AdBlockLevel {
         val raw = rawLevelFor(url)
@@ -137,8 +139,8 @@ object AdBlockManager {
         val canFull = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlockFast() == true
         return com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
     }
-    fun rawLevelFor(url: String?): AdBlockLevel {
-        val host = hostOf(url)
+    fun rawLevelFor(url: String?): AdBlockLevel = rawLevelForHost(hostOf(url))
+    private fun rawLevelForHost(host: String): AdBlockLevel {
         if (host.isNotBlank()) {
             for (e in Prefs.adBlockHostLevels) {
                 val h = e.substringBefore("="); val lv = e.substringAfter("=", "")
@@ -164,32 +166,39 @@ object AdBlockManager {
         setLevelForHost(url, if (off) AdBlockLevel.OFF else Prefs.adBlockLastLevel)
     private val lightDomains = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google","google-analytics.com","googletagmanager.com","connect.facebook.net")
     private val strictPatterns = listOf("catfish","sticky-ad","balloon","quangcao","ad-banner","banner-ad","popup-ad")
-    private fun isStreamUrl(lower: String): Boolean =
-        listOf(".m3u8", ".mp4", ".ts", ".m4s").any { lower.contains(it) }
+    private val mediaMarkers = arrayOf(".m3u8", ".mp4", ".ts", ".m4s")
+    private val domainSet = domains.toHashSet()
+    private val lightDomainSet = lightDomains.toHashSet()
+    private fun isStreamUrl(lower: String): Boolean = mediaMarkers.any { lower.contains(it) }
+    private fun hostMatches(host: String, rules: Set<String>): Boolean {
+        var h = host
+        while (h.isNotEmpty()) {
+            if (h in rules) return true
+            val dot = h.indexOf('.')
+            if (dot < 0) return false
+            h = h.substring(dot + 1)
+        }
+        return false
+    }
     fun isAdUrl(url: String?, pageUrl: String? = null): Boolean = shouldBlock(url, pageUrl)
     fun shouldBlock(url: String?, pageUrl: String? = null): Boolean {
         if (url.isNullOrBlank()) return false
-        if (pageUrl != null && WebCompatibility.firstParty(hostOf(pageUrl), hostOf(url))) return false
-        val raw = rawLevelFor(pageUrl ?: url)
+        val host = hostOf(url)
+        val pageHost = if (pageUrl != null) hostOf(pageUrl) else host
+        if (pageUrl != null && WebCompatibility.firstParty(pageHost, host)) return false
+        val raw = rawLevelForHost(pageHost)
         if (raw == AdBlockLevel.OFF) return false
         val lower = url.lowercase()
         if (isStreamUrl(lower)) return false
         val canFull = (raw.ordinal > AdBlockLevel.LIGHT.ordinal || remoteDomains.isNotEmpty()) &&
             com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlockFast() == true
         val level = com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
-        val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        val doms = if (level == AdBlockLevel.LIGHT) lightDomains else domains
-        if (doms.any { host == it || host.endsWith(".$it") }) return true
+        val doms = if (level == AdBlockLevel.LIGHT) lightDomainSet else domainSet
+        if (hostMatches(host, doms)) return true
         val canRemote = com.phuc.kinox.license.KinoXVipGate.allowRemoteBlocklist(canFull)
-        if (canRemote && host.isNotBlank() && remoteDomains.isNotEmpty()) {
-            var h = host
-            while (true) {
-                if (h in remoteDomains) return true
-                val dot = h.indexOf('.'); if (dot < 0) break
-                h = h.substring(dot + 1); if (!h.contains('.')) { if (h in remoteDomains) return true; break }
-            }
-        }
-        if (isCleanDomain(url)) return false
+        val remote = remoteDomains
+        if (canRemote && remote.isNotEmpty() && hostMatches(host, remote)) return true
+        if (isCleanHost(host)) return false
         if (level == AdBlockLevel.LIGHT) return false
         if (patterns.any { lower.contains(it) }) return true
         return level == AdBlockLevel.STRICT && strictPatterns.any { lower.contains(it) }
@@ -429,8 +438,11 @@ object LocalDpiProxy {
     private var server: ServerSocket? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile var port: Int = 0; private set
-    private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
-    fun clearDnsCache() { dnsCache.clear() }
+    private data class DnsEntry(val ip: String, val expiresAt: Long)
+    private val dnsCache = ConcurrentHashMap<String, DnsEntry>()
+    private val dnsLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
+    private val dnsGeneration = java.util.concurrent.atomic.AtomicLong()
+    fun clearDnsCache() { dnsGeneration.incrementAndGet(); dnsCache.clear() }
     fun start(): Int {
         if (!BypassManager.canUseDpiOrProxy()) { stop(); return 0 }
         if (server != null && !server!!.isClosed) return port
@@ -443,22 +455,45 @@ object LocalDpiProxy {
     fun stop() { try { server?.close() } catch (e: Exception) {}; server = null; port = 0; clearDnsCache() }
     private suspend fun doh(host: String): String = withContext(Dispatchers.IO) {
         if (host.matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) return@withContext host
-        dnsCache[host]?.let { (ip, at) -> if (System.currentTimeMillis() - at < 5 * 60_000L) return@withContext ip }
+        val key = host.lowercase(java.util.Locale.ROOT)
+        fun cached(): String? = dnsCache[key]?.takeIf {
+            it.expiresAt > android.os.SystemClock.elapsedRealtime()
+        }?.ip
+        cached()?.let { return@withContext it }
+        val lock = dnsLocks[(key.hashCode() and Int.MAX_VALUE) % dnsLocks.size]
+        lock.lock()
         try {
-            val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
-            conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
-            val text = try { conn.inputStream.bufferedReader().use { it.readText() } }
-                finally { conn.disconnect() }
-            val answers = JSONObject(text).optJSONArray("Answer")
-            if (answers != null) for (i in 0 until answers.length()) {
-                val a = answers.getJSONObject(i); if (a.optInt("type") == 1) {
-                    val ip = a.optString("data", host)
-                    if (ip.isNotBlank()) dnsCache[host] = ip to System.currentTimeMillis()
-                    return@withContext ip
+            cached()?.let { return@withContext it }
+            val generation = dnsGeneration.get()
+            var ip = host
+            var ttlMs = 2000L // Short failure cache only; retry DoH shortly.
+            try {
+                val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
+                conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
+                val text = try { conn.inputStream.bufferedReader().use { it.readText() } }
+                    finally { conn.disconnect() }
+                val answers = JSONObject(text).optJSONArray("Answer")
+                if (answers != null) for (i in 0 until answers.length()) {
+                    val answer = answers.getJSONObject(i)
+                    if (answer.optInt("type") == 1) {
+                        val address = answer.optString("data", "").trim()
+                        if (address.isNotEmpty()) {
+                            ip = address
+                            ttlMs = answer.optLong("TTL", 60L).coerceIn(0L, 300L) * 1000L
+                            break
+                        }
+                    }
                 }
+            } catch (_: Exception) { }
+            // A mode change/stop invalidates in-flight lookups; don't resurrect stale cache.
+            if (generation == dnsGeneration.get() && ttlMs > 0) {
+                if (dnsCache.size >= 512) dnsCache.entries.removeIf {
+                    it.value.expiresAt <= android.os.SystemClock.elapsedRealtime()
+                }
+                if (dnsCache.size < 512) dnsCache[key] = DnsEntry(ip, android.os.SystemClock.elapsedRealtime() + ttlMs)
             }
-            host
-        } catch (e: Exception) { host }
+            ip
+        } finally { lock.unlock() }
     }
     private suspend fun handle(client: Socket) {
         var remote: Socket? = null

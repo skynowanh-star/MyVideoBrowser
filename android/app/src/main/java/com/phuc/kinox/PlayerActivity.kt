@@ -27,6 +27,9 @@ import android.os.SystemClock
 import androidx.media3.ui.PlayerView
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -51,6 +54,12 @@ class PlayerActivity : AppCompatActivity() {
     private var attemptStartedAt = 0L
     private var playbackStartedAt = 0L
     private var rebufferStartedAt = 0L
+    private var lookahead: HlsLookahead? = null
+    private var prefetchFactory: DataSource.Factory? = null
+    private var prefetchJob: Job? = null
+    private var lastPrefetchAt = 0L
+    private var prefetchAllowed = false
+    private lateinit var bandwidthMeter: DefaultBandwidthMeter
     private var pageUrl = ""; private var pageTitle = ""
     private var streamUrl = ""; private var offline = false
     private var mediaSession: MediaSession? = null
@@ -76,6 +85,7 @@ class PlayerActivity : AppCompatActivity() {
                     overlay.update(pos / 1000.0, dur / 1000.0, !player.isPlaying)
                 val now = System.currentTimeMillis()
                 if (player.isPlaying && now - lastSave >= 5000) { lastSave = now; saveHistory() }
+                maybePrefetch()
             }
             handler.postDelayed(this, 500)
         }
@@ -128,6 +138,9 @@ class PlayerActivity : AppCompatActivity() {
         baseHeaders = headers
         BypassManager.installProxyAuthenticator()
         usingProxy = !offline && BypassManager.canUseDpiOrProxy() && BypassManager.currentProxyForPlayer() != null
+        bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(this)
+        prefetchAllowed = !offline && !intent.getBooleanExtra("incognito", false) && mediaManifest(stream) &&
+            !(getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).isLowRamDevice
         val dsFactory = playbackDataSource(stream, headers, usingProxy)
         val item = MediaItem.Builder()
             .setUri(if (stream.startsWith("/")) Uri.fromFile(java.io.File(stream)) else Uri.parse(stream))
@@ -141,6 +154,7 @@ class PlayerActivity : AppCompatActivity() {
                 .setBufferDurationsMs(if (offline) 10000 else 15000, if (offline) 30000 else 45000, 700, if (offline) 1200 else 2500)
                 .setPrioritizeTimeOverSizeThresholds(true).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
+            .setBandwidthMeter(bandwidthMeter)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build(); playerView.player = player
         player.setSeekParameters(androidx.media3.exoplayer.SeekParameters(500_000L, 500_000L))
@@ -174,7 +188,13 @@ class PlayerActivity : AppCompatActivity() {
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
                 syncPlaybackControl()
             }
-            override fun onIsPlayingChanged(isPlaying: Boolean) { syncPlaybackControl() }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isPlaying) prefetchJob?.cancel()
+                syncPlaybackControl()
+            }
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) prefetchJob?.cancel()
+            }
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("KinoX",
                     "ExoPlayer error session=$sessionId code=${error.errorCode} ${error.errorCodeName}")
@@ -414,10 +434,54 @@ class PlayerActivity : AppCompatActivity() {
         val upstream = if (offline) http else DataSource.Factory {
             InlineMediaDataSource(http.createDataSource(), stream)
         }
-        return CacheDataSource.Factory()
+        val cached = CacheDataSource.Factory()
             .setCache(DownloadCache.get(this))
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        prefetchJob?.cancel()
+        lookahead = if (prefetchAllowed) HlsLookahead() else null
+        prefetchFactory = if (prefetchAllowed) cached else null
+        return lookahead?.wrap(cached) ?: cached
+    }
+
+    private fun maybePrefetch() {
+        if (!prefetchAllowed || !firstFrame || !player.isPlaying || isFinishing ||
+            player.totalBufferedDuration < 10000L || prefetchJob?.isCompleted == false) return
+        if (isInPictureInPictureMode || !hasWindowFocus()) return
+        val network = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        if (network.isActiveNetworkMetered) return
+        // Do not start a second transfer if the chosen rendition already needs the link.
+        val rate = player.videoFormat?.bitrate ?: -1
+        if (rate <= 0 || bandwidthMeter.bitrateEstimate < rate.toLong() * 2L) return
+        val activeProxy = BypassManager.currentProxyForPlayer()
+        if (usingProxy != (activeProxy != null)) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPrefetchAt < 3000L) return
+        val factory = prefetchFactory ?: return
+        val candidate = lookahead?.claim() ?: return
+        lastPrefetchAt = now
+        prefetchJob = lifecycleScope.launch(Dispatchers.IO) {
+            // Same selected route and headers as playback; never race a separate direct route.
+            var opened: DataSource? = null
+            try {
+                val cache = DownloadCache.get(this@PlayerActivity)
+                if (cache.isCached(candidate, 0L, 1L)) return@launch
+                val source = factory.createDataSource()
+                opened = source
+                source.open(DataSpec.Builder().setUri(candidate).build())
+                val buffer = ByteArray(32768)
+                var total = 0
+                // One bounded background segment (or prefix); Exo continues normally if incomplete.
+                while (isActive && total < 4 * 1024 * 1024) {
+                    val n = source.read(buffer, 0, minOf(buffer.size, 4 * 1024 * 1024 - total))
+                    if (n <= 0) break
+                    total += n
+                }
+                android.util.Log.d("KinoX", "HLS lookahead bytes=$total")
+            } catch (_: Exception) {
+                // Opportunistic only: no extra retry, no error UI.
+            } finally { runCatching { opened?.close() } }
+        }
     }
 
     private fun preparePlayback() {
@@ -441,7 +505,7 @@ class PlayerActivity : AppCompatActivity() {
     }
     private fun retryStream(stream: String, headers: Map<String, String>, useProxy: Boolean) {
         if (isFallbackTriggered || playerReleased || isFinishing) return
-        fallbackJob?.cancel()
+        fallbackJob?.cancel(); prefetchJob?.cancel()
         firstFrame = false; playerReady = false; rebufferStartedAt = 0L; loading.visibility = View.VISIBLE
         val item = MediaItem.Builder().setUri(Uri.parse(stream)).apply {
             if (mediaManifest(stream)) setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -581,7 +645,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun rehideBars() { if (!isInPictureInPictureMode && !isFinishing) immersiveVideo(window) }
     override fun onResume() { super.onResume(); rehideBars() }
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus) rehideBars() }
-    override fun onPause() { super.onPause(); saveHistory() }
+    override fun onPause() { super.onPause(); prefetchJob?.cancel(); saveHistory() }
     override fun onStop() {
         super.onStop()
         // Phát nền: không pause khi ẩn app/tắt màn hình, chỉ lưu lịch sử.
@@ -595,7 +659,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         handler.removeCallbacks(ticker); sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
         seekDebounceRunnable?.let { handler.removeCallbacks(it) }; pendingSeekMs = null
-        fallbackJob?.cancel()
+        fallbackJob?.cancel(); prefetchJob?.cancel()
         runCatching { mediaSession?.release() }; mediaSession = null
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
         super.onDestroy()

@@ -62,7 +62,7 @@ data class DetectedVideo(
 
 class MainActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
-    private lateinit var webView: WebView
+    @Volatile private lateinit var webView: WebView
     private lateinit var home: ScrollView
     private var homeGlow: View? = null
     private lateinit var addressBar: LinearLayout
@@ -90,12 +90,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webContainer: FrameLayout
     private var nextEpisodeUrl: String? = null
     private var theaterPlaying = false
-    private var lastVideoSignalAt = 0L
-    private var floatingCandidateSince = 0L
-    private var floatingHideRunnable: Runnable? = null
-    private var floatingCollapseRunnable: Runnable? = null
-    private var floatingCompact = false
-    // Rect video (CSS px) từ JS: pill bám góc phải dưới TRONG khung video như Cốc Cốc.
+    private val videoButtonCycle = VideoButtonCycle()
+    private val buttonTick = Runnable { renderVideoButton() }
+    private var rectRequestedAt = -1000L
+    private var touchVideoX = 0f
+    private var touchVideoY = 0f
+    private var touchStartedInVideo = false
+    private var suggestionTask: Runnable? = null
     private var videoRect: FloatArray? = null // l,t,r,b,innerW,innerH
     private var videoRectPlaying = false
     private var videoRectAt = 0L
@@ -530,7 +531,6 @@ class MainActivity : AppCompatActivity() {
         if (toolbarScrollAccum > dp(64) && (scrollY < 0 || scrollY > 120)) { toolbarScrollAccum = 0; setToolbarHidden(true) }
         else if (toolbarScrollAccum < -dp(40)) { toolbarScrollAccum = 0; setToolbarHidden(false) }
         else if ((dy > 0 && toolbarScrollAccum < 0) || (dy < 0 && toolbarScrollAccum > 0)) toolbarScrollAccum = dy
-        refreshBlurState()
     }
     // v1.2.7 (Phúc chốt): thanh URL KHÔNG ẩn hẳn — thu gọn kiểu Dynamic Island:
     // viên thuốc nhỏ giữa trên chỉ hiện domain ngắn, chạm vào bung full để nhập,
@@ -564,29 +564,13 @@ class MainActivity : AppCompatActivity() {
         // Island thu = 152dp đủ đọc domain ngắn rõ, bo tròn pill giữ nguyên.
         addressBar.scaleX = 1f; addressBar.scaleY = 1f
         addressBar.translationY = 0f; addressBar.alpha = 1f
-        val fullW = ((addressBar.parent as? View)?.width ?: resources.displayMetrics.widthPixels) - dp(32)
-        val fromW = if (addressBar.width > 0) addressBar.width else fullW
-        val toW = if (hidden) dp(152) else fullW
         if (hidden && islandSavedUrl != null) {
             urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
             urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
         }
-        android.animation.ValueAnimator.ofInt(fromW, toW).apply {
-            duration = 180
-            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
-            addUpdateListener { a ->
-                (addressBar.layoutParams as FrameLayout.LayoutParams).width = a.animatedValue as Int
-                addressBar.requestLayout()
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (!barsHidden) (addressBar.layoutParams as FrameLayout.LayoutParams).width =
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    addressBar.requestLayout()
-                }
-            })
-            start()
-        }
+        (addressBar.layoutParams as FrameLayout.LayoutParams).width =
+            if (hidden) dp(152) else FrameLayout.LayoutParams.MATCH_PARENT
+        addressBar.requestLayout()
         if (!hidden) setToolbarHidden(false) // bung nhập địa chỉ thì thanh đáy hiện lại
     }
     // v1.3.3: thanh đáy tự ẩn cuộn xuống / hiện cuộn lên, tách khỏi Island.
@@ -648,7 +632,7 @@ class MainActivity : AppCompatActivity() {
         }
         applyWebPrefs(this)
         webViewClient = client; webChromeClient = chrome
-        addJavascriptInterface(Bridge(), "KinoXBridge")
+        addJavascriptInterface(Bridge(this), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
         // Không setLayerType HARDWARE cho WebView: ép buffer offscreen full màn,
         // WebView tự tăng tốc phần cứng, layer thừa gây lag/nhiệt.
@@ -657,7 +641,7 @@ class MainActivity : AppCompatActivity() {
         overScrollMode = View.OVER_SCROLL_NEVER
         translationX = 0f; scaleX = 1f; scaleY = 1f
         setPadding(0, 0, 0, 0)
-        setOnScrollChangeListener { _, _, scrollY, _, oldY -> onPageScroll(scrollY - oldY, scrollY) }
+        setOnScrollChangeListener { _, _, scrollY, _, oldY -> if (::webView.isInitialized && this === webView) onPageScroll(scrollY - oldY, scrollY) }
         visibility = View.GONE
     }
 
@@ -753,6 +737,7 @@ class MainActivity : AppCompatActivity() {
         resetDetectedVideos()
         videoTime = 0.0; videoDuration = 0.0; nextEpisodeUrl = null
         currentPageUrl = tab.url
+        currentUserAgent = tab.webView.settings.userAgentString
         floatingBtn.visibility = View.GONE
         urlField.setText(tab.url)
         if (tab.homeVisible || tab.url.isBlank()) showHome() else hideHome()
@@ -760,7 +745,7 @@ class MainActivity : AppCompatActivity() {
         if (!tab.homeVisible && tab.url.startsWith("http") && tab.webView.url.isNullOrBlank())
             tab.webView.loadUrl(tab.url)
         layoutBars(); syncAddressChrome(); saveSession()
-        if (!tab.homeVisible && tab.url.isNotBlank()) scanNextEpisode()
+        if (!tab.homeVisible && tab.url.isNotBlank()) { scanNextEpisode(); requestVideoRect() }
     }
     private fun closeTab(tab: BrowserTab) {
         val wasActive = tab.id == TabManager.activeId
@@ -1124,103 +1109,110 @@ class MainActivity : AppCompatActivity() {
             !path.startsWith("/watch") && !path.startsWith("/shorts") &&
             !path.startsWith("/live") && !path.startsWith("/embed")
     }
-    /** Debounce hiện 400ms + grace giữ nút 4s khi đổi server/iframe reload. */
+    private fun buttonAllowed(): Boolean =
+        ::floatingBtn.isInitialized && ::webView.isInitialized && ::home.isInitialized &&
+            home.visibility != View.VISIBLE && !theater && customView == null && !isYouTubeNonWatchPage()
+
     private fun showFloatingBtn() {
-        if (isYouTubeNonWatchPage()) {
-            if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
-            floatingCandidateSince = 0L; return
-        }
-        lastVideoSignalAt = System.currentTimeMillis()
-        floatingHideRunnable?.let { handler.removeCallbacks(it) }
-        floatingHideRunnable = null
-        if (!::floatingBtn.isInitialized) return
-        if (floatingBtn.visibility == View.VISIBLE && floatingBtn.alpha > 0.5f) return
-        if (floatingBtn.visibility == View.VISIBLE) { expandFloatingBtn(); return }
-        val now = System.currentTimeMillis()
-        if (floatingCandidateSince == 0L) floatingCandidateSince = now
-        val wait = 400L - (now - floatingCandidateSince)
-        if (wait <= 0) { expandFloatingBtn(); return }
-        handler.postDelayed({
-            if (System.currentTimeMillis() - lastVideoSignalAt < 4000 &&
-                !isYouTubeNonWatchPage() &&
-                home.visibility != View.VISIBLE && !theater && customView == null)
-                expandFloatingBtn()
-        }, wait)
-    }
-    /** v1.3.1: nút nhỏ gọn góc phải, mờ nhẹ; sau 3.5s tự thu thành icon tròn
-     *  không che video, chạm icon mở thẳng Trình phát. */
-    private fun expandFloatingBtn() {
-        if (!::floatingBtn.isInitialized) return
-        if (!positionFloatingInVideo()) { requestVideoRect(); return }
-        floatingCompact = false
-        floatingBtn.animate().cancel()
-        floatingBtn.text = "Trình phát"; floatingBtn.textSize = 12f
-        floatingBtn.setPadding(dp(9), 0, dp(9), 0)
-        floatingBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
-        floatingBtn.compoundDrawablePadding = dp(5)
-        floatingBtn.alpha = 0f; floatingBtn.scaleX = 1f; floatingBtn.scaleY = 1f
-        floatingBtn.animate().alpha(0.95f).setDuration(220).start()
-        (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
-            width = FrameLayout.LayoutParams.WRAP_CONTENT; height = dp(32) }
-        floatingBtn.visibility = View.VISIBLE; floatingBtn.requestLayout()
-        floatingBtn.post { positionFloatingInVideo() }
-        floatingCollapseRunnable?.let { handler.removeCallbacks(it) }
-        val r = Runnable { collapseFloatingBtn() }
-        floatingCollapseRunnable = r; handler.postDelayed(r, 3500)
+        if (!buttonAllowed()) return
+        if (videoRect == null || android.os.SystemClock.uptimeMillis() - videoRectAt > 5000)
+            requestVideoRect()
+        else if (videoButtonCycle.phase(android.os.SystemClock.uptimeMillis()) != VideoButtonCycle.Phase.HIDDEN)
+            renderVideoButton()
     }
     private fun requestVideoRect() {
-        runCatching { webView.evaluateJavascript(
-            "if(window.__kinoxRect)window.__kinoxRect();", null) }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - rectRequestedAt < 350L) return
+        rectRequestedAt = now
+        runCatching { webView.evaluateJavascript("if(window.__kinoxRect)window.__kinoxRect();", null) }
     }
-    /** Đặt pill góc phải dưới trong rect video; false = video ngoài màn/chưa có rect -> ẩn. */
-    private fun positionFloatingInVideo(): Boolean {
-        val r = videoRect ?: return false
-        if (System.currentTimeMillis() - videoRectAt > 6000) return false
-        if (!::webView.isInitialized || webView.width == 0 || r[4] <= 0f) return false
+    private fun videoBounds(): FloatArray? {
+        val r = videoRect ?: return null
+        if (android.os.SystemClock.uptimeMillis() - videoRectAt > 6500 || webView.width <= 0 || r[4] <= 0f) return null
+        val w = IntArray(2); val rootPos = IntArray(2)
+        webView.getLocationOnScreen(w); root.getLocationOnScreen(rootPos)
         val scale = webView.width / r[4]
-        val vl = r[0] * scale; val vt = r[1] * scale + webView.paddingTop
-        val vr = r[2] * scale; val vb = r[3] * scale + webView.paddingTop
-        // Video phải còn thấy đủ trong viewport (trên thanh đáy).
-        if (vb < dp(80) || vt > root.height - dp(140) || vr < dp(60) || vl > root.width - dp(60)) {
-            floatingBtn.visibility = View.GONE; return false
+        val x = (w[0] - rootPos[0]).toFloat()
+        val y = (w[1] - rootPos[1] + webView.paddingTop).toFloat()
+        return floatArrayOf(x + r[0]*scale, y + r[1]*scale, x + r[2]*scale, y + r[3]*scale)
+    }
+    private fun renderVideoButton() {
+        handler.removeCallbacks(buttonTick)
+        if (!::floatingBtn.isInitialized) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val phase = videoButtonCycle.phase(now)
+        val bounds = if (buttonAllowed()) videoBounds() else null
+        if (phase == VideoButtonCycle.Phase.HIDDEN || bounds == null) {
+            floatingBtn.visibility = View.GONE; return
         }
-        val bw = if (floatingBtn.width > 0) floatingBtn.width else dp(112)
-        val bh = dp(32)
-        val x = (vr - bw - dp(10)).coerceIn(vl + dp(6), maxOf(vl + dp(6), vr - bw - dp(6)))
-        val y = (vb - bh - dp(10)).coerceIn(vt + dp(6), maxOf(vt + dp(6), vb - bh - dp(6)))
-        (floatingBtn.layoutParams as? FrameLayout.LayoutParams)?.apply {
-            gravity = Gravity.TOP or Gravity.START; leftMargin = x.toInt(); topMargin = y.toInt()
-            rightMargin = 0; bottomMargin = 0 }
-        floatingBtn.requestLayout()
-        return true
+        val compact = phase == VideoButtonCycle.Phase.ICON
+        val width = dp(if (compact) 36 else 112)
+        val height = dp(32)
+        var bottom = root.height - navInset
+        if (::toolbarWrap.isInitialized && toolbarWrap.visibility == View.VISIBLE && !toolbarHidden)
+            bottom = minOf(bottom, toolbarWrap.top)
+        if (Prefs.addressBottom && addressBar.visibility == View.VISIBLE)
+            bottom = minOf(bottom, addressBar.top)
+        val pos = VideoButtonGeometry.outside(bounds[0], bounds[1], bounds[2], bounds[3],
+            root.width, bottom, width, height, dp(6))
+        if (pos == null) floatingBtn.visibility = View.GONE
+        else {
+            val title = if (compact) "" else "Trình phát"
+            if (floatingBtn.text.toString() != title) {
+                floatingBtn.text = title
+                floatingBtn.setPadding(dp(if (compact) 6 else 9), 0, dp(if (compact) 6 else 9), 0)
+                floatingBtn.compoundDrawablePadding = if (compact) 0 else dp(5)
+            }
+            val lp = floatingBtn.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != width || lp.height != height || lp.leftMargin != pos.first || lp.topMargin != pos.second) {
+                lp.width = width; lp.height = height; lp.leftMargin = pos.first; lp.topMargin = pos.second
+                floatingBtn.layoutParams = lp
+            }
+            floatingBtn.visibility = View.VISIBLE
+        }
+        videoButtonCycle.nextDelay(now)?.let { handler.postDelayed(buttonTick, it) }
     }
-    private fun collapseFloatingBtn() {
-        if (!::floatingBtn.isInitialized || floatingBtn.visibility != View.VISIBLE) return
-        floatingCompact = true
-        floatingBtn.animate().alpha(0f).setDuration(350)
-            .withEndAction { if (floatingCompact) floatingBtn.visibility = View.GONE }.start()
+    private fun clearVideoButton() {
+        handler.removeCallbacks(buttonTick)
+        videoButtonCycle.reset(); videoRect = null; videoRectAt = 0; rectRequestedAt = -1000L
+        val wasPlaying = videoRectPlaying
+        videoRectPlaying = false
+        if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
+        if (wasPlaying && ::addressBar.isInitialized) refreshBlurState()
     }
-    /** Chạm màn hình khi có video: hiện lại pill Trình phát góc phải dưới. */
+    private fun touchInVideo(rawX: Float, rawY: Float): Boolean {
+        if (!buttonAllowed()) return false
+        val b = videoBounds() ?: return false
+        val origin = IntArray(2); root.getLocationOnScreen(origin)
+        val x = rawX - origin[0]; val y = rawY - origin[1]
+        if (addressBar.visibility == View.VISIBLE && x >= addressBar.left && x <= addressBar.right &&
+            y >= addressBar.top && y <= addressBar.bottom) return false
+        if (toolbarWrap.visibility == View.VISIBLE && !toolbarHidden && y >= toolbarWrap.top) return false
+        return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]
+    }
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.action == MotionEvent.ACTION_DOWN && ::floatingBtn.isInitialized &&
-            detectedVideos.isNotEmpty() && !theater && customView == null &&
-            ::home.isInitialized && home.visibility != View.VISIBLE &&
-            !isYouTubeNonWatchPage()) {
-            floatingCandidateSince = 0L; expandFloatingBtn()
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchVideoX = ev.rawX; touchVideoY = ev.rawY
+                touchStartedInVideo = touchInVideo(ev.rawX, ev.rawY)
+            }
+            MotionEvent.ACTION_UP -> {
+                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                if (touchStartedInVideo && kotlin.math.abs(ev.rawX-touchVideoX) <= slop &&
+                    kotlin.math.abs(ev.rawY-touchVideoY) <= slop && touchInVideo(ev.rawX, ev.rawY)) {
+                    videoButtonCycle.touch(android.os.SystemClock.uptimeMillis()); renderVideoButton()
+                    requestVideoRect()
+                }
+                touchStartedInVideo = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                if (kotlin.math.abs(ev.rawX-touchVideoX) > slop || kotlin.math.abs(ev.rawY-touchVideoY) > slop)
+                    touchStartedInVideo = false
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> touchStartedInVideo = false
         }
         return super.dispatchTouchEvent(ev)
-    }
-    private fun hideFloatingBtnGrace() {
-        if (!::floatingBtn.isInitialized) return
-        floatingHideRunnable?.let { handler.removeCallbacks(it) }
-        val r = Runnable {
-            if (System.currentTimeMillis() - lastVideoSignalAt >= 4000 &&
-                detectedVideos.isEmpty()) {
-                floatingBtn.visibility = View.GONE; floatingCandidateSince = 0L
-            }
-        }
-        floatingHideRunnable = r
-        handler.postDelayed(r, 4000)
     }
     private fun buildFloating() {
         floatingBtn = Button(this).apply {
@@ -1236,7 +1228,8 @@ class MainActivity : AppCompatActivity() {
             setOnLongClickListener { showVideoPicker(); true }
         }
         root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(32), Gravity.TOP or Gravity.START))
-        floatingBtn.elevation = 0f; floatingBtn.maxWidth = dp(180)
+        floatingBtn.elevation = dp(4).toFloat(); floatingBtn.maxWidth = dp(180)
+        floatingBtn.contentDescription = "Mở Trình phát KinoX"
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
@@ -1347,6 +1340,13 @@ class MainActivity : AppCompatActivity() {
             leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(120); gravity = Gravity.BOTTOM })
     }
     private fun showSuggestions(q: String) {
+        suggestionTask?.let { handler.removeCallbacks(it) }
+        if (!::suggestBox.isInitialized) return
+        if (q.isBlank() || !urlField.hasFocus()) { suggestBox.visibility = View.GONE; return }
+        val task = Runnable { if (urlField.hasFocus() && urlField.text.toString() == q) renderSuggestions(q) }
+        suggestionTask = task; handler.postDelayed(task, 120)
+    }
+    private fun renderSuggestions(q: String) {
         if (q.isBlank() || !urlField.hasFocus()) { suggestBox.visibility = View.GONE; return }
         val matches = (WatchHistoryManager.all().map { it.title to it.url } + SpeedDialManager.all().map { it.title to it.url })
             .filter { it.first.contains(q, true) || it.second.contains(q, true) }.distinctBy { it.second }.take(5)
@@ -1396,7 +1396,7 @@ class MainActivity : AppCompatActivity() {
         }
         home.setPadding(0, topPad, 0, botPad)
         if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE)
-            positionFloatingInVideo()
+            renderVideoButton()
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1427,6 +1427,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Smart sniffer state (thread-safe) ----------
     private fun resetDetectedVideos() {
+        clearVideoButton()
         playbackSessionId++; Prefs.sessionCounter = playbackSessionId
         blobOnlySource = false
         detectedVideos.clear(); detectedVideoUrl = null
@@ -1469,6 +1470,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Home ----------
     private fun showHome() {
+        clearVideoButton()
         barsHidden = false; scrollAccum = 0
         // Start Page: ẩn addressBar, chỉ hiện khi chạm search giả / hideHome.
         if (::urlField.isInitialized && urlField.hasFocus()) {
@@ -1990,10 +1992,9 @@ class MainActivity : AppCompatActivity() {
     /** v1.3.0: thoát Trình phát/Theater dọn sạch PiP/miniplayer dính trên feed,
         ẩn nút khi về feed, bars relayout không chồng chéo. */
     private fun cleanupAfterPlayerExit() {
-        floatingHideRunnable?.let { handler.removeCallbacks(it) }; floatingHideRunnable = null
+        clearVideoButton()
         if (isYouTubeNonWatchPage()) {
             resetDetectedVideos(); videoTime = 0.0; videoDuration = 0.0
-            floatingCandidateSince = 0L; lastVideoSignalAt = 0L
             if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
         }
         runCatching { webView.evaluateJavascript(playerExitCleanupJs(), null) }
@@ -2141,9 +2142,11 @@ class MainActivity : AppCompatActivity() {
         if (currentUserAgent.isNotBlank()) m["User-Agent"] = currentUserAgent
         return m
     }
-    inner class Bridge {
+    inner class Bridge(private val owner: WebView) {
+        private fun active() = ::webView.isInitialized && owner === webView
         @JavascriptInterface fun videoDetected(time: Double, duration: Double) {
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 // v1.2.2: feed/trang chủ YouTube không hiện nút Trình phát
                 // (preview autoplay gây nhiễu + re-scan khi cuộn); chỉ trang xem.
                 val u = runCatching { Uri.parse(webView.url ?: "") }.getOrNull()
@@ -2163,15 +2166,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
         @JavascriptInterface fun streamDetected(url: String, score: Int) {
+            if (!active()) return
             // score: m3u8 ~100, mp4 ~40 -> mp4 ngắn/lạ không ghi đè m3u8 chính.
-            val changed = upsertDetectedVideo(DetectedVideo(url = url, score = score))
+            val changed = upsertDetectedVideo(DetectedVideo(url = url, score = score, sessionId = playbackSessionId))
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
                     detectedVideos.isNotEmpty()) showFloatingBtn()
                 if (changed) maybeAutoPlay()
             }
         }
         @JavascriptInterface fun streamDetectedCtx(url: String, score: Int, referer: String, origin: String) {
+            if (!active()) return
             val hdrs = mutableMapOf<String, String>()
             if (referer.isNotBlank()) hdrs["Referer"] = referer
             if (origin.isNotBlank()) hdrs["Origin"] = origin
@@ -2182,45 +2188,46 @@ class MainActivity : AppCompatActivity() {
                 pageUrl = currentPageUrl, frameHost = Uri.parse(referer).host ?: "",
                 sessionId = playbackSessionId))
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
                     detectedVideos.isNotEmpty()) showFloatingBtn()
                 if (changed) maybeAutoPlay()
             }
         }
         @JavascriptInterface fun videoRect(l: Double, t: Double, r: Double, b: Double,
-                                           iw: Double, ih: Double, playing: Boolean) {
+                                           iw: Double, ih: Double, playing: Boolean, identity: String, frame: Boolean) {
             runOnUiThread {
-                if (r - l < 120 || b - t < 68) { // quá nhỏ: không phải video chính
-                    videoRect = null; floatingBtn.visibility = View.GONE; return@runOnUiThread }
-                videoRect = floatArrayOf(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(),
-                    iw.toFloat(), ih.toFloat())
-                videoRectPlaying = playing; videoRectAt = System.currentTimeMillis()
-                if (home.visibility != View.VISIBLE && !theater && customView == null &&
-                    !isYouTubeNonWatchPage()) {
-                    if (floatingBtn.visibility == View.VISIBLE) {
-                        if (!positionFloatingInVideo()) floatingBtn.visibility = View.GONE
-                    } else if (playing) showFloatingBtn()
+                if (!active()) return@runOnUiThread
+                if (frame && detectedVideos.isEmpty()) return@runOnUiThread
+                if (!listOf(l,t,r,b,iw,ih).all { it.isFinite() } || iw <= 0 || ih <= 0 ||
+                    r-l < 120 || b-t < 68 || isYouTubeNonWatchPage()) {
+                    clearVideoButton(); return@runOnUiThread
+                }
+                videoRect = floatArrayOf(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(), iw.toFloat(), ih.toFloat())
+                val changed = videoRectPlaying != playing
+                videoRectPlaying = playing; videoRectAt = android.os.SystemClock.uptimeMillis()
+                if (changed) refreshBlurState()
+                if (buttonAllowed()) {
+                    videoButtonCycle.observe(identity, videoRectAt)
+                    renderVideoButton()
                 }
             }
         }
         @JavascriptInterface fun videoRectGone() {
-            runOnUiThread { videoRect = null
-                if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE }
+            runOnUiThread { if (active()) clearVideoButton() }
         }
         @JavascriptInterface fun pageScrolled(dy: Int, y: Int) {
-            runOnUiThread { onPageScroll((dy * resources.displayMetrics.density).toInt(),
-                (y * resources.displayMetrics.density).toInt()) }
-        }
-        @JavascriptInterface fun blobDetected() { blobOnlySource = true }
-        @JavascriptInterface fun noVideoDetected() {
-            // Scan xác nhận không còn video hợp lệ (vd rời /watch về feed):
-            // ẩn nút, trừ khi đã bắt được stream thật (player iframe web phim).
             runOnUiThread {
-                if (detectedVideos.isEmpty() && !theater && customView == null)
-                    hideFloatingBtnGrace()
+                if (active() && webView.scrollY == 0 && y != 0)
+                    onPageScroll((dy * resources.displayMetrics.density).toInt(), 0)
             }
         }
+        @JavascriptInterface fun blobDetected() { if (active()) blobOnlySource = true }
+        @JavascriptInterface fun noVideoDetected() {
+            runOnUiThread { if (active() && videoRect == null && !theater && customView == null) clearVideoButton() }
+        }
         @JavascriptInterface fun videoCandidates(json: String) {
+            if (!active()) return
             try {
                 val arr = JsonParser.parseString(json).asJsonArray
                 for (el in arr) {
@@ -2238,6 +2245,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) { }
             runOnUiThread {
+                if (!active()) return@runOnUiThread
                 if (home.visibility != View.VISIBLE && !theater && customView == null &&
                     detectedVideos.isNotEmpty()) showFloatingBtn()
             }
@@ -2268,8 +2276,9 @@ class MainActivity : AppCompatActivity() {
 var ly=window.scrollY||0,lt=0;window.addEventListener('scroll',function(){var y=window.scrollY||0;
 var dy=y-ly;ly=y;var n=Date.now();if(n-lt<100&&Math.abs(dy)<24)return;lt=n;
 try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive:true});})();"""
-    private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxScan)window.__kinoxScan();return;}window.__kinox=1;
-        try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
+    private val bridgeJs = """(function(){if(window.__kinox){if(window.__kinoxRect)window.__kinoxRect();return;}window.__kinox=1;
+        var COMPAT=/(^|\.)google\.(com|[a-z]{2}|com\.[a-z]{2}|co\.[a-z]{2})$|(^|\.)facebook\.com$/i.test(location.hostname);
+        if(!COMPAT)try{Object.defineProperty(document,'hidden',{get:function(){return false;}});
         Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
         document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);}catch(e){}
         var AD=['banner','ads','advert','promo','sponsor','popup','doubleclick','exoclick','gif','preview','short_ad','vast','vpaid'];
@@ -2336,18 +2345,18 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
             if(v&&v.tagName==='VIDEO'){report(srcOf(v),95);scan(true);}},true);});
-        try{
+        if(!COMPAT)try{
           var desc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
           if(desc&&desc.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{
             get:desc.get,set:function(v){report(v,80);return desc.set.call(this,v);}});}
         }catch(e){}
         var ox=XMLHttpRequest.prototype.open;
         function maybeReport(u){var s=String(u||'');if(s.indexOf('.m3u8')>=0||s.indexOf('.mp4')>=0||s.indexOf('mpegurl')>=0)report(s,90);}
-        XMLHttpRequest.prototype.open=function(m,u){maybeReport(u);return ox.apply(this,arguments);};
+        if(!COMPAT)XMLHttpRequest.prototype.open=function(m,u){maybeReport(u);return ox.apply(this,arguments);};
         var of=window.fetch;
-        window.fetch=function(u){try{maybeReport(typeof u==='string'?u:u.url);}catch(e){}return of.apply(this,arguments);};
-        var lastRectKey='',rectRaf=0;
-        function reportRect(){
+        if(!COMPAT)window.fetch=function(u){try{maybeReport(typeof u==='string'?u:u.url);}catch(e){}return of.apply(this,arguments);};
+        var lastRectKey='',rectRaf=0,rectSent=0,videoIds=new WeakMap(),seq=0;
+        function reportRect(force){
           try{
             var all=Array.from(document.querySelectorAll('video'));
             var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
@@ -2355,17 +2364,25 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             valid.forEach(function(v){var r=v.getBoundingClientRect();
               var sc=scoreVideo(v)+Math.min(r.width*r.height/10000,120);
               if(sc>bs){bs=sc;best=v;}});
-            if(!best||!ytWatchPage()){if(lastRectKey!=='gone'){lastRectKey='gone';
+            var frame=false;
+            if(!best&&!IS_YT&&!COMPAT){
+              var frames=document.querySelectorAll('iframe[src*="/embed/"],[class*="player" i] iframe,[id*="player" i] iframe');
+              for(var j=0;j<frames.length;j++){var fr=frames[j].getBoundingClientRect();
+                if(fr.width>=220&&fr.height>=130){best=frames[j];frame=true;break;}}
+            }
+            if(!best||!ytWatchPage()){if(force===true||lastRectKey!=='gone'){lastRectKey='gone';
               try{KinoXBridge.videoRectGone();}catch(e){}}return;}
             var r=best.getBoundingClientRect();
-            var key=[Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),
+            if(!videoIds.has(best))videoIds.set(best,++seq);
+            var identity=location.pathname+location.search+'#'+videoIds.get(best);
+            var key=[identity,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),
               best.paused?0:1].join(',');
-            if(key===lastRectKey)return;lastRectKey=key;
+            if(force!==true&&key===lastRectKey&&Date.now()-rectSent<3500)return;lastRectKey=key;rectSent=Date.now();
             KinoXBridge.videoRect(r.left,r.top,r.right,r.bottom,
-              window.innerWidth,window.innerHeight,!best.paused&&best.currentTime>0);
+              window.innerWidth,window.innerHeight,!frame&&!best.paused&&best.currentTime>0,identity,frame);
           }catch(e){}
         }
-        window.__kinoxRect=reportRect;
+        window.__kinoxRect=function(){reportRect(true);};
         var lastRectAt=0;
         function rectSoon(){var n=Date.now();if(rectRaf||n-lastRectAt<150)return;lastRectAt=n;
           rectRaf=requestAnimationFrame(function(){rectRaf=0;reportRect();});}
@@ -2375,7 +2392,9 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           document.addEventListener(ev,function(e){
             if(e.target&&e.target.tagName==='VIDEO')setTimeout(reportRect,120);},true);});
         setInterval(reportRect,2000);
+        var lastCompatScan=0;
         function scan(force){
+          if(COMPAT){var n=Date.now();if(n-lastCompatScan<500){reportRect();return;}lastCompatScan=n;}
           if(!force&&(document.hidden||Date.now()-lastScrollAt<900))return;
           try{
             var all=Array.from(document.querySelectorAll('video'));
@@ -2399,6 +2418,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
               try{KinoXBridge.videoDetected(0,0);}catch(e){}}
             else{window.__kinoxEmptyScans=(window.__kinoxEmptyScans||0)+1;
               if(window.__kinoxEmptyScans>=2){try{KinoXBridge.noVideoDetected();}catch(e){}}}
+            if(COMPAT)return;
             var perf=performance.getEntriesByType('resource');
             if(lastPerfIdx>perf.length)lastPerfIdx=0;
             for(var pi=lastPerfIdx;pi<perf.length;pi++){var pn=perf[pi].name;
@@ -2412,12 +2432,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           spaTimer=setTimeout(function(){spaTimer=null;scan(true);},120);}
         ['yt-navigate-finish','yt-page-data-updated','popstate','hashchange'].forEach(function(ev){
           window.addEventListener(ev,scanSoon,{passive:true});});
-        try{
+        if(!COMPAT)try{
           var hp=history.pushState,hr=history.replaceState;
           history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
           history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
         }catch(e){}
-        scan(true);setInterval(function(){scan(false);},window.__kinoxScanMs||4000);})();"""
+        scan(true);setInterval(function(){scan(false);},COMPAT?10000:(window.__kinoxScanMs||8000));})();"""
 
     /** Anti-clickjacking + diệt overlay nổi. Domain sạch bỏ qua lớp diệt mạnh. */
     private fun adBlockJs(pageUrl: String?): String {
@@ -2538,9 +2558,10 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             try {
                 val url = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
-                if (AdBlockManager.isAdUrl(url, currentPageUrl)) {
+                if (AdBlockManager.isAdUrl(url, if (view === webView) currentPageUrl else request?.requestHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
+                if (!::webView.isInitialized || view !== webView) return super.shouldInterceptRequest(view, request)
                 val lower = url.lowercase()
                 // Cổng nhanh: đa số request không phải stream, thoát ngay không regex.
                 val maybeStream = lower.contains(".m3u8") || lower.contains(".mp4") ||
@@ -2579,11 +2600,11 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                             sessionId = playbackSessionId))
                     }
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed &&
+                        if (view === webView && !isFinishing && !isDestroyed &&
                             home.visibility != View.VISIBLE && !theater && customView == null) {
                             showFloatingBtn()
                         }
-                        if (!isFinishing && !isDestroyed) maybeAutoPlay()
+                        if (view === webView && !isFinishing && !isDestroyed) maybeAutoPlay()
                     }
                 }
             } catch (_: Throwable) {
@@ -2628,16 +2649,17 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             if (tab != null && url != null) {
                 tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
             }
-            currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
+            if (view === webView) currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
             view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
             view?.evaluateJavascript(scrollWatchJs, null)
             val lv = AdBlockManager.levelFor(url)
-            if (lv != AdBlockLevel.OFF) {
+            val compat = WebCompatibility.lightPage(AdBlockManager.hostOf(url))
+            if (lv != AdBlockLevel.OFF && !compat) {
                 view?.evaluateJavascript(AdBlockManager.cssJs(lv), null)
                 view?.evaluateJavascript(adBlockJs(url), null)
             }
             view?.evaluateJavascript(forceDarkJs(), null)
-            view?.evaluateJavascript(viewportGuardJs, null)
+            if (!compat) view?.evaluateJavascript(viewportGuardJs, null)
             if (view !== webView) return
             currentPageUrl = url ?: ""
             progress.visibility = View.GONE
@@ -2783,6 +2805,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
     }
     private val chrome = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            if (!::webView.isInitialized || view !== webView) return
             progress.progress = newProgress
             progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
         }

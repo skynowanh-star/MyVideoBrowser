@@ -38,6 +38,12 @@ class LicenseMatrixTest {
         private var revokedAtSec: Long = 0L
         private var revokedLocked: Boolean = false
 
+        // Existing matrix fixtures model already verified storage; tests below
+        // explicitly simulate migrated/reboot-invalidated caches.
+        var verifiedCacheCurrent = true
+        override fun isVerifiedCacheCurrent(): Boolean = verifiedCacheCurrent
+        override fun invalidateVerifiedCache() { verifiedCacheCurrent = false }
+        override fun markVerifiedCacheCurrent() { verifiedCacheCurrent = true }
         override fun getToken(): String? = storedToken
         override fun getKey(): String? = storedKey
         override fun getLastVerifiedEpochSec(): Long = lastVerifiedSec
@@ -1382,6 +1388,29 @@ class LicenseMatrixTest {
         assertTrue(synced.isVip)
         assertEquals(serverRealExp, synced.expiresAtEpochSec)
         assertEquals(3600L, synced.vipRemainingSec)
+
+        // Legacy cache with a previously synthesized expiry must also
+        // remain Free after upgrade, not just a cache with no expiry.
+        storage.saveRealExpiresAtEpochSec(now + 86_400L)
+        storage.verifiedCacheCurrent = false
+        val migrated = newMgr()
+        migrated.initialize()
+        assertFalse(migrated.state.value.isVip)
+        assertFalse(migrated.tickRemaining().isVip)
+        assertTrue(migrated.reverifyOnline().isVip)
+        assertEquals(3600L, migrated.state.value.vipRemainingSec)
+
+        // A fresh response for this same key without expires_at may not
+        // leave an authoritative cached token behind on restart.
+        serverRealExp = 0L
+        assertFalse(migrated.reverifyOnline().isVip)
+        assertFalse(migrated.tickRemaining().isVip)
+        val restarted = newMgr()
+        restarted.initialize()
+        assertFalse(restarted.state.value.isVip)
+        assertFalse(restarted.hasBypassProxyRelay())
+        serverRealExp = now + 3600L
+        assertTrue(restarted.reverifyOnline().isVip)
     }
 
     @Test
@@ -1498,7 +1527,7 @@ class LicenseMatrixTest {
     fun onlineExpiredOrLockedVerdict_tombstones_oldTokenCannotResurrectOffline() = runBlocking {
         // Server says EXPIRED/LOCKED while the stored token and real
         // expiry still look valid offline: the verdict must stick.
-        for (verdict in listOf("EXPIRED", "LOCKED")) {
+        for (verdict in listOf("EXPIRED", "KEY_EXPIRED", "LOCKED")) {
             val kp = generateMockKeyPair()
             val did = "AABBCCDDEEFF001122334455"
             val now = 1_800_000_000L
@@ -1551,7 +1580,7 @@ class LicenseMatrixTest {
             val dropped = mgr.reverifyOnline()
             assertFalse("$verdict verdict must drop VIP", dropped.isVip)
             assertEquals(
-                if (verdict == "EXPIRED") LicenseStatus.EXPIRED else LicenseStatus.LOCKED,
+                if (verdict != "LOCKED") LicenseStatus.EXPIRED else LicenseStatus.LOCKED,
                 dropped.status
             )
             // Offline refresh/tick/gates with the old token: still Free.
@@ -1563,7 +1592,7 @@ class LicenseMatrixTest {
             // EXPIRED needs a newer expiry to reopen; LOCKED reopens
             // on a fresh server ACTIVE (server-side unlock) -- online only.
             mode = "ACTIVE"
-            activeRealExp = if (verdict == "EXPIRED") realExp + 86_400L else realExp
+            activeRealExp = if (verdict != "LOCKED") realExp + 86_400L else realExp
             val reopened = mgr.reverifyOnline()
             assertTrue("$verdict reopened only by fresh server ACTIVE", reopened.isVip)
             assertEquals(activeRealExp, reopened.expiresAtEpochSec)

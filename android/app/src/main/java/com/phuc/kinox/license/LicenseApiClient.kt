@@ -238,7 +238,14 @@ class LicenseApiClient(
             )
         }
 
-        val finalCode = code.ifBlank { status.ifBlank { "INVALID_KEY" } }
+        val finalCode = when (val raw = code.ifBlank { status.ifBlank { "INVALID_KEY" } }) {
+            "KEY_EXPIRED" -> "EXPIRED"
+            "DEVICE_LIMIT_EXCEEDED", "MAX_RESETS_EXCEEDED", "USED" -> "DEVICE_MISMATCH"
+            "SERVER_ERROR", "INTERNAL_ERROR", "ERROR" -> return LicenseApiResult.NetworkError(
+                "Máy chủ bản quyền tạm thời gặp lỗi. Vui lòng thử lại."
+            )
+            else -> raw
+        }
         val friendlyMsg = message.ifBlank {
             when (finalCode) {
                 "EXPIRED" -> "Key đã hết hạn."
@@ -252,7 +259,7 @@ class LicenseApiClient(
     }
 
     companion object {
-        private val WRONG_APP_CODES = setOf("WRONG_APP", "APP_MISMATCH", "WRONG_APP_MASK", "UNSUPPORTED_APP")
+        private val WRONG_APP_CODES = setOf("APP_NOT_ALLOWED", "WRONG_APP", "APP_MISMATCH", "WRONG_APP_MASK", "UNSUPPORTED_APP")
         private val random = SecureRandom()
 
         fun generateNonce(): String {

@@ -2,6 +2,7 @@ package com.phuc.kinox.license
 
 import android.content.Context
 import android.os.SystemClock
+import android.provider.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -68,6 +69,11 @@ data class LicenseUiState(
 }
 
 interface LicenseStorage {
+    // A cache is entitled only after this build has verified the server's
+    // real expiry, and only on the boot on which it was verified.
+    fun isVerifiedCacheCurrent(): Boolean
+    fun invalidateVerifiedCache()
+    fun markVerifiedCacheCurrent() {}
     fun getToken(): String?
     fun getKey(): String?
     fun getLastVerifiedEpochSec(): Long
@@ -118,11 +124,65 @@ interface LicenseStorage {
         // anchor must never lower it (rollback would erase the floor).
         trustedServerAnchor: Boolean = false
     )
+    fun saveVerifiedActivation(
+        token: String, key: String, serverSec: Long, elapsedMs: Long,
+        recheckBySec: Long, wallSec: Long, realExpirySec: Long, trustedServerAnchor: Boolean
+    ): Boolean {
+        saveActivation(token, key, serverSec, elapsedMs, recheckBySec, wallSec, trustedServerAnchor)
+        saveRealExpiresAtEpochSec(realExpirySec)
+        clearRevocation()
+        markVerifiedCacheCurrent()
+        return true
+    }
     fun clear()
 }
 
 class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+
+    // A process cannot survive reboot; avoid a Settings IPC on each feature gate.
+    private val bootCount: Int by lazy {
+        runCatching {
+            Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+    }
+
+    override fun isVerifiedCacheCurrent(): Boolean {
+        val boot = bootCount
+        return prefs.getInt(KEY_CACHE_VERSION, 0) == CACHE_VERSION &&
+            (boot < 0 || boot == prefs.getInt(KEY_BOOT_COUNT, -1)) &&
+            SystemClock.elapsedRealtime() >= getLastVerifiedElapsedMs()
+    }
+
+    override fun invalidateVerifiedCache() {
+        // Retain the entered key for manual online reverify, never the
+        // authority of the cached token. This also fixes legacy 23hxx.
+        prefs.edit().remove(KEY_CACHE_VERSION).commit()
+    }
+
+    override fun saveVerifiedActivation(
+        token: String, key: String, serverSec: Long, elapsedMs: Long,
+        recheckBySec: Long, wallSec: Long, realExpirySec: Long, trustedServerAnchor: Boolean
+    ): Boolean {
+        val nextHighWater = if (trustedServerAnchor) serverSec else maxOf(getHighWaterEpochSec(), serverSec)
+        return prefs.edit()
+            .putString(KEY_TOKEN, token)
+            .putString(KEY_LICENSE, key)
+            .putLong(KEY_LAST_VERIFIED_EPOCH, serverSec)
+            .putLong(KEY_LAST_VERIFIED_ELAPSED, elapsedMs)
+            .putLong(KEY_LAST_VERIFIED_WALL_EPOCH, wallSec)
+            .putLong(KEY_HIGH_WATER_EPOCH, nextHighWater)
+            .putLong(KEY_HIGH_WATER_ELAPSED, elapsedMs)
+            .putLong(KEY_RECHECK_BY_EPOCH, recheckBySec)
+            .putLong(KEY_REAL_EXPIRES_AT_EPOCH, realExpirySec)
+            .remove(KEY_REVOKED_REAL_EXPIRES_AT_EPOCH)
+            .remove(KEY_REVOKED_AT_EPOCH)
+            .remove(KEY_REVOKED_LOCKED)
+            .putInt(KEY_CACHE_VERSION, CACHE_VERSION)
+            .putInt(KEY_BOOT_COUNT, bootCount)
+            .commit()
+    }
 
     override fun getToken(): String? = prefs.getString(KEY_TOKEN, null)
     override fun getKey(): String? = prefs.getString(KEY_LICENSE, null)
@@ -170,7 +230,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
                 )
             )
             .putBoolean(KEY_REVOKED_LOCKED, getRevokedLocked() || locked)
-            .apply()
+            .commit()
     }
 
     override fun clearRevocation() {
@@ -216,6 +276,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         }
         prefs.edit()
             .putString(KEY_TOKEN, token)
+            .remove(KEY_CACHE_VERSION)
             .putString(KEY_LICENSE, key)
             .putLong(KEY_LAST_VERIFIED_EPOCH, verifiedSec)
             .putLong(KEY_LAST_VERIFIED_WALL_EPOCH, LicenseConstants.normalizeEpochSec(verifiedWallEpochSec))
@@ -232,6 +293,8 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         // and must survive clearing the key, restart and reboot.
         prefs.edit()
             .remove(KEY_TOKEN)
+            .remove(KEY_CACHE_VERSION)
+            .remove(KEY_BOOT_COUNT)
             .remove(KEY_LICENSE)
             .remove(KEY_LAST_VERIFIED_EPOCH)
             .remove(KEY_LAST_VERIFIED_WALL_EPOCH)
@@ -242,6 +305,9 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
     }
 
     companion object {
+        private const val CACHE_VERSION = 3
+        private const val KEY_CACHE_VERSION = "verified_cache_version"
+        private const val KEY_BOOT_COUNT = "verified_boot_count"
         private const val PREFS_NAME = "p2m_license_cache"
         private const val KEY_TOKEN = "rs256_token"
         private const val KEY_LICENSE = "license_key"
@@ -483,6 +549,12 @@ class LicenseManager(
             verifier.resetState()
             return updateState(tombstoneState(deviceId, maskKey(savedKey)))
         }
+        if (!storage.isVerifiedCacheCurrent()) {
+            verifier.resetState()
+            return updateState(needRealExpirySyncState(deviceId, maskKey(savedKey)).copy(
+                statusMessage = "Cần đồng bộ VIP online sau khi cập nhật hoặc khởi động lại máy."
+            ))
+        }
         // Legacy install with no known REAL expiry: fail closed.
         // The signed token exp (e.g. an old 86400s/1-day token) is
         // NOT the entitlement expiry and must never grant or display
@@ -525,7 +597,7 @@ class LicenseManager(
         if (!verifier.isSignatureTrusted()) {
             return refreshOfflineState()
         }
-        if (storage.getToken().isNullOrBlank() || hasTombstone()) {
+        if (storage.getToken().isNullOrBlank() || hasTombstone() || !storage.isVerifiedCacheCurrent()) {
             return refreshOfflineState()
         }
         val realExpiresAtSec =
@@ -819,6 +891,7 @@ class LicenseManager(
                     apiResult.expiresAtEpochSec?.let { LicenseConstants.normalizeEpochSec(it) }
                         ?.takeIf { it > 0L } ?: 0L
                 if (realExpiresAtSec <= 0L) {
+                    if (key.trim() == storage.getKey().orEmpty().trim()) storage.invalidateVerifiedCache()
                     // A malformed/invalid/wrong-app token is rejected
                     // as such (INVALID_KEY etc.), never masked as a
                     // missing-expiry sync state. Only an otherwise
@@ -870,21 +943,19 @@ class LicenseManager(
                     // The ONLY tombstone-clearing path: fresh server
                     // ACTIVE, real expiry > tombstone and > server_time,
                     // token verified for this device/app.
-                    storage.clearRevocation()
-                    // Save even when the (offline-capped) token already
-                    // lapsed but the real key is still valid, so background
-                    // online reverify can restore VIP instead of dropping
-                    // the user to Free with no saved key.
-                    storage.saveActivation(
-                        token = apiResult.rs256Token,
-                        key = key,
-                        verifiedEpochSec = anchorServerSec,
-                        verifiedElapsedMs = nowElapsedMs,
-                        recheckByEpochSec = recheckBy,
-                        verifiedWallEpochSec = nowWallSec,
-                        trustedServerAnchor = apiResult.serverTimeEpochSec != null
-                    )
-                    storage.saveRealExpiresAtEpochSec(realExpiresAtSec)
+                    // Persist the token, explicit real expiry, clock and
+                    // boot ID together; only that transaction clears the tombstone.
+                    if (!storage.saveVerifiedActivation(
+                            apiResult.rs256Token, key, anchorServerSec, nowElapsedMs,
+                            recheckBy, nowWallSec, realExpiresAtSec, apiResult.serverTimeEpochSec != null
+                        )
+                    ) {
+                        storage.invalidateVerifiedCache()
+                        verifier.resetState()
+                        return updateState(needRealExpirySyncState(deviceId, maskKey(key)).copy(
+                            statusMessage = "Không thể lưu xác thực VIP. Thử đồng bộ lại."
+                        ))
+                    }
                 }
                 // If WRONG_APP or invalid signature, never save key/token
                 applyVerifyResult(
@@ -911,7 +982,7 @@ class LicenseManager(
                     else -> LicenseStatus.INVALID_KEY
                 }
                 val mustDrop = mappedStatus in setOf(LicenseStatus.EXPIRED, LicenseStatus.LOCKED)
-                if (mustDrop) {
+                if (mustDrop && key.trim() == storage.getKey().orEmpty().trim()) {
                     // Online EXPIRED/LOCKED verdict: persist the
                     // tombstone so the still-stored old token, a
                     // restart, a clock rollback or an auto-reverify

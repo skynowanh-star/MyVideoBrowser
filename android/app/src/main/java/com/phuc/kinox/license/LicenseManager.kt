@@ -409,7 +409,7 @@ class LicenseManager(
      * always evaluated against this trustedNow, never the raw wall
      * clock.
      */
-    private fun sampleMonotonicClock(): MonotonicClockSample {
+    private fun sampleMonotonicClock(persistHighWater: Boolean = true): MonotonicClockSample {
         val anchorServerSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedEpochSec())
         val anchorWallSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedWallEpochSec())
         val anchorElapsedMs = storage.getLastVerifiedElapsedMs()
@@ -460,7 +460,7 @@ class LicenseManager(
             highWaterCandidateSec,
             anchorServerSec
         )
-        storage.updateHighWaterEpochSec(trustedNowSec, nowElapsedMs)
+        if (persistHighWater) storage.updateHighWaterEpochSec(trustedNowSec, nowElapsedMs)
         return MonotonicClockSample(
             nowEpochSec = trustedNowSec,
             lastVerifiedServerSec = anchorServerSec,
@@ -763,6 +763,22 @@ class LicenseManager(
     fun hasBypassProxyRelay(): Boolean = hasFeature(LicenseConstants.BIT_BYPASS_PROXY_RELAY)
     fun hasGlassTransparency(): Boolean = hasFeature(LicenseConstants.BIT_GLASS_TRANSPARENCY)
     fun hasFullAdBlock(): Boolean = hasFeature(LicenseConstants.BIT_FULL_ADBLOCK)
+
+    /**
+     * WebView request hot path: use only a previously verified entitlement plus the
+     * current trusted clock and native mask. No RSA verification or prefs writes
+     * on each image/script/segment. The independent process ticker persists expiry.
+     */
+    fun hasFullAdBlockFast(): Boolean {
+        val bit = LicenseConstants.BIT_FULL_ADBLOCK
+        val current = _state.value
+        if (!current.hasFeature(bit) || !verifier.isSignatureTrusted() ||
+            !storage.isVerifiedCacheCurrent() || hasTombstone()) return false
+        val clock = sampleMonotonicClock(persistHighWater = false)
+        if (clock.lastVerifiedServerSec <= 0L || clock.elapsedMsSinceVerify < 0L ||
+            isBeyondPostExpiryGrace(current.expiresAtEpochSec, clock.nowEpochSec)) return false
+        return verifier.checkVipFeatureAllowed(bit, clock.nowEpochSec, clock.elapsedMsSinceVerify)
+    }
     fun hasIntroSkip(): Boolean = hasFeature(LicenseConstants.BIT_INTRO_SKIP)
 
     /**
@@ -1280,6 +1296,14 @@ class LicenseManager(
                     ).also {
                         it.initialize()
                         instance = it
+                        // Process lifetime, not the browser Activity lifecycle: the Player
+                        // or background playback must not suspend local expiry checks.
+                        CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+                            while (isActive) {
+                                if (it.state.value.isVip) it.tickRemaining()
+                                delay(1000L)
+                            }
+                        }
                     }
                 }
             }

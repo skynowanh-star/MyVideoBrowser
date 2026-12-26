@@ -128,7 +128,7 @@ object AdBlockManager {
     private val cleanDomains = listOf("youtube.com","google.com","facebook.com","x.com","github.com")
     fun isCleanDomain(url: String?): Boolean {
         val host = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        return cleanDomains.any { host == it || host.endsWith(".$it") }
+        return WebCompatibility.lightPage(host) || cleanDomains.any { host == it || host.endsWith(".$it") }
     }
     fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
     fun levelFor(url: String?): AdBlockLevel {
@@ -169,6 +169,7 @@ object AdBlockManager {
     fun isAdUrl(url: String?, pageUrl: String? = null): Boolean = shouldBlock(url, pageUrl)
     fun shouldBlock(url: String?, pageUrl: String? = null): Boolean {
         if (url.isNullOrBlank()) return false
+        if (pageUrl != null && WebCompatibility.firstParty(hostOf(pageUrl), hostOf(url))) return false
         val raw = rawLevelFor(pageUrl ?: url)
         if (raw == AdBlockLevel.OFF) return false
         val lower = url.lowercase()

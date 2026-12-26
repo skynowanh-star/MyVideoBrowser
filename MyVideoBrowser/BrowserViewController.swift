@@ -54,7 +54,6 @@ final class BrowserViewController: UIViewController {
     private var nextEpisodeURL: URL?
     private let urlTextField = UITextField()
     private let progressView = UIProgressView(progressViewStyle: .bar)
-    private let floatingPlayerButton = UIButton(type: .system)
     private let overlayView = VideoOverlayView()
     private let speedDialView = SpeedDialView()
 
@@ -96,7 +95,6 @@ final class BrowserViewController: UIViewController {
     }
     private var detectedVideos: [DetectedVideo] = []
     private var manualSelectedVideoURL: URL?
-    private var suppressFloatingTapUntil: Date?
     private var detectedStreamURL: URL?
     /// Priority of detectedStreamURL: 1 currentSrc, 2 XHR/fetch,
     /// 3 performance entries. Lower number wins; overwrite only when
@@ -186,7 +184,6 @@ final class BrowserViewController: UIViewController {
         setupWebView()
         setupGlassBrowserUI()
         setupHistoryToast()
-        setupFloatingButton()
         setupSpeedDial()
         setupOverlay()
         layoutViews()
@@ -1095,45 +1092,6 @@ final class BrowserViewController: UIViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: task)
     }
 
-    private func setupFloatingButton() {
-        var configuration = UIButton.Configuration.plain()
-        configuration.title = "▶ Trình phát"
-        configuration.baseForegroundColor = .white
-        configuration.contentInsets = NSDirectionalEdgeInsets(
-            top: 10, leading: 16, bottom: 10, trailing: 16
-        )
-        floatingPlayerButton.configuration = configuration
-        floatingPlayerButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-        floatingPlayerButton.layer.shadowColor = UIColor.black.cgColor
-        floatingPlayerButton.layer.shadowOpacity = 0.35
-        floatingPlayerButton.layer.shadowRadius = 8
-        floatingPlayerButton.layer.shadowOffset = CGSize(width: 0, height: 4)
-        floatingPlayerButton.isHidden = true
-        floatingPlayerButton.translatesAutoresizingMaskIntoConstraints = false
-        floatingPlayerButton.addTarget(self, action: #selector(floatingPlayerTapped), for: .touchUpInside)
-        let longPress = UILongPressGestureRecognizer(
-            target: self, action: #selector(floatingPlayerLongPressed(_:))
-        )
-        longPress.minimumPressDuration = 0.45
-        floatingPlayerButton.addGestureRecognizer(longPress)
-
-        let pillBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
-        pillBlur.isUserInteractionEnabled = false
-        pillBlur.layer.cornerRadius = 20
-        pillBlur.clipsToBounds = true
-        pillBlur.layer.borderWidth = 1.2
-        pillBlur.layer.borderColor = UIColor(red: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 0.85).cgColor
-        pillBlur.translatesAutoresizingMaskIntoConstraints = false
-        floatingPlayerButton.insertSubview(pillBlur, at: 0)
-        NSLayoutConstraint.activate([
-            pillBlur.topAnchor.constraint(equalTo: floatingPlayerButton.topAnchor),
-            pillBlur.leadingAnchor.constraint(equalTo: floatingPlayerButton.leadingAnchor),
-            pillBlur.trailingAnchor.constraint(equalTo: floatingPlayerButton.trailingAnchor),
-            pillBlur.bottomAnchor.constraint(equalTo: floatingPlayerButton.bottomAnchor)
-        ])
-        view.addSubview(floatingPlayerButton)
-    }
-
     private func setupOverlay() {
         overlayView.delegate = self
         overlayView.isHidden = true
@@ -1177,7 +1135,6 @@ final class BrowserViewController: UIViewController {
         speedDialView.isHidden = false
         urlTextField.text = ""
         updatePillButtons()
-        updateFloatingButtonVisibility()
     }
 
     private func hideSpeedDial() {
@@ -1187,7 +1144,6 @@ final class BrowserViewController: UIViewController {
             addressContainer.isHidden = false
         }
         updatePillButtons()
-        updateFloatingButtonVisibility()
     }
 
     private func layoutViews() {
@@ -1278,11 +1234,6 @@ final class BrowserViewController: UIViewController {
             historyToast.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             blockedBanner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
-            floatingPlayerButton.trailingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14
-            ),
-            floatingPlayerButton.heightAnchor.constraint(equalToConstant: 40),
-
             // Start Page is edge-to-edge (bars float above it), so
             // no white strip can show at the status bar or bottom.
             speedDialView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -1312,7 +1263,6 @@ final class BrowserViewController: UIViewController {
             addressContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             historyToast.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
-            floatingPlayerButton.bottomAnchor.constraint(equalTo: navToolbar.topAnchor, constant: -14),
             suggestionPanel.topAnchor.constraint(
                 equalTo: addressContainer.bottomAnchor, constant: 8
             )
@@ -1332,7 +1282,6 @@ final class BrowserViewController: UIViewController {
             dockConstraint,
             historyToast.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             blockedBanner.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
-            floatingPlayerButton.bottomAnchor.constraint(equalTo: addressContainer.topAnchor, constant: -14),
             suggestionPanel.bottomAnchor.constraint(
                 equalTo: addressContainer.topAnchor, constant: -8
             )
@@ -1836,17 +1785,8 @@ final class BrowserViewController: UIViewController {
         hasDetectedVideo = false
         isVideoPlaying = false
         didResumeCurrentSession = false
-        updateFloatingButtonVisibility()
     }
 
-    private func updateFloatingButtonVisibility() {
-        // While browsing normally the ONLY video UI is this small pill.
-        // The seek bar / lock / exit live exclusively inside the theater
-        // overlay or the native player, never floating over the web page.
-        // v4.0.1: only the Cốc Cốc glass pill below the video frame;
-        // no Play icon on the address bar.
-        floatingPlayerButton.isHidden = true
-    }
 
     // MARK: - JavaScript evaluation (frame-correct)
 
@@ -2151,57 +2091,9 @@ final class BrowserViewController: UIViewController {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    @objc private func floatingPlayerLongPressed(
-        _ gesture: UILongPressGestureRecognizer
-    ) {
-        guard gesture.state == .began else { return }
-        suppressFloatingTapUntil = Date().addingTimeInterval(1)
-        let sorted = detectedVideos.sorted {
-            selectionScore($0) > selectionScore($1)
-        }
-        guard sorted.count >= 2 else {
-            showToast("Trang này chỉ có 1 video hợp lệ", seconds: 1.5)
-            return
-        }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        let sheet = UIAlertController(
-            title: "Chọn video", message: nil, preferredStyle: .actionSheet
-        )
-        for (index, video) in sorted.enumerated() {
-            var label = video.title.isEmpty
-                ? "Video \(index + 1)" : video.title
-            label += " · \(Self.formatDuration(video.duration))"
-            if video.isHLS { label += " · HLS" }
-            if let host = video.url.host { label += " · \(host)" }
-            if video.isLastPlayed || video.isPlaying {
-                label += " (Đang xem)"
-            }
-            sheet.addAction(UIAlertAction(title: label, style: .default) {
-                [weak self] _ in
-                guard let self else { return }
-                self.manualSelectedVideoURL = video.url
-                if let frame = video.frame {
-                    self.activeVideoFrame = frame
-                }
-                self.syncDetectedSelection()
-                self.openPlayer(autoPlay: false)
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel))
-        if let popover = sheet.popoverPresentationController {
-            popover.sourceView = view
-            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
-        }
-        present(sheet, animated: true)
-    }
-
     // MARK: - Opening the dedicated player (hybrid)
 
-    @objc private func floatingPlayerTapped() {
-        if let suppressFloatingTapUntil,
-           Date() < suppressFloatingTapUntil {
-            return
-        }
+    private func openPlayerFromWebFullscreen() {
         manualSelectedVideoURL = nil
         syncDetectedSelection()
         openPlayer(autoPlay: false)
@@ -2488,7 +2380,6 @@ final class BrowserViewController: UIViewController {
         view.backgroundColor = .black
         addressContainer.isHidden = true
         navToolbar.isHidden = true
-        floatingPlayerButton.isHidden = true
         speedDialView.isHidden = true
         NSLayoutConstraint.deactivate(topModeConstraints + bottomModeConstraints)
         NSLayoutConstraint.activate(theaterConstraints)
@@ -2534,7 +2425,6 @@ final class BrowserViewController: UIViewController {
         applyAddressBarPosition(AddressBarPosition.current, animated: false)
         restorePageInsetsAfterPlayer()
         setNeedsStatusBarAppearanceUpdate()
-        updateFloatingButtonVisibility()
         applyForceDark()
     }
 
@@ -2942,7 +2832,7 @@ extension BrowserViewController: WKScriptMessageHandler {
                 lastAutoOpenAt = now
                 activeVideoFrame = message.frameInfo
                 hasDetectedVideo = true
-                floatingPlayerTapped()
+                openPlayerFromWebFullscreen()
             }
         }
         if event == "ended" {
@@ -2973,7 +2863,6 @@ extension BrowserViewController: WKScriptMessageHandler {
             }
         }
         scheduleAutoOpenFromHistory(event: event, duration: duration)
-        updateFloatingButtonVisibility()
     }
 
     /// Scheme/host/port/path identity of a frame URL, ignoring

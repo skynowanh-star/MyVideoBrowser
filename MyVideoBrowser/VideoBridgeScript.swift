@@ -1024,7 +1024,7 @@ enum VideoBridgeScript {
     })();
     """#
 
-    /// ONE Cốc Cốc-style glass pill (PiP | Trình phát) on window.top
+    /// ONE Cốc Cốc-style glass pill (PiP only; Trình phát button removed) on window.top
     /// that jumps to the video nearest the viewport centre (playing
     /// first), pinned outside its bottom-right edge — inside for tall
     /// vertical clips. Social feeds keep muted/loop short clips.
@@ -1140,12 +1140,8 @@ enum VideoBridgeScript {
           }, true);
           return b;
         };
-        const sep = document.createElement('span');
-        sep.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.22);';
         pill.append(
-          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff"/></svg>', 'Ghim PiP', 'pip'),
-          sep,
-          mkBtn('<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span>Trình phát</span>', 'Mở Trình phát KinoX', 'launch')
+          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff"/></svg>', 'Ghim PiP', 'pip')
         );
         shadow.appendChild(pill);
         document.documentElement.appendChild(host);

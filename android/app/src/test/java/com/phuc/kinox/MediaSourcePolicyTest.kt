@@ -8,6 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaSourcePolicyTest {
+    @Test fun fastStartOnlyOnValidatedUnmeteredOnlinePlayback() {
+        assertEquals(500, startupBufferMs(false, true))
+        assertEquals(700, startupBufferMs(false, false))
+        assertEquals(700, startupBufferMs(true, true))
+        assertEquals(700, startupBufferMs(true, false))
+    }
+
     @Test fun credentialsStayOnExactMediaOrigin() {
         val headers = mapOf("Cookie" to "session=test", "Authorization" to "Bearer test", "X-Token" to "test", "User-Agent" to "KinoX")
         assertEquals(headers, scopedMediaHeaders("https://cdn.example/a", "https://cdn.example:443/b", headers))

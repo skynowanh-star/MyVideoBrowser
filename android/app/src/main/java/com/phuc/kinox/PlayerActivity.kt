@@ -148,6 +148,13 @@ class PlayerActivity : AppCompatActivity() {
         bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(this)
         prefetchAllowed = !offline && !intent.getBooleanExtra("incognito", false) && mediaManifest(stream) &&
             !(getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).isLowRamDevice
+        // Fast start only on a validated, unmetered network; preserve the QA8
+        // startup and rebuffer thresholds elsewhere.
+        val connectivity = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+        val fastStart = capabilities != null &&
+            capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val dsFactory = playbackDataSource(stream, headers, usingProxy)
         val item = MediaItem.Builder()
             .setUri(if (stream.startsWith("/")) Uri.fromFile(java.io.File(stream)) else Uri.parse(stream))
@@ -158,7 +165,7 @@ class PlayerActivity : AppCompatActivity() {
             }.build()
         player = ExoPlayer.Builder(this)
             .setLoadControl(DefaultLoadControl.Builder()
-                .setBufferDurationsMs(if (offline) 10000 else 15000, if (offline) 30000 else 45000, 700, if (offline) 1200 else 2500)
+                .setBufferDurationsMs(if (offline) 10000 else 15000, if (offline) 30000 else 45000, startupBufferMs(offline, fastStart), if (offline) 1200 else 2500)
                 .setPrioritizeTimeOverSizeThresholds(true).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
             .setBandwidthMeter(bandwidthMeter)

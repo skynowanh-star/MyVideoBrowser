@@ -154,7 +154,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var licenseManager: LicenseManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var homeVipBadge: TextView? = null
-    private var vipTickerJob: Job? = null
     private var vipStateCollectorJob: Job? = null
     @Volatile private var lastOnlineReverifyMs = 0L
 
@@ -162,7 +161,8 @@ class MainActivity : AppCompatActivity() {
         val badge = homeVipBadge ?: return
         if (!::licenseManager.isInitialized) return
         val st = licenseManager.state.value
-        val isVip = st.isVip && licenseManager.isVipActiveNow()
+        // Display only: the process ticker derives this checked state; WebView gates still enforce native deadlines.
+        val isVip = st.isVip
         val (text, fg, bg) = when {
             isVip -> Triple(
                 "★ VIP • còn ${LicenseManager.formatVipRemaining(st.vipRemainingSec)}",
@@ -190,6 +190,7 @@ class MainActivity : AppCompatActivity() {
                 Color.argb(38, 245, 158, 11)
             )
         }
+        if (badge.text.toString() == text && badge.currentTextColor == fg && badge.background != null) return
         badge.text = text
         badge.setTextColor(fg)
         badge.background = GradientDrawable().apply {
@@ -231,6 +232,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun triggerBackgroundOnlineRecovery(force: Boolean = false) {
         if (!::licenseManager.isInitialized || !licenseManager.hasSavedKey()) return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (cm?.let { it.getNetworkCapabilities(it.activeNetwork) }
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return
         val now = System.currentTimeMillis()
         if (!force && now - lastOnlineReverifyMs < 30_000L) return
         lastOnlineReverifyMs = now
@@ -277,15 +281,14 @@ class MainActivity : AppCompatActivity() {
                 runCatching { AdBlockManager.init() }
                 WatchHistoryManager.load(); SpeedDialManager.load(); DownloadManager.init(this@MainActivity)
                 if (BypassManager.effectiveMode() != BypassMode.OFF) BypassManager.apply()
-                if (licenseManager.hasFullAdBlock() && Prefs.remoteBlocklistUrl.startsWith("https://"))
-                    runCatching { RemoteBlocklist.refresh() }
-                if (licenseManager.hasSavedKey()) {
-                    runCatching { licenseManager.reverifyOnline() }
-                }
             } catch (e: Exception) { }
+            // Local home/history is usable before any remote blocklist or license sync.
             withContext(Dispatchers.Main) {
                 applyGlassTransparency(); buildHome(); updateShield(); syncAddressChrome()
+                triggerBackgroundOnlineRecovery()
             }
+            if (licenseManager.hasFullAdBlockFast() && Prefs.remoteBlocklistUrl.startsWith("https://"))
+                runCatching { RemoteBlocklist.refresh() }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -3179,7 +3182,6 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         super.onStop(); stoppedAt = System.currentTimeMillis()
         scrollStopRunnable?.let { handler.removeCallbacks(it) }
         antiAdblockRunnable?.let { handler.removeCallbacks(it) }
-        vipTickerJob?.cancel(); vipTickerJob = null
         vipStateCollectorJob?.cancel(); vipStateCollectorJob = null
         networkCallback?.let { cb ->
             runCatching {
@@ -3200,9 +3202,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         if (::licenseManager.isInitialized) {
             licenseManager.refreshOfflineState()
             applyEffectiveVipState()
-            // 60-second monotonic VIP remaining ticker (server time + elapsedRealtime)
-            vipTickerJob?.cancel()
-            vipTickerJob = licenseManager.startVipTicker(lifecycleScope)
+            // The manager owns the process-wide local expiry ticker.
             vipStateCollectorJob?.cancel()
             vipStateCollectorJob = lifecycleScope.launch {
                 licenseManager.state.collect {
@@ -3213,9 +3213,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             runCatching {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 val cb = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        val caps = cm.getNetworkCapabilities(network)
-                        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                             triggerBackgroundOnlineRecovery(force = false)
                         }
                     }
@@ -3230,6 +3229,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
     }
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        if (::licenseManager.isInitialized) licenseManager.onTierChanged = null
         scope.cancel(); destroyTheaterWebView()
         PlaybackControl.stop(this)
         TabManager.tabs.forEach { runCatching { it.webView.destroy() } }

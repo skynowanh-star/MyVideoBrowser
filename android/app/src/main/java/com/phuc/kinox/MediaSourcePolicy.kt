@@ -59,3 +59,7 @@ internal fun scopedMediaHeaders(root: String, target: String, headers: Map<Strin
     return headers.filterKeys { it.lowercase(Locale.ROOT) in safe }
 }
 internal class ScopedHttpStatus(val status: Int) : java.io.IOException("Media HTTP error")
+
+/** QA9: modest fast-start on validated unmetered links; rebuffer policy is unchanged. */
+internal fun startupBufferMs(offline: Boolean, validatedUnmetered: Boolean): Int =
+    if (!offline && validatedUnmetered) 500 else 700

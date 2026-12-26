@@ -44,3 +44,18 @@ internal fun readMediaPrefix(url: String, contentType: String,
     }
     return null
 }
+
+/** Credentials belong to the exact media origin; never send them to a different host or scheme. */
+internal fun scopedMediaHeaders(root: String, target: String, headers: Map<String, String>): Map<String, String> {
+    fun origin(raw: String): Triple<String, String, Int>? = runCatching {
+        val u = URI(raw)
+        val scheme = u.scheme.lowercase(Locale.ROOT)
+        Triple(scheme, u.host.lowercase(Locale.ROOT), if (u.port >= 0) u.port else if (scheme == "https") 443 else 80)
+    }.getOrNull()
+    val source = origin(root)
+    if (source != null && source == origin(target)) return headers
+    // Allow only noncredential transport metadata cross-origin; unknown custom headers may be tokens.
+    val safe = setOf("user-agent", "accept", "accept-language", "range", "referer", "origin")
+    return headers.filterKeys { it.lowercase(Locale.ROOT) in safe }
+}
+internal class ScopedHttpStatus(val status: Int) : java.io.IOException("Media HTTP error")

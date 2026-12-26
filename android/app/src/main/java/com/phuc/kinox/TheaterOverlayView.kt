@@ -269,7 +269,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             compoundDrawablePadding = dp(5)
             isClickable = true
             setOnClickListener {
-                onSeekBy(introSkip.toDouble()); showHud("Nhảy Intro +${introSkip}s"); pokeControls() }
+                updateIntroSkip(); onSeekBy(introSkip.toDouble()); showHud("Nhảy Intro +${introSkip}s"); pokeControls() }
         }
         nextPill = TextView(context).apply {
             text = "Tập sau"; textSize = 13f; setTextColor(Color.WHITE)
@@ -578,6 +578,15 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             handler.removeCallbacks(hideRunnable); closeMenu(); setControlsVisible(false)
             Toast.makeText(context, "Chạm web: chỉnh phụ đề/chất lượng", Toast.LENGTH_SHORT).show()
         } else pokeControls()
+    }
+
+    fun updateIntroSkip() {
+        val vip = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasIntroSkip() == true
+        val seconds = com.phuc.kinox.license.KinoXVipGate.effectiveIntroSkipSeconds(Prefs.introSkip, vip)
+        if (introSkip != seconds) {
+            introSkip = seconds
+            introPill.text = "+${introSkip}s"
+        }
     }
 
     fun show(title: String, introSkipSeconds: Int) {

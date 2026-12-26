@@ -28,12 +28,17 @@ internal class VideoButtonCycle {
 }
 
 internal object VideoButtonGeometry {
-    fun outside(left: Float, top: Float, right: Float, bottom: Float,
-                screenWidth: Int, screenBottom: Int, width: Int, height: Int, gap: Int): Pair<Int, Int>? {
-        if (right <= 0 || bottom <= 0 || left >= screenWidth || top >= screenBottom ||
-            screenWidth < width + 2 * gap || bottom + gap + height > screenBottom) return null
-        return (right.toInt() - width).coerceIn(gap, screenWidth - width - gap) to
-            (kotlin.math.ceil(bottom.toDouble()).toInt() + gap)
+    /** Stay within the visible video, clear the URL/toolbar, reserve the bottom for seekbar/subtitles. */
+    fun inside(left: Float, top: Float, right: Float, bottom: Float,
+               screenWidth: Int, screenTop: Int, screenBottom: Int,
+               width: Int, height: Int, gap: Int, reservedBottom: Int): Pair<Int, Int>? {
+        if (!listOf(left, top, right, bottom).all { it.isFinite() }) return null
+        val minX = kotlin.math.ceil(maxOf(0f,left).toDouble()).toInt()+gap
+        val maxX = minOf(screenWidth.toFloat(),right).toInt()-gap-width
+        val minY = kotlin.math.ceil(maxOf(screenTop.toFloat(),top).toDouble()).toInt()+gap
+        val maxY = minOf(screenBottom-gap, (bottom-reservedBottom).toInt())-height
+        if (maxX < minX || maxY < minY) return null
+        return maxX to maxY
     }
 }
 

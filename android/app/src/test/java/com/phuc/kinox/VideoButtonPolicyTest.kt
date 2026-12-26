@@ -25,10 +25,11 @@ class VideoButtonPolicyTest {
         assertEquals(VideoButtonCycle.Phase.HIDDEN, cycle.phase(17000))
     }
 
-    @Test fun buttonOutsideVideoNeverOverlapsToolbar() {
-        assertEquals(248 to 206, VideoButtonGeometry.outside(0f, 50f, 360f, 200f, 360, 600, 106, 32, 6))
-        assertNull(VideoButtonGeometry.outside(0f, 200f, 360f, 580f, 360, 600, 106, 32, 6))
-        assertNull(VideoButtonGeometry.outside(0f, -200f, 360f, -10f, 360, 600, 106, 32, 6))
+    @Test fun buttonInsideVideoReservesSeekbarAndAvoidsChrome() {
+        assertEquals(304 to 204, VideoButtonGeometry.inside(0f, 80f, 360f, 300f, 360, 70, 600, 48, 48, 8, 48))
+        assertNull(VideoButtonGeometry.inside(0f, -200f, 360f, -10f, 360, 70, 600, 48, 48, 8, 48))
+        assertNull(VideoButtonGeometry.inside(0f, 80f, 80f, 150f, 360, 70, 600, 48, 48, 8, 48))
+        assertEquals(304 to 536, VideoButtonGeometry.inside(0f, 80f, 360f, 800f, 360, 70, 592, 48, 48, 8, 48))
     }
 
     @Test fun firstPartyCompatibilityDoesNotExemptThirdPartyAds() {

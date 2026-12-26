@@ -81,7 +81,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toolbarWrap: FrameLayout
     private lateinit var urlField: EditText
     private lateinit var progress: ProgressBar
-    private lateinit var floatingBtn: Button
+    private lateinit var floatingBtn: PlayerGlassButton
+    private var nativePlayerWebView: WebView? = null
+    private var nativePlayerOpening = false
     private lateinit var pinBtn: ImageButton
     private lateinit var reloadBtn: ImageButton
     private lateinit var addressPill: LinearLayout
@@ -133,6 +135,7 @@ class MainActivity : AppCompatActivity() {
     private var theaterReady = false
     private var theaterStartedAt = 0L
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        resumeBrowserAfterNative()
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
             android.util.Log.d("KinoX", "Native fallback received")
@@ -140,7 +143,7 @@ class MainActivity : AppCompatActivity() {
             enterTheater(at)
         } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
             result.data?.getStringExtra("nextUrl")?.let { openNextEpisode(it) }
-        }
+        } else if (::webView.isInitialized && !theater) cleanupAfterPlayerExit()
     }
     @Volatile private var streamPriority = Int.MAX_VALUE
     private var videoTime = 0.0; private var videoDuration = 0.0
@@ -236,6 +239,7 @@ class MainActivity : AppCompatActivity() {
             runCatching { applyGlassTransparency() }
             runCatching { glassBackdrops.forEach { it.transparency = effectiveGlassTransparency() / 100f } }
             runCatching { BypassManager.apply() }
+            if (::theaterOverlay.isInitialized) theaterOverlay.updateIntroSkip()
             runCatching { updateShield() }
         }
     }
@@ -312,12 +316,8 @@ class MainActivity : AppCompatActivity() {
             statusInset = bars.top; navInset = bars.bottom; cutoutInset = maxOf(bars.left, bars.right)
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             layoutBars()
-            if (Prefs.addressBottom && ime > 0) {
-                (addressBar.layoutParams as FrameLayout.LayoutParams).bottomMargin = ime + dp(8)
-                toolbarWrap.visibility = View.INVISIBLE
-            } else {
-                if (!theater && customView == null) toolbarWrap.visibility = View.VISIBLE
-            }
+            if (!theater && customView == null) toolbarWrap.visibility =
+                if (ime > 0 || toolbarHidden) View.INVISIBLE else View.VISIBLE
             addressBar.requestLayout(); toolbarWrap.requestLayout(); insets
         }
         ViewCompat.requestApplyInsets(root)
@@ -492,10 +492,10 @@ class MainActivity : AppCompatActivity() {
         val videoActive = videoRectPlaying || (videoDuration > 0 && (detectedVideos.isNotEmpty() || blobOnlySource))
         // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
-        val enabled = glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
+        val enabled = !nativePlayerOpening && nativePlayerWebView == null && glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
         if (blurEnabledState == enabled) return
         blurEnabledState = enabled
-        listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
+        listOfNotNull(toolbarBlur).forEach { blur ->
             blur.setBlurEnabled(enabled)
             val isToolbar = blur === toolbarBlur
             blur.setBackgroundColor(when {
@@ -532,7 +532,7 @@ class MainActivity : AppCompatActivity() {
         }
         // v1.3.3 (Phúc chốt): Island nhỏ cố định giữa trên khi vào web,
         // KHÔNG tự bung khi cuộn/về đầu trang; chỉ chạm Island mới bung nhập.
-        if (!barsHidden && !urlField.hasFocus()) setBarsHidden(true)
+        // URL is fixed; only the bottom toolbar responds to scrolling.
         // Thanh đáy hysteresis riêng: cuộn xuống sâu ẩn, cuộn lên hiện lại.
         toolbarScrollAccum += dy
         if (toolbarScrollAccum > dp(64) && (scrollY < 0 || scrollY > 120)) { toolbarScrollAccum = 0; setToolbarHidden(true) }
@@ -544,41 +544,10 @@ class MainActivity : AppCompatActivity() {
     // cuộn lên đầu trang tự bung lại. Chỉ animate scale/alpha 220ms, không layout
     // lại liên tục nên không giật/nóng.
     private fun setBarsHidden(hidden: Boolean) {
-        if (barsHidden == hidden) return
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastIslandToggleAt < 300) return // debounce chống nhấp nháy thu/bung
-        lastIslandToggleAt = now
-        barsHidden = hidden
-        glassBackdrops.forEach { it.scrollingFreeze = true } // kính tĩnh khi chuyển trạng thái
-        handler.postDelayed({ if (!isScrolling) { glassBackdrops.forEach { it.scrollingFreeze = false }; refreshBlurState() } }, 300)
-        if (hidden) {
-            if (::urlField.isInitialized && islandSavedUrl == null) {
-                islandSavedUrl = urlField.text?.toString().orEmpty()
-                urlField.isFocusable = false; urlField.isFocusableInTouchMode = false
-            }
-            pinBtn.visibility = View.GONE; reloadBtn.visibility = View.GONE
-        } else {
-            islandSavedUrl?.let { saved ->
-                urlField.setText(saved); islandSavedUrl = null
-            }
-            if (::urlField.isInitialized) {
-                urlField.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                urlField.isFocusable = true; urlField.isFocusableInTouchMode = true
-            }
-            syncAddressChrome()
-        }
-        // v1.3.4: animate chiều rộng thật (không scaleX ép nát chữ).
-        // Island thu = 152dp đủ đọc domain ngắn rõ, bo tròn pill giữ nguyên.
-        addressBar.scaleX = 1f; addressBar.scaleY = 1f
-        addressBar.translationY = 0f; addressBar.alpha = 1f
-        if (hidden && islandSavedUrl != null) {
-            urlField.setText(shortDomain(islandSavedUrl.orEmpty()))
-            urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
-        }
-        (addressBar.layoutParams as FrameLayout.LayoutParams).width =
-            if (hidden) dp(152) else FrameLayout.LayoutParams.MATCH_PARENT
-        addressBar.requestLayout()
-        if (!hidden) setToolbarHidden(false) // bung nhập địa chỉ thì thanh đáy hiện lại
+        // QA8: never collapse the URL on a normal page.
+        barsHidden = false
+        if (::addressBar.isInitialized && !theater && customView == null && home.visibility != View.VISIBLE)
+            showFixedAddress()
     }
     // v1.3.3: thanh đáy tự ẩn cuộn xuống / hiện cuộn lên, tách khỏi Island.
     private fun setToolbarHidden(hidden: Boolean) {
@@ -590,21 +559,17 @@ class MainActivity : AppCompatActivity() {
             toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(200).start() }
     }
     // Vào web: Island nhỏ cố định ngay giữa trên, không chờ cuộn.
-    private fun collapseIslandFixed() {
-        barsHidden = true; lastIslandToggleAt = 0
-        if (::urlField.isInitialized) {
-            val cur = islandSavedUrl ?: urlField.text?.toString().orEmpty()
-            if (cur.isNotBlank()) islandSavedUrl = cur
-            urlField.isFocusable = false; urlField.isFocusableInTouchMode = false
-            urlField.setText(shortDomain(cur)); urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER
-        }
-        if (::pinBtn.isInitialized) pinBtn.visibility = View.GONE
-        if (::reloadBtn.isInitialized) reloadBtn.visibility = View.GONE
-        addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f
+    private fun collapseIslandFixed() = showFixedAddress()
+    private fun showFixedAddress() {
+        barsHidden = false; islandSavedUrl = null
+        addressBar.animate().cancel()
         addressBar.scaleX = 1f; addressBar.scaleY = 1f
-        (addressBar.layoutParams as FrameLayout.LayoutParams).width = dp(152) // v1.3.4 Island 152dp đọc rõ domain
-        addressBar.requestLayout()
-        addressBar.visibility = View.VISIBLE
+        addressBar.alpha = 1f; addressBar.translationY = 0f
+        urlField.isFocusable = true; urlField.isFocusableInTouchMode = true
+        urlField.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+        (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT
+        addressBar.visibility = if (theater || customView != null) View.GONE else View.VISIBLE
+        layoutBars()
     }
     private fun shortDomain(raw: String): String {
         val host = runCatching { android.net.Uri.parse(
@@ -721,8 +686,8 @@ class MainActivity : AppCompatActivity() {
         // chạm ô Home để nhập (urlField focus) hoặc đã vào web (hideHome).
         if (::addressBar.isInitialized && onHome && !(::urlField.isInitialized && urlField.hasFocus()))
             addressBar.visibility = View.GONE
-        if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome || barsHidden) View.GONE else View.VISIBLE
-        if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome || barsHidden) View.GONE else View.VISIBLE
+        if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
+        if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         updateShield(); updateTabButton()
     }
     private fun newTab(incognito: Boolean, url: String? = null) {
@@ -837,10 +802,10 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE; contentDescription = "Ẩn danh"
         }
         pill.addView(incognitoIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(6) })
-        pill.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm" }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) })
+        pill.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Color.LTGRAY); contentDescription = "Tìm kiếm" }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) })
         urlField = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
-            setTextColor(Theme.text(this@MainActivity)); background = null; textSize = 15f
+            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY); background = null; textSize = 15f
             setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
@@ -864,16 +829,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
         pill.addView(urlField, LinearLayout.LayoutParams(0, dp(44), 1f))
-        pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
+        pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Color.LTGRAY); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
         pill.addView(pinBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
-        reloadBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_reload); setColorFilter(Theme.sub(this@MainActivity)); background = null; visibility = View.GONE; contentDescription = "Tải lại"; setPadding(dp(8), dp(8), dp(8), dp(8))
-            setOnClickListener { if (urlField.hasFocus()) urlField.setText("") else webView.reload() } }
+        reloadBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_reload); setColorFilter(Color.LTGRAY); background = null; visibility = View.GONE; contentDescription = "Tải lại"; setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener { urlField.clearFocus(); webView.reload() } }
         pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
         val pillWrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        addressBlur = realBlur(22); pillWrap.addView(addressBlur, FrameLayout.LayoutParams(-1, -1))
-        pillWrap.addView(RimOverlayView(22), FrameLayout.LayoutParams(-1, -1))
+        pillWrap.background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.rgb(31, 32, 37), Color.rgb(15, 16, 20), Color.rgb(28, 28, 33))).apply {
+            cornerRadius = dp(24).toFloat(); setStroke(dp(1), Color.rgb(161, 163, 172))
+        }
+        pillWrap.clipToOutline = true
         pillWrap.addView(pill, FrameLayout.LayoutParams(-1, -1))
-        addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(44)))
+        addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(48)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; visibility = View.GONE }
         addressBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
@@ -1118,7 +1086,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun buttonAllowed(): Boolean =
         ::floatingBtn.isInitialized && ::webView.isInitialized && ::home.isInitialized &&
-            home.visibility != View.VISIBLE && !theater && customView == null && !isYouTubeNonWatchPage()
+            home.visibility != View.VISIBLE && !theater && !nativePlayerOpening && nativePlayerWebView == null && customView == null && !isYouTubeNonWatchPage()
 
     private fun showFloatingBtn() {
         if (!buttonAllowed()) return
@@ -1153,23 +1121,17 @@ class MainActivity : AppCompatActivity() {
             floatingBtn.visibility = View.GONE; return
         }
         val compact = phase == VideoButtonCycle.Phase.ICON
-        val width = dp(if (compact) 36 else 112)
-        val height = dp(32)
+        val width = dp(48)
+        val height = dp(48)
+        floatingBtn.compact = compact
         var bottom = root.height - navInset
         if (::toolbarWrap.isInitialized && toolbarWrap.visibility == View.VISIBLE && !toolbarHidden)
             bottom = minOf(bottom, toolbarWrap.top)
-        if (Prefs.addressBottom && addressBar.visibility == View.VISIBLE)
-            bottom = minOf(bottom, addressBar.top)
-        val pos = VideoButtonGeometry.outside(bounds[0], bounds[1], bounds[2], bounds[3],
-            root.width, bottom, width, height, dp(6))
+        val top = if (addressBar.visibility == View.VISIBLE) addressBar.bottom else statusInset
+        val pos = VideoButtonGeometry.inside(bounds[0], bounds[1], bounds[2], bounds[3],
+            root.width, top, bottom, width, height, dp(8), dp(48))
         if (pos == null) floatingBtn.visibility = View.GONE
         else {
-            val title = if (compact) "" else "Trình phát"
-            if (floatingBtn.text.toString() != title) {
-                floatingBtn.text = title
-                floatingBtn.setPadding(dp(if (compact) 6 else 9), 0, dp(if (compact) 6 else 9), 0)
-                floatingBtn.compoundDrawablePadding = if (compact) 0 else dp(5)
-            }
             val lp = floatingBtn.layoutParams as FrameLayout.LayoutParams
             if (lp.width != width || lp.height != height || lp.leftMargin != pos.first || lp.topMargin != pos.second) {
                 lp.width = width; lp.height = height; lp.leftMargin = pos.first; lp.topMargin = pos.second
@@ -1222,21 +1184,14 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchTouchEvent(ev)
     }
     private fun buildFloating() {
-        floatingBtn = Button(this).apply {
-            text = "Trình phát"; setTextColor(Color.WHITE); textSize = 12f; alpha = 0.92f
-            isAllCaps = false; isSingleLine = true; includeFontPadding = false
-            minWidth = 0; minimumWidth = 0
-            setPadding(dp(9), 0, dp(9), 0)
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_play, 0, 0, 0)
-            compoundDrawablePadding = dp(5)
-            background = GradientDrawable().apply { cornerRadius = dp(16).toFloat()
-                setColor(Color.argb(88, 13, 17, 26)); setStroke(1, Color.argb(110, 255, 255, 255)) }
-            visibility = View.GONE; setOnClickListener { openPlayer() }
+        floatingBtn = PlayerGlassButton(this).apply {
+            visibility = View.GONE
+            contentDescription = "Mở Trình phát KinoX"
+            setOnClickListener { openPlayer() }
             setOnLongClickListener { showVideoPicker(); true }
         }
-        root.addView(floatingBtn, FrameLayout.LayoutParams(-2, dp(32), Gravity.TOP or Gravity.START))
-        floatingBtn.elevation = dp(4).toFloat(); floatingBtn.maxWidth = dp(180)
-        floatingBtn.contentDescription = "Mở Trình phát KinoX"
+        root.addView(floatingBtn, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.LEFT))
+        floatingBtn.elevation = dp(5).toFloat()
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
@@ -1303,13 +1258,13 @@ class MainActivity : AppCompatActivity() {
         // v1.2.9: xoay ngang/fullscreen ẩn bars hết đè video; dọc khôi phục + relayout hết lệch khung.
         val landscape = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         if (::addressBar.isInitialized) addressBar.visibility =
-            if ((theater || customView != null || (landscape && videoDuration > 0)) ||
+            if ((theater || customView != null) ||
                 (::home.isInitialized && home.visibility == View.VISIBLE &&
                     !(::urlField.isInitialized && urlField.hasFocus()))) View.GONE else View.VISIBLE
         if (::toolbarWrap.isInitialized) toolbarWrap.visibility =
-            if (theater || customView != null || (landscape && videoDuration > 0)) View.GONE
+            if (theater || customView != null) View.GONE
             else if (toolbarHidden) View.INVISIBLE else View.VISIBLE
-        if (!landscape && !theater && customView == null && ::home.isInitialized && home.visibility != View.VISIBLE) collapseIslandFixed()
+        if (!theater && customView == null && ::home.isInitialized && home.visibility != View.VISIBLE) showFixedAddress()
         if (!landscape && ::toolbarWrap.isInitialized && !toolbarHidden) { toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f }
         if (!theater && customView == null) runCatching { layoutBars() }
         if (::theaterOverlay.isInitialized) { theaterOverlay.requestLayout(); theaterOverlay.invalidate() }
@@ -1377,40 +1332,27 @@ class MainActivity : AppCompatActivity() {
         suggestBox.visibility = View.VISIBLE
     }
     private fun layoutBars() {
-        val bottom = Prefs.addressBottom
-        // Edge-to-edge: cộng inset thật của status/nav bar, pill không bị cắt nửa.
+        val fullscreen = theater || customView != null
         val topSafe = if (statusInset > 0) statusInset else dp(24)
         val navSafe = if (navInset > 0) navInset else dp(24)
+        val topPad = topSafe + dp(56)
+        val botPad = navSafe + dp(70)
         (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
-            gravity = if (bottom) Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL else Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = if (bottom) 0 else topSafe + dp(6)
-            bottomMargin = if (bottom) navSafe + dp(8) + dp(54) + dp(8) else 0 }
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = topSafe + dp(4); bottomMargin = 0
+            leftMargin = maxOf(dp(12), cutoutInset); rightMargin = leftMargin
+        }
         addressBar.requestLayout()
-        if (::toolbarWrap.isInitialized) {
-            (toolbarWrap.layoutParams as FrameLayout.LayoutParams).bottomMargin = navSafe + dp(8)
-            toolbarWrap.requestLayout()
-        }
-        val topPad = if (bottom) topSafe + dp(6) else topSafe + dp(56)
-        val botPad = if (bottom) navSafe + dp(124) else navSafe + dp(70)
-        if (::webContainer.isInitialized) {
-            webContainer.setPadding(0, 0, 0, 0)
-            webContainer.translationX = 0f; webContainer.scaleX = 1f; webContainer.scaleY = 1f
-            (webContainer.layoutParams as? FrameLayout.LayoutParams)?.apply {
-                width = -1; height = -1; leftMargin = 0; rightMargin = 0
-                gravity = Gravity.FILL
-            }
-        }
-        TabManager.tabs.forEach {
-            it.webView.setPadding(0, topPad, 0, 0)
-            it.webView.translationX = 0f; it.webView.scaleX = 1f; it.webView.scaleY = 1f
-            (it.webView.layoutParams as? FrameLayout.LayoutParams)?.apply {
-                width = -1; height = -1; leftMargin = 0; rightMargin = 0
-                gravity = Gravity.FILL
-            }
-        }
+        (toolbarWrap.layoutParams as FrameLayout.LayoutParams).bottomMargin = navSafe + dp(8)
+        toolbarWrap.requestLayout()
+        // Separate the browser viewport from the address chrome; no overlay/padding trick.
+        val margin = if (fullscreen) 0 else topPad
+        val lp = webContainer.layoutParams as FrameLayout.LayoutParams
+        if (lp.topMargin != margin) { lp.topMargin = margin; webContainer.layoutParams = lp }
+        webContainer.setPadding(0, 0, 0, 0)
+        TabManager.tabs.forEach { if (it.webView.paddingTop != 0) it.webView.setPadding(0, 0, 0, 0) }
         home.setPadding(0, topPad, 0, botPad)
-        if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE)
-            renderVideoButton()
+        if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE) renderVideoButton()
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1673,7 +1615,7 @@ class MainActivity : AppCompatActivity() {
     private fun togglePin() {
         val url = webView.url ?: return
         val pinned = SpeedDialManager.toggle(webView.title ?: "", url)
-        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Theme.sub(this)); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
+        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Color.LTGRAY); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
     }
 
     // ---------- Navigation ----------
@@ -1711,7 +1653,7 @@ class MainActivity : AppCompatActivity() {
         val saved = WatchHistoryManager.item(page)
         val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
-        if (theater) return
+        if (theater || nativePlayerOpening || nativePlayerWebView != null) return
         val streamUrl = (selected?.url ?: detectedVideoUrl)?.takeIf { mediaCandidate(it) }
         if (streamUrl == null && blobOnlySource &&
             !page.contains("youtube.com") && !page.contains("facebook.com")) {
@@ -1736,17 +1678,68 @@ class MainActivity : AppCompatActivity() {
             headers.keys.filter { it.equals("Cookie", true) || it.equals("Range", true) }.forEach { headers.remove(it) }
             val cookie = runCatching { CookieManager.getInstance().getCookie(streamUrl!!) }.getOrNull()
             if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
-            // Chỉ pause web, không sửa CSS/DOM thẻ video.
-            webView.evaluateJavascript(
-                "document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}});", null)
-            playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
-                putExtra("stream", streamUrl); putExtra("pageUrl", page)
-                putExtra("incognito", isIncognitoActive())
-                putExtra("title", webView.title ?: "")
-                putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
-                putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
-                putExtra("startAt", startAt); putExtra("sessionId", session) })
+            nativePlayerOpening = true
+            nativePlayerWebView = webView
+            refreshBlurState()
+            floatingBtn.visibility = View.GONE
+            val browser = webView
+            val launchPlayer = Runnable {
+                if (!nativePlayerOpening || nativePlayerWebView !== browser || isFinishing || isDestroyed) return@Runnable
+                nativePlayerOpening = false
+                browser.onPause()
+                try {
+                    playerLauncher.launch(Intent(this, PlayerActivity::class.java).apply {
+                        putExtra("stream", streamUrl); putExtra("pageUrl", page)
+                        putExtra("incognito", isIncognitoActive())
+                        putExtra("title", browser.title ?: "")
+                        putExtra("EXTRA_HEADERS_JSON", Gson().toJson(headers))
+                        putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
+                        putExtra("startAt", startAt); putExtra("sessionId", session)
+                    })
+                } catch (_: Exception) {
+                    resumeBrowserAfterNative()
+                    toast("Không thể mở trình phát. Vui lòng thử lại.")
+                }
+            }
+            // Pause same-origin media and guard against page scripts immediately restarting it.
+            val frameHost = selected?.frameHost ?: detectedVideos.firstOrNull { it.url == streamUrl }?.frameHost.orEmpty()
+            browser.evaluateJavascript(suspendBrowserMediaJs(frameHost = frameHost), null)
+            handler.postDelayed(launchPlayer, 120)
         }
+    }
+    private fun suspendBrowserMediaJs(frameHost: String = "", frameUrl: String = ""): String = """
+        (function(){
+          if(window.__kinoxSuspendMedia)return;
+          var stops=[], host=${Gson().toJson(frameHost)}, exact=${Gson().toJson(frameUrl)};
+          function stop(doc,depth){
+            if(depth>4)return;
+            try{doc.querySelectorAll('video,audio').forEach(function(v){
+              v.pause();var cb=function(){try{v.pause();}catch(e){}};
+              v.addEventListener('play',cb,true);stops.push(function(){v.removeEventListener('play',cb,true);});
+            });
+            doc.querySelectorAll('iframe').forEach(function(f){
+              try{
+                if(f.contentDocument){stop(f.contentDocument,depth+1);return;}
+                var u=new URL(f.src,doc.baseURI), r=f.getBoundingClientRect();
+                if(exact?u.href===exact:(host&&u.hostname===host&&r.width>=120&&r.height>=68)){
+                  var old=f.getAttribute('src');f.setAttribute('src','about:blank');
+                  stops.push(function(){if(f.isConnected&&f.getAttribute('src')==='about:blank'){
+                    if(old===null)f.removeAttribute('src');else f.setAttribute('src',old);}});
+                }
+              }catch(e){}
+            });
+            }catch(e){}
+          }
+          stop(document,0);
+          window.__kinoxSuspendMedia=function(){stops.forEach(function(f){f();});window.__kinoxSuspendMedia=null;};
+        })();
+    """.trimIndent()
+    private fun resumeBrowserAfterNative() {
+        nativePlayerOpening = false
+        val browser = nativePlayerWebView ?: return
+        nativePlayerWebView = null
+        runCatching { browser.onResume(); browser.evaluateJavascript("if(window.__kinoxSuspendMedia)window.__kinoxSuspendMedia();",null) }
+        blurEnabledState = null; refreshBlurState()
     }
     private fun enterTheater(startAt: Double) {
         if (theater) return
@@ -1758,6 +1751,7 @@ class MainActivity : AppCompatActivity() {
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addressBar.visibility = View.GONE; toolbarWrap.visibility = View.GONE
         floatingBtn.visibility = View.GONE; suggestBox.visibility = View.GONE
+        layoutBars()
         webView.setPadding(0, 0, 0, 0)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         theaterContainer.setBackgroundColor(Color.BLACK)
@@ -1765,6 +1759,7 @@ class MainActivity : AppCompatActivity() {
         theaterContainer.visibility = View.VISIBLE
         enterFullscreen()
         theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
+        theaterOverlay.updateIntroSkip()
         theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
         theaterOverlay.update(videoTime, videoDuration, true)
         theaterOverlay.visibility = View.GONE
@@ -1780,9 +1775,9 @@ class MainActivity : AppCompatActivity() {
           var v = window.__kinoxBestVideo || window.__kinoxLastPlayedVideo || document.querySelector('video');
           if (v && (v.currentSrc || v.src) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100)) return JSON.stringify({type: 'direct'});
           var iframes = Array.from(document.querySelectorAll('iframe'));
-          var best = iframes.filter(f => f.src && f.src.startsWith('http') && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
+          var best = iframes.filter(f => f.src && f.src.startsWith('http') && f.clientWidth>=120 && f.clientHeight>=68 && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
                             .sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
-          if (best) {try{if(best.contentDocument)return JSON.stringify({type:'direct'});}catch(e){} return JSON.stringify({type: 'iframe', src: best.src});}
+          if (best) {try{if(new URL(best.src,location.href).origin===location.origin && best.contentDocument)return JSON.stringify({type:'direct'});}catch(e){} return JSON.stringify({type: 'iframe', src: best.src});}
           return JSON.stringify({type: 'none'});
         })();"""
         webView.evaluateJavascript(probe) { raw ->
@@ -1805,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun startTheaterWebView(iframeSrc: String, startAt: Double) {
         destroyTheaterWebView()
+        runCatching { webView.evaluateJavascript(suspendBrowserMediaJs(frameUrl = iframeSrc), null) }
         runCatching { webView.onPause() }
         val tw = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -1874,7 +1870,7 @@ class MainActivity : AppCompatActivity() {
           if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
           if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();
           window.__kinoxTheaterToken=$theaterAttempt;
-          var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0;
+          var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0, frameReady=false, lastTime=-1, frameAsked=false;
           var restore=[], cssDocs=[];
           function remember(el){
             if(!el||restore.some(function(r){return r.el===el;}))return;
@@ -1900,7 +1896,7 @@ class MainActivity : AppCompatActivity() {
           }
           function report(){
             if(!v)return;
-            try{KinoXTheaterBridge.state(token,v.currentTime||0,Number.isFinite(v.duration)?v.duration:0,!!v.paused,armed&&v.readyState>=2&&v.videoWidth>0);}catch(e){}
+            try{KinoXTheaterBridge.state(token,v.currentTime||0,Number.isFinite(v.duration)?v.duration:0,!!v.paused,armed&&frameReady&&v.readyState>=2&&v.videoWidth>0);}catch(e){}
           }
           function play(){
             if(!v||!wantPlay||!v.paused||Date.now()-lastTry<1000)return;
@@ -1914,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
                 return score(b)-score(a);
               });
               if(!list.length)return;
-              v=list[0].v;window.__kinoxVideo=v;window.__kinoxFrameChain=list[0].frames;sought=false;armed=false;
+              v=list[0].v;window.__kinoxVideo=v;window.__kinoxFrameChain=list[0].frames;sought=false;armed=false;frameReady=false;frameAsked=false;lastTime=-1;
             }
             if(!sought&&v.readyState>=1&&Number.isFinite(v.duration)){
               sought=true;if($startAt>0&&$startAt<v.duration-1&&Math.abs(v.currentTime-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
@@ -1925,7 +1921,13 @@ class MainActivity : AppCompatActivity() {
               var d=v.ownerDocument,st=d.createElement('style');st.id='kinox-theater-style';
               st.textContent='.ytp-chrome-top,.ytp-chrome-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.vjs-big-play-button,.jw-display,.plyr__controls,.plyr__control--overlaid,.art-controls,.dplayer-controller,video::-webkit-media-controls{display:none!important;pointer-events:none!important}';
               (d.head||d.documentElement).appendChild(st);cssDocs.push(st);
-              v.style.setProperty('object-fit','contain','important');armed=true;
+              v.style.setProperty('object-fit','contain','important');armed=true;lastTime=v.currentTime;
+               if(v.requestVideoFrameCallback&&!frameAsked){frameAsked=true;var target=v;
+                 target.requestVideoFrameCallback(function(){if(v===target&&window.__kinoxTheaterToken===token){frameReady=true;report();}});}
+             }
+             if(armed&&!frameAsked&&!v.paused&&!v.seeking&&v.readyState>=2&&lastTime>=0&&v.currentTime>lastTime+0.04){
+               frameReady=true;
+
             }
             report();
           }
@@ -2007,7 +2009,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         // Quay lại từ PlayerActivity: dọn PiP/miniplayer + nút/bars như thoát Theater.
-        if (!theater && customView == null && ::webView.isInitialized) cleanupAfterPlayerExit()
+        if (!theater && customView == null && ::webView.isInitialized && nativePlayerWebView == null && !nativePlayerOpening) cleanupAfterPlayerExit()
         restoreVideoImmersive()
     }
     private fun failTheater() {
@@ -2027,7 +2029,7 @@ class MainActivity : AppCompatActivity() {
         destroyTheaterWebView()
         theaterContainer.visibility = View.GONE
         if (customView != null) chrome.onHideCustomView()
-        if (hadTheaterWebView) runCatching { webView.onResume() }
+        if (hadTheaterWebView) runCatching { webView.onResume(); webView.evaluateJavascript("if(window.__kinoxSuspendMedia)window.__kinoxSuspendMedia();",null) }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         exitFullscreen()
         cleanupAfterPlayerExit()
@@ -2035,7 +2037,7 @@ class MainActivity : AppCompatActivity() {
             (detectedVideoUrl != null || videoDuration > 0))
             showFloatingBtn() // qua gate feed YouTube
         applyForceDarkAll()
-        if (!theaterPlaying) PlaybackControl.stop(this)
+        theaterPlaying = false; PlaybackControl.stop(this)
     }
     private fun registerTheaterPlayback() {
         PlaybackControl.handler = object : PlaybackControl.Handler {
@@ -2664,7 +2666,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 if (!isIncognitoActive()) {
                     Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
                 }
-                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Theme.sub(this@MainActivity))
+                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Color.LTGRAY)
                 scanNextEpisode()
                 scheduleAntiAdblockHint(url)
             }
@@ -2791,13 +2793,13 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
             return
         }
-        toast("DPI không qua, đang săn Proxy Free...")
+        toast("Đang thử kết nối lại…")
         scope.launch {
             val found = FreeProxyHunter.findFastest()
             if (found != null) {
                 BypassManager.autoHost = found.first; BypassManager.autoPort = found.second
                 BypassManager.mode = BypassMode.AUTO_PROXY; BypassManager.apply(); updateShield(); webView.reload()
-            } else toast("Không tìm thấy Proxy Free")
+            } else toast("Không thể kết nối. Vui lòng thử lại.")
         }
     }
     private val chrome = object : WebChromeClient() {
@@ -3066,7 +3068,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         col.addView(settingsHeader)
 
         val licState = licenseManager.tickRemaining()
-        val isVipSettings = licState.isVip && licenseManager.isVipActiveNow()
+        val isVipSettings = licState.isVip
         val vipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -3089,8 +3091,6 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             segmentRow("Chế độ hiển thị", listOf("Tối", "Sáng", "Hệ thống"),
                 listOf("dark", "light", "system").indexOf(Prefs.theme).coerceAtLeast(0)) {
                 Prefs.theme = listOf("dark", "light", "system")[it]; applyTheme(); dialog.dismiss(); showSettings() },
-            segmentRow("Thanh địa chỉ", listOf("Mép trên", "Mép dưới"), if (Prefs.addressBottom) 1 else 0) {
-                Prefs.addressBottom = it == 1; layoutBars() },
             switchRow("Ép nền tối cho web", Prefs.forceDarkWeb) { setForceDark(it) },
             switchRow("Chế độ Máy tính", Prefs.desktopSite) { setDesktopSite(it) },
             glassSettingsRow()))
@@ -3254,8 +3254,14 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             // The manager owns the process-wide local expiry ticker.
             vipStateCollectorJob?.cancel()
             vipStateCollectorJob = lifecycleScope.launch {
-                licenseManager.state.collect {
+                var previousMask = -1
+                licenseManager.state.collect { state ->
                     updateHomeVipBadge()
+                    val mask = if (state.isVip) state.effectiveMask else 0
+                    if (previousMask != mask) {
+                        previousMask = mask
+                        applyEffectiveVipState()
+                    }
                 }
             }
             // Tự động khôi phục VIP ngay khi có mạng trở lại

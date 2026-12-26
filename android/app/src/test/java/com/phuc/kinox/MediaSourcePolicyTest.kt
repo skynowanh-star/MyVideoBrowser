@@ -8,6 +8,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaSourcePolicyTest {
+    @Test fun credentialsStayOnExactMediaOrigin() {
+        val headers = mapOf("Cookie" to "session=test", "Authorization" to "Bearer test", "X-Token" to "test", "User-Agent" to "KinoX")
+        assertEquals(headers, scopedMediaHeaders("https://cdn.example/a", "https://cdn.example:443/b", headers))
+        val safe = mapOf("User-Agent" to "KinoX")
+        assertEquals(safe, scopedMediaHeaders("https://cdn.example/a", "https://other.example/b", headers))
+        assertEquals(safe, scopedMediaHeaders("https://cdn.example/a", "https://cdn.example:8443/b", headers))
+        assertEquals(safe, scopedMediaHeaders("https://cdn.example/a", "http://cdn.example/b", headers))
+    }
+
     @Test fun onlyRealMediaPathsAreCandidates() {
         assertTrue(mediaCandidate("https://cdn.example/video.M3U8?token=abc"))
         assertTrue(mediaCandidate("https://cdn.example/video.mp4"))

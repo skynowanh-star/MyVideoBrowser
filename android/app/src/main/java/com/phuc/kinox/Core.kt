@@ -365,6 +365,8 @@ object SpeedDialManager {
 
 enum class BypassMode { OFF, DPI, AUTO_PROXY, MANUAL_PROXY }
 object BypassManager {
+    private val proxyExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var authenticatorInstalled = false
     var mode: BypassMode
         get() = try { BypassMode.valueOf(Prefs.sp.getString("bypass_mode", "OFF") ?: "OFF") } catch (e: Exception) { BypassMode.OFF }
         set(v) = Prefs.sp.edit().putString("bypass_mode", v.name).apply()
@@ -410,17 +412,24 @@ object BypassManager {
     }
 
     fun installProxyAuthenticator() {
-        if (effectiveMode() != BypassMode.MANUAL_PROXY || manualUser.isBlank()) return
+        if (effectiveMode() != BypassMode.MANUAL_PROXY || manualUser.isBlank()) { clearProxyAuthenticator(); return }
         Authenticator.setDefault(object : Authenticator() {
             override fun getPasswordAuthentication(): PasswordAuthentication? =
-                if (requestingHost == manualHost) PasswordAuthentication(manualUser, manualPass.toCharArray()) else null
+                if (requestorType == Authenticator.RequestorType.PROXY && requestingHost == manualHost && requestingPort == manualPort && canUseDpiOrProxy()) PasswordAuthentication(manualUser, manualPass.toCharArray()) else null
         })
+        authenticatorInstalled = true
+    }
+    private fun clearProxyAuthenticator() {
+        if (authenticatorInstalled) { Authenticator.setDefault(null); authenticatorInstalled = false }
     }
     fun apply() {
+        val effective = effectiveMode()
+        if (effective != BypassMode.MANUAL_PROXY) clearProxyAuthenticator()
+        if (effective != BypassMode.DPI) LocalDpiProxy.stop()
         LocalDpiProxy.clearDnsCache()
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
-        val exec = Executors.newSingleThreadExecutor()
-        when (effectiveMode()) {
+        val exec = proxyExecutor
+        when (effective) {
             BypassMode.OFF -> { LocalDpiProxy.stop(); ProxyController.getInstance().clearProxyOverride(exec) {} }
             BypassMode.DPI -> { val port = LocalDpiProxy.start(); if (port > 0) setProxy("127.0.0.1", port, exec) }
             BypassMode.AUTO_PROXY -> { LocalDpiProxy.stop(); if (autoHost.isNotBlank() && autoPort > 0) setProxy(autoHost, autoPort, exec) }
@@ -435,7 +444,8 @@ object BypassManager {
 }
 
 object LocalDpiProxy {
-    private var server: ServerSocket? = null
+    private val activeSockets = mutableSetOf<Socket>()
+    @Volatile private var server: ServerSocket? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile var port: Int = 0; private set
     private data class DnsEntry(val ip: String, val expiresAt: Long)
@@ -443,16 +453,30 @@ object LocalDpiProxy {
     private val dnsLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
     private val dnsGeneration = java.util.concurrent.atomic.AtomicLong()
     fun clearDnsCache() { dnsGeneration.incrementAndGet(); dnsCache.clear() }
-    fun start(): Int {
+    @Synchronized fun start(): Int {
         if (!BypassManager.canUseDpiOrProxy()) { stop(); return 0 }
         if (server != null && !server!!.isClosed) return port
         return try {
             val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")); server = s; port = s.localPort
-            scope.launch { while (!s.isClosed) { try { val client = s.accept(); launch { handle(client) } } catch (e: Exception) { break } } }
+            scope.launch {
+                while (!s.isClosed) {
+                    try {
+                        val client = s.accept()
+                        val accepted = synchronized(this@LocalDpiProxy) {
+                            if (server === s && !s.isClosed) { activeSockets.add(client); true } else false
+                        }
+                        if (accepted) launch { handle(client, s) } else client.close()
+                    } catch (_: Exception) { break }
+                }
+            }
             port
         } catch (e: Exception) { 0 }
     }
-    fun stop() { try { server?.close() } catch (e: Exception) {}; server = null; port = 0; clearDnsCache() }
+    @Synchronized fun stop() {
+        runCatching { server?.close() }; server = null; port = 0
+        activeSockets.forEach { runCatching { it.close() } }; activeSockets.clear()
+        clearDnsCache()
+    }
     private suspend fun doh(host: String): String = withContext(Dispatchers.IO) {
         if (host.matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) return@withContext host
         val key = host.lowercase(java.util.Locale.ROOT)
@@ -495,7 +519,7 @@ object LocalDpiProxy {
             ip
         } finally { lock.unlock() }
     }
-    private suspend fun handle(client: Socket) {
+    private suspend fun handle(client: Socket, owner: ServerSocket) {
         var remote: Socket? = null
         try {
             val input = client.getInputStream(); val reader = BufferedReader(InputStreamReader(input))
@@ -505,11 +529,16 @@ object LocalDpiProxy {
             if (parts.size < 2 || parts[0] != "CONNECT") return
             val target = parts[1]; val host = target.substringBeforeLast(":"); val tPort = target.substringAfterLast(":").toIntOrNull() ?: 443
             val ip = doh(host)
-            remote = Socket().apply { tcpNoDelay = true }
+            val connectedSocket = Socket().apply { tcpNoDelay = true }
+            remote = connectedSocket
+            val accepted = synchronized(this@LocalDpiProxy) {
+                if (server === owner && !owner.isClosed) { activeSockets.add(connectedSocket); true } else false
+            }
+            if (!accepted) return
             client.tcpNoDelay = true
-            remote.connect(InetSocketAddress(ip, tPort), 5000)
+            connectedSocket.connect(InetSocketAddress(ip, tPort), 5000)
             client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray()); client.getOutputStream().flush()
-            val r = remote
+            val r = connectedSocket
             val up = scope.async {
                 val buf = ByteArray(16384); var firstPacket = true
                 try { while (true) { val n = input.read(buf); if (n <= 0) break
@@ -529,7 +558,10 @@ object LocalDpiProxy {
             // Let the final response drain after upstream half-close; downstream EOF closes both.
             up.await(); down.await()
         } catch (e: Exception) {
-        } finally { try { client.close() } catch (e: Exception) {}; try { remote?.close() } catch (e: Exception) {} }
+        } finally {
+            runCatching { client.close() }; runCatching { remote?.close() }
+            synchronized(this@LocalDpiProxy) { activeSockets.remove(client); remote?.let { activeSockets.remove(it) } }
+        }
     }
 }
 

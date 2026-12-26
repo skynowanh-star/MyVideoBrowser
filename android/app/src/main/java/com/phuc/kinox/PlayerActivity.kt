@@ -70,7 +70,11 @@ class PlayerActivity : AppCompatActivity() {
     private var sessionId = 0L
     private var retriedHeaders = false
     private var usingProxy = false
-    private var fellBackDirect = false
+    private var attemptedProxy = false
+    private var routeHeaders: Map<String, String> = emptyMap()
+    private var vipJob: Job? = null
+    @Volatile private var proxyOpenAllowed = true
+    private var incognito = false
     private var firstFrame = false
     private var bannerShown = false
     private lateinit var baseHeaders: MutableMap<String, String>
@@ -101,6 +105,7 @@ class PlayerActivity : AppCompatActivity() {
             }
         sessionId = intent.getLongExtra("sessionId", System.currentTimeMillis())
         streamUrl = stream; offline = intent.getBooleanExtra("offline", false)
+        incognito = intent.getBooleanExtra("incognito", false)
         if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         pageUrl = intent.getStringExtra("pageUrl") ?: stream; pageTitle = intent.getStringExtra("title") ?: ""
         val referer = intent.getStringExtra("referer") ?: pageUrl
@@ -136,8 +141,10 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
         baseHeaders = headers
-        BypassManager.installProxyAuthenticator()
-        usingProxy = !offline && BypassManager.canUseDpiOrProxy() && BypassManager.currentProxyForPlayer() != null
+        routeHeaders = headers
+        // First try direct; only one VIP-approved alternate network route.
+        usingProxy = false
+        proxyOpenAllowed = com.phuc.kinox.license.LicenseManager.getInstance(this).hasBypassProxyRelay()
         bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(this)
         prefetchAllowed = !offline && !intent.getBooleanExtra("incognito", false) && mediaManifest(stream) &&
             !(getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).isLowRamDevice
@@ -199,18 +206,18 @@ class PlayerActivity : AppCompatActivity() {
                 android.util.Log.e("KinoX",
                     "ExoPlayer error session=$sessionId code=${error.errorCode} ${error.errorCodeName}")
                 if (isFallbackTriggered || playerReleased) return
-                if (usingProxy && !fellBackDirect && !offline) {
-                    fellBackDirect = true; usingProxy = false
-                    android.util.Log.d("KinoX", "Proxy -> Direct")
-                    retryStream(stream, baseHeaders, false)
-                } else if (!retriedHeaders && !offline &&
-                    listOf(401, 403).any { it == (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode } &&
-                    baseHeaders.keys.any { it.equals("Origin", true) }) {
+                val status = generateSequence<Throwable>(error) { it.cause }.mapNotNull {
+                    when (it) {
+                        is ScopedHttpStatus -> it.status
+                        is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException -> it.responseCode
+                        else -> null
+                    }
+                }.firstOrNull()
+                if (!retriedHeaders && !offline && status in listOf(401, 403) &&
+                    routeHeaders.keys.any { it.equals("Origin", true) }) {
                     retriedHeaders = true
-                    android.util.Log.d("KinoX", "Retry HTTP headers once")
-                    retryStream(stream, baseHeaders.filterKeys { !it.equals("Origin", true) }, usingProxy)
-                } else {
-                    android.util.Log.d("KinoX", "Direct -> Theater")
+                    retryStream(streamUrl, routeHeaders.filterKeys { !it.equals("Origin", true) }, usingProxy)
+                } else if (!tryAlternateRoute()) {
                     triggerTheaterFallback()
                 }
             }
@@ -308,6 +315,22 @@ class PlayerActivity : AppCompatActivity() {
         val canIntroVip = com.phuc.kinox.license.LicenseManager.getInstance(this).hasIntroSkip()
         val effectiveIntro = com.phuc.kinox.license.KinoXVipGate.effectiveIntroSkipSeconds(Prefs.introSkip, canIntroVip)
         overlay.show(pageTitle, effectiveIntro)
+        val manager = com.phuc.kinox.license.LicenseManager.getInstance(this)
+        vipJob = lifecycleScope.launch {
+            var lastMask = -1
+            manager.state.collect { state ->
+                val mask = if (state.isVip) state.effectiveMask else 0
+                if (mask == lastMask) return@collect
+                lastMask = mask
+                proxyOpenAllowed = manager.hasBypassProxyRelay()
+                overlay.updateIntroSkip()
+                if (!proxyOpenAllowed && usingProxy && !playerReleased && !isFallbackTriggered) {
+                    usingProxy = false
+                    attemptedProxy = true
+                    retryStream(streamUrl, routeHeaders, false)
+                }
+            }
+        }
         overlay.setNextEpisodeAvailable(!intent.getStringExtra("nextEpisodeUrl").isNullOrBlank())
         overlay.update(startAt, 0.0, false)
         val loadingSize = (44 * resources.displayMetrics.density).toInt()
@@ -318,9 +341,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun makeHttpFactory(headers: Map<String, String>, useProxy: Boolean): DataSource.Factory {
         val proxy = if (useProxy) BypassManager.currentProxyForPlayer() else null
-        if (proxy != null) return ProxyHttpDataSource.Factory(headers, proxy)
+        if (!offline) return ProxyHttpDataSource.Factory(headers, proxy ?: java.net.Proxy.NO_PROXY, streamUrl) {
+            !useProxy || proxyOpenAllowed
+        }
         val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: ""
-        return DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+        return DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(false)
             .setConnectTimeoutMs(5000).setReadTimeoutMs(8000)
             .apply {
                 if (ua.isNotBlank()) setUserAgent(ua)
@@ -331,39 +356,47 @@ class PlayerActivity : AppCompatActivity() {
     /** DataSource qua HttpURLConnection + java.net.Proxy (media3 1.4.1 DefaultHttpDataSource không có setProxy). */
     private class ProxyHttpDataSource(
         private val defaultHeaders: Map<String, String>,
-        private val proxy: java.net.Proxy
+        private val proxy: java.net.Proxy,
+        private val rootUrl: String,
+        private val allowed: () -> Boolean
     ) : DataSource {
         class Factory(
             private val headers: Map<String, String>,
-            private val proxy: java.net.Proxy
+            private val proxy: java.net.Proxy,
+            private val rootUrl: String,
+            private val allowed: () -> Boolean
         ) : DataSource.Factory {
-            override fun createDataSource(): DataSource = ProxyHttpDataSource(headers, proxy)
+            override fun createDataSource(): DataSource = ProxyHttpDataSource(headers, proxy, rootUrl, allowed)
         }
         private var connection: java.net.HttpURLConnection? = null
         private var input: java.io.InputStream? = null
         private var openedUri: Uri? = null
         private var responseHeaders: Map<String, List<String>> = emptyMap()
         private var remaining: Long = C.LENGTH_UNSET.toLong()
-        private var listener: TransferListener? = null
+        private val listeners = mutableListOf<TransferListener>()
+        private var started = false
         private var spec: DataSpec? = null
 
-        override fun addTransferListener(transferListener: TransferListener) { listener = transferListener }
+        override fun addTransferListener(transferListener: TransferListener) { if (!listeners.contains(transferListener)) listeners.add(transferListener) }
         override fun getUri(): Uri? = openedUri
         override fun getResponseHeaders(): Map<String, List<String>> = responseHeaders
 
         override fun open(dataSpec: DataSpec): Long {
             spec = dataSpec
-            listener?.onTransferInitializing(this, dataSpec, true)
+            if (!allowed()) throw java.io.IOException("Route unavailable")
+            listeners.forEach { it.onTransferInitializing(this, dataSpec, true) }
             var url = java.net.URL(dataSpec.uri.toString())
             var redirects = 0
             while (true) {
+                if (!allowed() || url.protocol !in listOf("http", "https")) throw java.io.IOException("Route unavailable")
                 val conn = url.openConnection(proxy) as java.net.HttpURLConnection
                 connection = conn
                 conn.connectTimeout = 5000; conn.readTimeout = 7000
                 conn.instanceFollowRedirects = false
                 conn.requestMethod = "GET"
-                defaultHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-                dataSpec.httpRequestHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                val safeHeaders = scopedMediaHeaders(rootUrl, url.toString(), defaultHeaders + dataSpec.httpRequestHeaders)
+                safeHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                conn.setRequestProperty("Accept-Encoding", "identity")
                 if (dataSpec.position > 0 || dataSpec.length != C.LENGTH_UNSET.toLong()) {
                     val end = if (dataSpec.length != C.LENGTH_UNSET.toLong())
                         (dataSpec.position + dataSpec.length - 1).toString() else ""
@@ -374,11 +407,13 @@ class PlayerActivity : AppCompatActivity() {
                     val loc = conn.getHeaderField("Location")
                     conn.disconnect(); connection = null
                     if (loc.isNullOrBlank() || ++redirects > 5) throw java.io.IOException("Redirect lỗi HTTP $code")
-                    url = java.net.URL(url, loc); continue
+                    val redirected = java.net.URL(url, loc)
+                    if (url.protocol == "https" && redirected.protocol != "https") throw java.io.IOException("Insecure redirect")
+                    url = redirected; continue
                 }
                 if (code !in 200..299) {
                     conn.disconnect(); connection = null
-                    throw java.io.IOException("HTTP $code khi tải luồng qua proxy")
+                    throw ScopedHttpStatus(code)
                 }
                 connection = conn
                 openedUri = Uri.parse(url.toString())
@@ -401,20 +436,22 @@ class PlayerActivity : AppCompatActivity() {
                         if (available == -1L) dataSpec.length else minOf(available, dataSpec.length)
                     else -> available
                 }
-                listener?.onTransferStart(this, dataSpec, true)
+                started = true
+                listeners.forEach { it.onTransferStart(this, dataSpec, true) }
                 return remaining
             }
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
+            if (!allowed()) throw java.io.IOException("Route unavailable")
             if (remaining == 0L) return C.RESULT_END_OF_INPUT
             val toRead = if (remaining == C.LENGTH_UNSET.toLong()) length
                 else minOf(length.toLong(), remaining).toInt()
             val read = input?.read(buffer, offset, toRead) ?: C.RESULT_END_OF_INPUT
             if (read > 0) {
                 if (remaining != C.LENGTH_UNSET.toLong()) remaining -= read
-                spec?.let { listener?.onBytesTransferred(this, it, true, read) }
+                spec?.let { ds -> listeners.forEach { it.onBytesTransferred(this, ds, true, read) } }
             }
             if (read == C.RESULT_END_OF_INPUT) remaining = 0
             return read
@@ -425,7 +462,8 @@ class PlayerActivity : AppCompatActivity() {
             // Closing a fully consumed body lets HttpURLConnection reuse its keep-alive tunnel.
             if (remaining != 0L) runCatching { connection?.disconnect() }
             connection = null
-            spec?.let { listener?.onTransferEnd(this, it, true) }
+            if (started) spec?.let { ds -> listeners.forEach { it.onTransferEnd(this, ds, true) } }
+            started = false; spec = null
             openedUri = null; remaining = C.LENGTH_UNSET.toLong()
         }
     }
@@ -434,6 +472,7 @@ class PlayerActivity : AppCompatActivity() {
         val upstream = if (offline) http else DataSource.Factory {
             InlineMediaDataSource(http.createDataSource(), stream)
         }
+        if (incognito && !offline) return upstream
         val cached = CacheDataSource.Factory()
             .setCache(DownloadCache.get(this))
             .setUpstreamDataSourceFactory(upstream)
@@ -454,7 +493,7 @@ class PlayerActivity : AppCompatActivity() {
         val rate = player.videoFormat?.bitrate ?: -1
         if (rate <= 0 || bandwidthMeter.bitrateEstimate < rate.toLong() * 2L) return
         val activeProxy = BypassManager.currentProxyForPlayer()
-        if (usingProxy != (activeProxy != null)) return
+        if (usingProxy && (activeProxy == null || !proxyOpenAllowed)) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastPrefetchAt < 3000L) return
         val factory = prefetchFactory ?: return
@@ -497,24 +536,32 @@ class PlayerActivity : AppCompatActivity() {
                 if (firstFrame || playerReleased || isFallbackTriggered || isFinishing) return@launch
             }
             android.util.Log.d("KinoX", "startup timeout ms=${SystemClock.elapsedRealtime() - attemptStartedAt} proxy=$usingProxy")
-            if (!offline && usingProxy && !fellBackDirect) {
-                fellBackDirect = true; usingProxy = false
-                retryStream(streamUrl, baseHeaders, false)
-            } else triggerTheaterFallback()
+            if (!tryAlternateRoute()) triggerTheaterFallback()
         }
+    }
+    private fun tryAlternateRoute(): Boolean {
+        if (offline || usingProxy || attemptedProxy || !proxyOpenAllowed ||
+            BypassManager.currentProxyForPlayer() == null) return false
+        attemptedProxy = true
+        usingProxy = true
+        BypassManager.installProxyAuthenticator()
+        retryStream(streamUrl, routeHeaders, true)
+        return true
     }
     private fun retryStream(stream: String, headers: Map<String, String>, useProxy: Boolean) {
         if (isFallbackTriggered || playerReleased || isFinishing) return
         fallbackJob?.cancel(); prefetchJob?.cancel()
+        routeHeaders = headers
         firstFrame = false; playerReady = false; rebufferStartedAt = 0L; loading.visibility = View.VISIBLE
         val item = MediaItem.Builder().setUri(Uri.parse(stream)).apply {
             if (mediaManifest(stream)) setMimeType(MimeTypes.APPLICATION_M3U8)
             setMediaMetadata(MediaMetadata.Builder().setTitle(pageTitle).build())
         }.build()
         val pos = if (::player.isInitialized) player.currentPosition else (startAtSec * 1000).toLong()
+        val wasPlaying = player.playWhenReady
         player.setMediaSource(DefaultMediaSourceFactory(this)
             .setDataSourceFactory(playbackDataSource(stream, headers, useProxy)).createMediaSource(item))
-        if (pos > 0) player.seekTo(pos); player.playWhenReady = true
+        if (pos > 0) player.seekTo(pos); player.playWhenReady = wasPlaying
         preparePlayback()
 
     }
@@ -639,7 +686,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!isInPictureInPictureMode) rehideBars()
     }
     private fun saveHistory() {
-        if (::player.isInitialized && !playerReleased && player.duration > 0)
+        if (!incognito && ::player.isInitialized && !playerReleased && player.duration > 0)
             WatchHistoryManager.save(pageUrl, pageTitle, player.currentPosition / 1000.0, player.duration / 1000.0)
     }
     private fun rehideBars() { if (!isInPictureInPictureMode && !isFinishing) immersiveVideo(window) }
@@ -659,7 +706,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         handler.removeCallbacks(ticker); sleepRunnable?.let { sleepHandler.removeCallbacks(it) }
         seekDebounceRunnable?.let { handler.removeCallbacks(it) }; pendingSeekMs = null
-        fallbackJob?.cancel(); prefetchJob?.cancel()
+        fallbackJob?.cancel(); prefetchJob?.cancel(); vipJob?.cancel()
         runCatching { mediaSession?.release() }; mediaSession = null
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
         super.onDestroy()

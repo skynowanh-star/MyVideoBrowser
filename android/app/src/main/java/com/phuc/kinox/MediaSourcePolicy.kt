@@ -27,3 +27,20 @@ internal fun mediaPayload(url: String, contentType: String, bytes: ByteArray): B
         bytes[2] == 0xdf.toByte() && bytes[3] == 0xa3.toByte()
     return hls || mp4 || webm
 }
+
+// Read just enough to identify a root media payload; callers replay these bytes.
+// The callback reads from the already-open media response, never opens another request.
+internal fun readMediaPrefix(url: String, contentType: String,
+                             read: (ByteArray, Int, Int) -> Int): ByteArray? {
+    val mime = contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
+    if (mime.contains("html") || mime.contains("mp2t")) return null
+    val bytes = ByteArray(512)
+    var size = 0
+    while (size < bytes.size) {
+        val count = read(bytes, size, bytes.size - size)
+        if (count <= 0) break
+        size += count
+        if (mediaPayload(url, mime, bytes.copyOf(size))) return bytes.copyOf(size)
+    }
+    return null
+}

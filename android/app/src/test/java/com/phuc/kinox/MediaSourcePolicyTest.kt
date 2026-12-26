@@ -1,5 +1,8 @@
 package com.phuc.kinox
 
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -27,5 +30,28 @@ class MediaSourcePolicyTest {
         assertTrue(mediaPayload("https://cdn.example/movie.mp4", "video/mp4",
             byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray()))
         assertFalse(mediaPayload("https://cdn.example/movie.mp4", "video/mp4", ByteArray(12)))
+    }
+
+    @Test fun inlinePeekPreservesPartialReads() {
+        val manifest = "#EXTM3U\n#EXT-X-VERSION:3\n".toByteArray()
+        var offset = 0
+        val prefix = readMediaPrefix("https://cdn.example/stream.m3u8", "application/vnd.apple.mpegurl") { buffer, start, length ->
+            val n = minOf(3, length, manifest.size - offset)
+            if (n <= 0) -1 else {
+                manifest.copyInto(buffer, start, offset, offset + n)
+                offset += n
+                n
+            }
+        }
+        assertTrue(offset < manifest.size)
+        assertArrayEquals(manifest, prefix!! + manifest.copyOfRange(offset, manifest.size))
+    }
+
+    @Test fun inlinePeekRejectsHtmlWithoutReading() {
+        var reads = 0
+        assertNull(readMediaPrefix("https://cdn.example/stream.m3u8", "text/html") { _, _, _ ->
+            reads++; -1
+        })
+        assertEquals(0, reads)
     }
 }

@@ -447,7 +447,8 @@ object LocalDpiProxy {
         try {
             val conn = URL("https://1.1.1.1/dns-query?name=${URLEncoder.encode(host, "UTF-8")}&type=A").openConnection() as HttpURLConnection
             conn.setRequestProperty("Accept", "application/dns-json"); conn.connectTimeout = 3000; conn.readTimeout = 3000
-            val text = conn.inputStream.bufferedReader().readText()
+            val text = try { conn.inputStream.bufferedReader().use { it.readText() } }
+                finally { conn.disconnect() }
             val answers = JSONObject(text).optJSONArray("Answer")
             if (answers != null) for (i in 0 until answers.length()) {
                 val a = answers.getJSONObject(i); if (a.optInt("type") == 1) {
@@ -469,7 +470,9 @@ object LocalDpiProxy {
             if (parts.size < 2 || parts[0] != "CONNECT") return
             val target = parts[1]; val host = target.substringBeforeLast(":"); val tPort = target.substringAfterLast(":").toIntOrNull() ?: 443
             val ip = doh(host)
-            remote = Socket(); remote.connect(InetSocketAddress(ip, tPort), 5000)
+            remote = Socket().apply { tcpNoDelay = true }
+            client.tcpNoDelay = true
+            remote.connect(InetSocketAddress(ip, tPort), 5000)
             client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray()); client.getOutputStream().flush()
             val r = remote
             val up = scope.async {
@@ -480,13 +483,16 @@ object LocalDpiProxy {
                         r.getOutputStream().write(buf, 2, n - 2)
                     } else r.getOutputStream().write(buf, 0, n)
                     r.getOutputStream().flush(); firstPacket = false } } catch (e: Exception) {}
+                finally { runCatching { r.shutdownOutput() } }
             }
             val down = scope.async {
                 val buf = ByteArray(16384)
                 try { while (true) { val n = r.getInputStream().read(buf); if (n <= 0) break
                     client.getOutputStream().write(buf, 0, n); client.getOutputStream().flush() } } catch (e: Exception) {}
+                finally { runCatching { client.close() }; runCatching { r.close() } }
             }
-            up.await(); down.cancel()
+            // Let the final response drain after upstream half-close; downstream EOF closes both.
+            up.await(); down.await()
         } catch (e: Exception) {
         } finally { try { client.close() } catch (e: Exception) {}; try { remote?.close() } catch (e: Exception) {} }
     }

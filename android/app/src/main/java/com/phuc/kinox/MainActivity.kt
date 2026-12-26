@@ -131,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     private var theaterTimeout: Runnable? = null
     private lateinit var theaterLoading: ProgressBar
     private var theaterReady = false
+    private var theaterStartedAt = 0L
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
@@ -488,7 +489,7 @@ class MainActivity : AppCompatActivity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         // videoRectPlaying giữ trạng thái phát kể cả khi pill đã tự ẩn;
         // trước đây pill ẩn -> blur realtime bật lại giữa video, ăn frame.
-        val videoActive = videoRectPlaying || (videoDuration > 0 && detectedVideos.isNotEmpty())
+        val videoActive = videoRectPlaying || (videoDuration > 0 && (detectedVideos.isNotEmpty() || blobOnlySource))
         // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         val enabled = glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
@@ -1749,6 +1750,7 @@ class MainActivity : AppCompatActivity() {
     private fun enterTheater(startAt: Double) {
         if (theater) return
         theater = true; theaterStartAt = startAt; theaterReady = false; val attempt = ++theaterAttempt
+        theaterStartedAt = android.os.SystemClock.elapsedRealtime()
         hideHome()
         blurEnabledState = null; refreshBlurState()
         webView.visibility = View.VISIBLE
@@ -2234,6 +2236,7 @@ class MainActivity : AppCompatActivity() {
                 if (!theaterReady) {
                     if (!ready) return@runOnUiThread
                     theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+                    android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
                     theaterLoading.visibility = View.GONE
                     if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
                     theaterOverlay.visibility = View.VISIBLE; theaterOverlay.bringToFront(); restoreVideoImmersive()
@@ -2323,7 +2326,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           if(!u)return;
           if(String(u).indexOf('blob:')===0){KinoXBridge.blobDetected();return;}
           if(isStream(u)&&!adUrl(u))
-            KinoXBridge.streamDetectedCtx(String(u),score,location.href,location.origin);}catch(e){}}
+            KinoXBridge.streamDetectedCtx(new URL(u,location.href).href,score,location.href,location.origin);}catch(e){}}
         ['loadedmetadata','canplay','playing'].forEach(function(ev){
           document.addEventListener(ev,function(e){var v=e.target;
             if(v&&v.tagName==='VIDEO'){report(srcOf(v),95);scan(true);}},true);});
@@ -2418,6 +2421,13 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           var hp=history.pushState,hr=history.replaceState;
           history.pushState=function(){var r=hp.apply(this,arguments);scanSoon();return r;};
           history.replaceState=function(){var r=hr.apply(this,arguments);scanSoon();return r;};
+        }catch(e){}
+        // Detect new sources as the browser observes them; keep the sparse scan as recovery.
+        if(!COMPAT&&window.PerformanceObserver)try{
+          var mediaObserver=new PerformanceObserver(function(list){
+            list.getEntries().forEach(function(e){if(isStream(e.name))report(e.name,90);});
+          });
+          mediaObserver.observe({entryTypes:['resource']});
         }catch(e){}
         scan(true);setInterval(function(){scan(false);},COMPAT?10000:(window.__kinoxScanMs||8000));})();"""
 

@@ -1,5 +1,6 @@
 package com.phuc.kinox.license
 
+import com.phuc.kinox.BuildConfig
 import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
@@ -356,7 +357,7 @@ class LicenseManager(
         if (!trusted) {
             // Resigned / tampered / unpinned APK: fail-closed, drop VIP cleanly without crashing
             runCatching {
-                android.util.Log.w("KinoXCertGuard", "APK_SIGNATURE_BLOCKED:TAMPERED_RESIGNED")
+                if (BuildConfig.DEBUG) android.util.Log.w("KinoXCertGuard", "APK_SIGNATURE_BLOCKED:TAMPERED_RESIGNED")
             }
             verifier.resetState()
             updateState(
@@ -374,7 +375,7 @@ class LicenseManager(
             return
         }
         runCatching {
-            android.util.Log.i("KinoXCertGuard", "APK_SIGNATURE_VERIFIED:TRUSTED")
+            if (BuildConfig.DEBUG) android.util.Log.i("KinoXCertGuard", "APK_SIGNATURE_VERIFIED:TRUSTED")
         }
         refreshOfflineState()
     }

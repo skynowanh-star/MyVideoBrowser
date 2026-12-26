@@ -1130,7 +1130,9 @@ enum VideoBridgeScript {
         host.style.cssText = 'position:absolute;z-index:2147483646;pointer-events:auto;display:none;';
         const shadow = host.attachShadow({ mode: 'open' });
         const pill = document.createElement('div');
-        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:4px 6px;border-radius:999px;background:rgba(20,20,24,0.88);border:1px solid rgba(255,255,255,0.3);box-shadow:0 4px 14px rgba(0,0,0,0.42);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+        // Mẫu chốt 26/12: pill kính mờ (frosted/liquid glass) bo góc mềm,
+        // khung màn hình tối giản + tam giác play nét mảnh 1.5px, không chữ.
+        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:3px 5px;border-radius:16px;background:linear-gradient(160deg,rgba(255,255,255,0.28),rgba(255,255,255,0.10) 55%,rgba(255,255,255,0.16));-webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);border:1px solid rgba(255,255,255,0.45);box-shadow:0 4px 16px rgba(0,0,0,0.35),inset 0 1px 0 rgba(255,255,255,0.55),inset 0 -1px 0 rgba(255,255,255,0.12);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
         const mkBtn = (html, title, mode) => {
           const b = document.createElement('button');
           b.innerHTML = html; b.title = title;
@@ -1143,9 +1145,9 @@ enum VideoBridgeScript {
         const sep = document.createElement('div');
         sep.style.cssText = 'all:initial;width:1px;height:18px;background:rgba(255,255,255,0.28);';
         pill.append(
-          mkBtn('<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5.8v12.4c0 .8.9 1.3 1.6.9l9.7-6.2c.6-.4.6-1.4 0-1.8L10.6 4.9C9.9 4.5 9 5 9 5.8z"/></svg><span>Trình phát</span>', 'Trình phát', 'launch'),
+          mkBtn('<svg width="42" height="28" viewBox="0 0 48 32" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4" width="38" height="24" rx="7"/><path d="M20.5 10.8v10.4c0 .8.9 1.3 1.6.9l8.2-5.2c.6-.4.6-1.4 0-1.8l-8.2-5.2c-.7-.4-1.6.1-1.6.9z"/></svg>', 'Trình phát', 'launch'),
           sep,
-          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff"/></svg>', 'Ghim PiP', 'pip')
+          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><rect x="12" y="11" width="7" height="5" rx="1.5"/></svg>', 'Ghim PiP', 'pip')
         );
         shadow.appendChild(pill);
         document.documentElement.appendChild(host);

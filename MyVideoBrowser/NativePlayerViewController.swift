@@ -266,8 +266,10 @@ final class NativePlayerViewController: UIViewController {
     private func setupPlayer() {
         player = AVPlayer(playerItem: makePlayerItem(referer: referer, origin: origin))
         player.allowsExternalPlayback = true
-        player.automaticallyWaitsToMinimizeStalling = true
-        player.currentItem?.preferredForwardBufferDuration = 30
+        // QA8: vào hình nhanh — không chờ đệm dài, buffer đầu nhỏ;
+        // có khung hình đầu tiên mới nâng buffer chống giật.
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.currentItem?.preferredForwardBufferDuration = 8
 
         playerLayer = AVPlayerLayer(player: player)
         playerLayer.videoGravity = .resizeAspect
@@ -279,6 +281,7 @@ final class NativePlayerViewController: UIViewController {
             DispatchQueue.main.async {
                 guard let self, layer.isReadyForDisplay, !self.isClosing else { return }
                 self.layerReady = true
+                self.player?.currentItem?.preferredForwardBufferDuration = 30
                 self.noFrameWorkItem?.cancel()
                 self.noFrameWorkItem = nil
                 self.loadingIndicator.stopAnimating()
@@ -427,7 +430,7 @@ final class NativePlayerViewController: UIViewController {
             effectiveStartTime = resumeTime
             let retryReferer = retryStage == 1 ? referer : (fallbackReferer ?? referer)
             player.replaceCurrentItem(with: makePlayerItem(referer: retryReferer, origin: nil))
-            player.currentItem?.preferredForwardBufferDuration = 30
+            player.currentItem?.preferredForwardBufferDuration = 8
             observeCurrentItemStatus()
             showLoading()
             scheduleNoFrameFallback()

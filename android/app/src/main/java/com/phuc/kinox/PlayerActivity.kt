@@ -180,7 +180,7 @@ class PlayerActivity : AppCompatActivity() {
         // Source validation is inline on the real media load, not a separate HTTP probe.
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
-                if (!firstFrame) android.util.Log.d("KinoX", "first frame session=$sessionId startupMs=${SystemClock.elapsedRealtime() - playbackStartedAt} proxy=$usingProxy")
+                if (BuildConfig.DEBUG && !firstFrame) android.util.Log.d("KinoX", "first frame session=$sessionId startupMs=${SystemClock.elapsedRealtime() - playbackStartedAt} proxy=$usingProxy")
                 firstFrame = true; playerReady = true; fallbackJob?.cancel()
                 loading.visibility = View.GONE
             }
@@ -188,7 +188,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (state == Player.STATE_READY) {
                     playerReady = true; if (firstFrame) fallbackJob?.cancel()
                     if (rebufferStartedAt != 0L) {
-                        android.util.Log.d("KinoX", "rebufferMs=${SystemClock.elapsedRealtime() - rebufferStartedAt}")
+                        if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "rebufferMs=${SystemClock.elapsedRealtime() - rebufferStartedAt}")
                         rebufferStartedAt = 0L; loading.visibility = View.GONE
                     }
                     if (startAt >= 10 && seekApplied && !bannerShown) {
@@ -210,7 +210,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) prefetchJob?.cancel()
             }
             override fun onPlayerError(error: PlaybackException) {
-                android.util.Log.e("KinoX",
+                if (BuildConfig.DEBUG) android.util.Log.e("KinoX",
                     "ExoPlayer error session=$sessionId code=${error.errorCode} ${error.errorCodeName}")
                 if (isFallbackTriggered || playerReleased) return
                 val status = generateSequence<Throwable>(error) { it.cause }.mapNotNull {
@@ -523,7 +523,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (n <= 0) break
                     total += n
                 }
-                android.util.Log.d("KinoX", "HLS lookahead bytes=$total")
+                if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "HLS lookahead bytes=$total")
             } catch (_: Exception) {
                 // Opportunistic only: no extra retry, no error UI.
             } finally { runCatching { opened?.close() } }
@@ -542,7 +542,7 @@ class PlayerActivity : AppCompatActivity() {
                 delay(6000L)
                 if (firstFrame || playerReleased || isFallbackTriggered || isFinishing) return@launch
             }
-            android.util.Log.d("KinoX", "startup timeout ms=${SystemClock.elapsedRealtime() - attemptStartedAt} proxy=$usingProxy")
+            if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "startup timeout ms=${SystemClock.elapsedRealtime() - attemptStartedAt} proxy=$usingProxy")
             if (!tryAlternateRoute()) triggerTheaterFallback()
         }
     }
@@ -664,7 +664,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (isFallbackTriggered || isFinishing) return
         isFallbackTriggered = true; fallbackJob?.cancel()
-        android.util.Log.d("KinoX", "Native -> Theater")
+        if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Native -> Theater")
         val at = if (::player.isInitialized && !playerReleased) maxOf(player.currentPosition / 1000.0, startAtSec) else startAtSec
         setResult(RESULT_FALLBACK_THEATER, android.content.Intent().putExtra("startAt", at))
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }

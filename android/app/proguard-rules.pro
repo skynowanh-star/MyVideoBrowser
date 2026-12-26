@@ -29,3 +29,23 @@
 # BlurView / Media3 optional references
 -dontwarn eightbitlab.com.blurview.**
 -dontwarn androidx.media3.**
+
+# Release-only privacy hardening (this file is referenced only under release).
+# Do not keep or invoke Android logging APIs in the optimized APK.
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+    public static int w(...);
+    public static int e(...);
+    public static int wtf(...);
+    public static int println(...);
+}
+-assumevalues class android.util.Log {
+    public static boolean isLoggable(...) return false;
+}
+-assumenosideeffects class java.lang.Throwable {
+    public void printStackTrace();
+    public void printStackTrace(java.io.PrintStream);
+    public void printStackTrace(java.io.PrintWriter);
+}

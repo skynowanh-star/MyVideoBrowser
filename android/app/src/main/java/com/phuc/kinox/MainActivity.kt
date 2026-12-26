@@ -138,7 +138,7 @@ class MainActivity : AppCompatActivity() {
         resumeBrowserAfterNative()
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
-            android.util.Log.d("KinoX", "Native fallback received")
+            if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Native fallback received")
             val at = result.data?.getDoubleExtra("startAt", videoTime) ?: videoTime
             enterTheater(at)
         } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
@@ -770,7 +770,7 @@ class MainActivity : AppCompatActivity() {
                 layoutBars(); showHome()
                 toast("Trình duyệt vừa được khôi phục, mày mở lại trang nhé")
             } catch (e: Throwable) {
-                android.util.Log.e("KinoX", "recreateWebViewAfterRendererGone failed", e)
+                if (BuildConfig.DEBUG) android.util.Log.e("KinoX", "recreateWebViewAfterRendererGone failed")
             }
         }
     }
@@ -1768,7 +1768,7 @@ class MainActivity : AppCompatActivity() {
         theaterTimeout = timeout; handler.postDelayed(timeout, 20000)
         registerTheaterPlayback()
         theaterOverlay.bringToFront()
-        android.util.Log.d("KinoX", "Theater loading attempt=$attempt")
+        if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Theater loading attempt=$attempt")
         // Tìm nguồn video: direct thì điều khiển webView chính, iframe thì nạp riêng
         // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
         val probe = """(function() {
@@ -1831,7 +1831,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                    android.util.Log.e("KinoX", "theaterWebView render gone, didCrash=" + (detail?.didCrash() ?: false))
+                    if (BuildConfig.DEBUG) android.util.Log.e("KinoX", "theaterWebView render gone, didCrash=" + (detail?.didCrash() ?: false))
                     runOnUiThread { if (theater) failTheater() }
                     return true
                 }
@@ -2014,7 +2014,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun failTheater() {
         if (!theater) return
-        android.util.Log.w("KinoX", "Theater failed")
+        if (BuildConfig.DEBUG) android.util.Log.w("KinoX", "Theater failed")
         exitTheater()
         toast("Không thể phát nguồn này, vui lòng đổi server khác")
     }
@@ -2243,7 +2243,7 @@ class MainActivity : AppCompatActivity() {
                 if (!theaterReady) {
                     if (!ready) return@runOnUiThread
                     theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
-                    android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
+                    if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
                     theaterLoading.visibility = View.GONE
                     if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
                     theaterOverlay.visibility = View.VISIBLE; theaterOverlay.bringToFront(); restoreVideoImmersive()
@@ -2612,7 +2612,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             return super.shouldInterceptRequest(view, request)
         }
         override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-            android.util.Log.e("KinoX", "WebView render process gone, didCrash=" + (detail?.didCrash() ?: false))
+            if (BuildConfig.DEBUG) android.util.Log.e("KinoX", "WebView render process gone, didCrash=" + (detail?.didCrash() ?: false))
             recreateWebViewAfterRendererGone()
             return true
         }

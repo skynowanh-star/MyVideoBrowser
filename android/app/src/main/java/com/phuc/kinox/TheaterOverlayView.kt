@@ -55,6 +55,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private var currentTime = 0.0
     private var duration = 0.0
     private var paused = true
+    private var renderedPaused: Boolean? = null
     private var scrubbing = false
     private var locked = false
     private var webMode = false
@@ -633,12 +634,21 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             pillRow.visibility = View.VISIBLE
     }
     fun update(time: Double, dur: Double, isPaused: Boolean) {
-        currentTime = time; if (dur > 0) duration = dur; paused = isPaused
-        playBtn.setImageResource(if (paused) R.drawable.ic_player_play else R.drawable.ic_player_pause)
+        currentTime = time; if (dur > 0) duration = dur
+        paused = isPaused
+        if (renderedPaused != isPaused) {
+            renderedPaused = isPaused
+            playBtn.setImageResource(if (paused) R.drawable.ic_player_play else R.drawable.ic_player_pause)
+        }
         if (!scrubbing) {
-            if (duration > 0) seekBar.progress = (currentTime * 1000 / duration).toInt().coerceIn(0, 1000)
-            currentLabel.text = fmtTime(currentTime)
-            totalLabel.text = fmtTime(duration)
+            if (duration > 0) {
+                val progress = (currentTime * 1000 / duration).toInt().coerceIn(0, 1000)
+                if (seekBar.progress != progress) seekBar.progress = progress
+            }
+            val current = fmtTime(currentTime)
+            val total = fmtTime(duration)
+            if (!android.text.TextUtils.equals(currentLabel.text, current)) currentLabel.text = current
+            if (!android.text.TextUtils.equals(totalLabel.text, total)) totalLabel.text = total
         }
         refreshNextPill()
     }

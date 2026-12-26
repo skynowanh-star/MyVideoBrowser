@@ -133,7 +133,8 @@ object AdBlockManager {
     fun hostOf(url: String?): String = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
     fun levelFor(url: String?): AdBlockLevel {
         val raw = rawLevelFor(url)
-        val canFull = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlock() == true
+        if (raw.ordinal <= AdBlockLevel.LIGHT.ordinal) return raw
+        val canFull = com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlockFast() == true
         return com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
     }
     fun rawLevelFor(url: String?): AdBlockLevel {
@@ -168,16 +169,17 @@ object AdBlockManager {
     fun isAdUrl(url: String?, pageUrl: String? = null): Boolean = shouldBlock(url, pageUrl)
     fun shouldBlock(url: String?, pageUrl: String? = null): Boolean {
         if (url.isNullOrBlank()) return false
-        val level = levelFor(pageUrl ?: url)
-        if (level == AdBlockLevel.OFF) return false
+        val raw = rawLevelFor(pageUrl ?: url)
+        if (raw == AdBlockLevel.OFF) return false
         val lower = url.lowercase()
         if (isStreamUrl(lower)) return false
+        val canFull = (raw.ordinal > AdBlockLevel.LIGHT.ordinal || remoteDomains.isNotEmpty()) &&
+            com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlockFast() == true
+        val level = com.phuc.kinox.license.KinoXVipGate.effectiveAdBlockLevel(raw, canFull)
         val host = try { Uri.parse(url).host?.lowercase() ?: "" } catch (e: Exception) { "" }
         val doms = if (level == AdBlockLevel.LIGHT) lightDomains else domains
         if (doms.any { host == it || host.endsWith(".$it") }) return true
-        val canRemote = com.phuc.kinox.license.KinoXVipGate.allowRemoteBlocklist(
-            com.phuc.kinox.license.LicenseManager.tryGetInstance()?.hasFullAdBlock() == true
-        )
+        val canRemote = com.phuc.kinox.license.KinoXVipGate.allowRemoteBlocklist(canFull)
         if (canRemote && host.isNotBlank() && remoteDomains.isNotEmpty()) {
             var h = host
             while (true) {

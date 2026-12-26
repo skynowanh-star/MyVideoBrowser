@@ -1,7 +1,7 @@
 name: Build Android APK
 on:
   push:
-    branches: [main]
+    branches: [main, codex/kinox-video-ui-qa5]
     paths:
       - 'android/**'
       - '.github/workflows/build-apk.yml'

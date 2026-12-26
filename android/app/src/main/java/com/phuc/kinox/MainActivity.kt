@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     // dừng cuộn ~300ms mới bật lại; overlay tĩnh giữ thanh đọc được lúc cuộn.
     private var isScrolling = false
     private var menuOpenFreeze = false
+    private var settingsSheets = 0
     private var scrollStopRunnable: Runnable? = null
     private val glassBackdrops = mutableListOf<GlassBackdropView>()
     private var cutoutInset = 0
@@ -126,10 +127,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var theaterContainer: FrameLayout
     private var theaterWebView: WebView? = null
     private var theaterStartAt = 0.0
+    private var theaterAttempt = 0L
+    private var theaterTimeout: Runnable? = null
+    private lateinit var theaterLoading: ProgressBar
+    private var theaterReady = false
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
         if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
-            toast("Đang chuyển sang chế độ Theater...")
+            android.util.Log.d("KinoX", "Native fallback received")
             val at = result.data?.getDoubleExtra("startAt", videoTime) ?: videoTime
             enterTheater(at)
         } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
@@ -216,7 +221,8 @@ class MainActivity : AppCompatActivity() {
         )
 
     private fun openVipSheet(feature: KinoXFeature? = null) {
-        VipLicenseSheet.show(this, scope, highlightFeature = feature) {
+        freezeSettingsSheet(true)
+        VipLicenseSheet.show(this, scope, highlightFeature = feature, onDismiss = { freezeSettingsSheet(false) }) {
             applyEffectiveVipState()
         }
     }
@@ -485,7 +491,7 @@ class MainActivity : AppCompatActivity() {
         val videoActive = videoRectPlaying || (videoDuration > 0 && detectedVideos.isNotEmpty())
         // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
-        val enabled = glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze
+        val enabled = glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
         if (blurEnabledState == enabled) return
         blurEnabledState = enabled
         listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
@@ -1234,6 +1240,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
             onExit = { exitTheater() }
+            onControlsHidden = { restoreVideoImmersive() }
             onNextEpisode = { nextEpisodeUrl?.let { openNextEpisode(it) } }
             onDownload = { downloadCurrent() }
             onTogglePlay = { theaterCmd("playpause", 0.0) }
@@ -1274,6 +1281,8 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
         }
         theaterContainer.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
+        theaterLoading = ProgressBar(this).apply { visibility = View.GONE }
+        theaterContainer.addView(theaterLoading, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
         root.addView(theaterContainer, FrameLayout.LayoutParams(-1, -1))
     }
     private fun theaterCmd(type: String, value: Double) {
@@ -1289,18 +1298,19 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        restoreVideoImmersive()
         // v1.2.9: xoay ngang/fullscreen ẩn bars hết đè video; dọc khôi phục + relayout hết lệch khung.
         val landscape = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
         if (::addressBar.isInitialized) addressBar.visibility =
-            if ((landscape && (theater || customView != null || videoDuration > 0)) ||
+            if ((theater || customView != null || (landscape && videoDuration > 0)) ||
                 (::home.isInitialized && home.visibility == View.VISIBLE &&
                     !(::urlField.isInitialized && urlField.hasFocus()))) View.GONE else View.VISIBLE
         if (::toolbarWrap.isInitialized) toolbarWrap.visibility =
-            if (landscape && (theater || customView != null || videoDuration > 0)) View.GONE
+            if (theater || customView != null || (landscape && videoDuration > 0)) View.GONE
             else if (toolbarHidden) View.INVISIBLE else View.VISIBLE
-        if (!landscape && ::home.isInitialized && home.visibility != View.VISIBLE) collapseIslandFixed()
+        if (!landscape && !theater && customView == null && ::home.isInitialized && home.visibility != View.VISIBLE) collapseIslandFixed()
         if (!landscape && ::toolbarWrap.isInitialized && !toolbarHidden) { toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f }
-        runCatching { layoutBars() }
+        if (!theater && customView == null) runCatching { layoutBars() }
         if (::theaterOverlay.isInitialized) { theaterOverlay.requestLayout(); theaterOverlay.invalidate() }
         if (::floatingBtn.isInitialized) floatingBtn.requestLayout()
     }
@@ -1309,24 +1319,27 @@ class MainActivity : AppCompatActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (::theaterOverlay.isInitialized)
             theaterOverlay.visibility = if (isInPictureInPictureMode) View.GONE
-                else if (theater) View.VISIBLE else View.GONE
+                else if (theater && theaterReady) View.VISIBLE else View.GONE
+        if (!isInPictureInPictureMode) restoreVideoImmersive()
+    }
+    private fun restoreVideoImmersive() {
+        if ((theater || customView != null) && !isInPictureInPictureMode && !isFinishing) enterFullscreen()
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) restoreVideoImmersive()
     }
     private fun enterFullscreen() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val attrs = window.attributes
-            attrs.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            window.attributes = attrs
-        }
         if (::theaterContainer.isInitialized) theaterContainer.setPadding(0, 0, 0, 0)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsetsCompat.Type.systemBars())
-        }
+        immersiveVideo(window)
     }
     private fun exitFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, true)
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            window.attributes = attrs
+        }
         WindowInsetsControllerCompat(window, window.decorView)
             .show(WindowInsetsCompat.Type.systemBars())
     }
@@ -1445,6 +1458,7 @@ class MainActivity : AppCompatActivity() {
     private fun upsertDetectedVideo(candidate: DetectedVideo): Boolean {
         if (candidate.url.isBlank() || isAdVideoUrl(candidate.url)) return false
         if (candidate.url.startsWith("blob:")) { blobOnlySource = true; return false }
+        if (!mediaCandidate(candidate.url)) return false
         if (candidate.sessionId != 0L && candidate.sessionId != playbackSessionId) return false
         if (candidate.pageUrl.isNotBlank() && currentPageUrl.isNotBlank() &&
             mainDomain(Uri.parse(candidate.pageUrl).host) != mainDomain(Uri.parse(currentPageUrl).host) &&
@@ -1696,12 +1710,13 @@ class MainActivity : AppCompatActivity() {
         val saved = WatchHistoryManager.item(page)
         val startAt = if (saved != null && saved.currentTime >= 10 && saved.currentTime < saved.duration - 15
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
-        val streamUrl = selected?.url ?: detectedVideoUrl
+        if (theater) return
+        val streamUrl = (selected?.url ?: detectedVideoUrl)?.takeIf { mediaCandidate(it) }
         if (streamUrl == null && blobOnlySource &&
             !page.contains("youtube.com") && !page.contains("facebook.com")) {
-            toast("Nguồn này chỉ phát được trên web"); enterTheater(startAt); return
+            enterTheater(startAt); return
         }
-        if (streamUrl == null && videoDuration <= 0) { toast("Nguồn này chỉ phát được trên web"); enterTheater(startAt); return }
+        if (streamUrl == null && videoDuration <= 0) { enterTheater(startAt); return }
         val session = ++playbackSessionId
         // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
         val useTheater = streamUrl == null ||
@@ -1716,13 +1731,10 @@ class MainActivity : AppCompatActivity() {
             val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: page
             putIfMissing("Origin", try { val u = Uri.parse(referer); "${u.scheme}://${u.host}" } catch (e: Exception) { "" })
             putIfMissing("User-Agent", webView.settings.userAgentString ?: "")
-            // Cookie khớp cả stream + iframe (Referer) + trang cha.
-            val cookie = runCatching {
-                listOfNotNull(CookieManager.getInstance().getCookie(streamUrl ?: ""),
-                    CookieManager.getInstance().getCookie(referer),
-                    CookieManager.getInstance().getCookie(page)).distinct().joinToString("; ")
-            }.getOrDefault("")
-            if (cookie.isNotBlank()) headers["Cookie"] = cookie
+            // Do not leak parent-page cookies to an unrelated media host.
+            headers.keys.filter { it.equals("Cookie", true) || it.equals("Range", true) }.forEach { headers.remove(it) }
+            val cookie = runCatching { CookieManager.getInstance().getCookie(streamUrl!!) }.getOrNull()
+            if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
             // Chỉ pause web, không sửa CSS/DOM thẻ video.
             webView.evaluateJavascript(
                 "document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}});", null)
@@ -1735,7 +1747,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun enterTheater(startAt: Double) {
-        theater = true; theaterStartAt = startAt; hideHome()
+        if (theater) return
+        theater = true; theaterStartAt = startAt; theaterReady = false; val attempt = ++theaterAttempt
+        hideHome()
+        blurEnabledState = null; refreshBlurState()
         webView.visibility = View.VISIBLE
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         addressBar.visibility = View.GONE; toolbarWrap.visibility = View.GONE
@@ -1748,24 +1763,27 @@ class MainActivity : AppCompatActivity() {
         enterFullscreen()
         theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
         theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
-        theaterOverlay.update(videoTime, videoDuration, false)
-        runCatching { webView.evaluateJavascript(forceDarkJs(), null) }
+        theaterOverlay.update(videoTime, videoDuration, true)
+        theaterOverlay.visibility = View.GONE
+        theaterLoading.visibility = View.VISIBLE; theaterLoading.bringToFront()
+        val timeout = Runnable { if (theater && theaterAttempt == attempt && !theaterReady) failTheater() }
+        theaterTimeout = timeout; handler.postDelayed(timeout, 20000)
         registerTheaterPlayback()
         theaterOverlay.bringToFront()
-        toast("Theater KinoX" + if (startAt >= 10) " • Đã tiếp tục từ ${fmtTime(startAt)}" else "")
+        android.util.Log.d("KinoX", "Theater loading attempt=$attempt")
         // Tìm nguồn video: direct thì điều khiển webView chính, iframe thì nạp riêng
         // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
         val probe = """(function() {
           var v = window.__kinoxBestVideo || window.__kinoxLastPlayedVideo || document.querySelector('video');
-          if (v && (v.currentSrc || v.src)) return JSON.stringify({type: 'direct', time: v.currentTime || 0});
+          if (v && (v.currentSrc || v.src) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100)) return JSON.stringify({type: 'direct'});
           var iframes = Array.from(document.querySelectorAll('iframe'));
           var best = iframes.filter(f => f.src && f.src.startsWith('http') && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
                             .sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
-          if (best) return JSON.stringify({type: 'iframe', src: best.src});
+          if (best) {try{if(best.contentDocument)return JSON.stringify({type:'direct'});}catch(e){} return JSON.stringify({type: 'iframe', src: best.src});}
           return JSON.stringify({type: 'none'});
         })();"""
         webView.evaluateJavascript(probe) { raw ->
-            if (!theater) return@evaluateJavascript
+            if (!theater || theaterAttempt != attempt) return@evaluateJavascript
             var type = "none"; var src = ""
             try {
                 val inner = JsonParser.parseString(raw).asString
@@ -1776,10 +1794,9 @@ class MainActivity : AppCompatActivity() {
             if (type == "iframe" && src.startsWith("http")) startTheaterWebView(src, startAt)
             else {
                 // Direct/none: container trong suốt để thấy webView chính bên dưới.
-                theaterContainer.setBackgroundColor(Color.TRANSPARENT)
                 webView.evaluateJavascript(theaterJs(startAt), null)
             }
-            theaterOverlay.bringToFront()
+            theaterLoading.bringToFront()
         }
     }
     @SuppressLint("SetJavaScriptEnabled")
@@ -1790,6 +1807,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.userAgentString = this@MainActivity.webView.settings.userAgentString
             settings.mediaPlaybackRequiresUserGesture = false
             settings.allowContentAccess = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
@@ -1815,7 +1833,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                     android.util.Log.e("KinoX", "theaterWebView render gone, didCrash=" + (detail?.didCrash() ?: false))
-                    runOnUiThread { if (theater) exitTheater() }
+                    runOnUiThread { if (theater) failTheater() }
                     return true
                 }
             }
@@ -1829,66 +1847,12 @@ class MainActivity : AppCompatActivity() {
         theaterWebView = tw
         theaterContainer.setBackgroundColor(Color.BLACK)
         theaterContainer.addView(tw, 0, FrameLayout.LayoutParams(-1, -1))
-        theaterOverlay.bringToFront()
+        theaterLoading.bringToFront()
         val referer = currentPageUrl.ifBlank { webView.url ?: "" }
         if (referer.isNotBlank()) tw.loadUrl(iframeSrc, mapOf("Referer" to referer))
         else tw.loadUrl(iframeSrc)
     }
-    private fun theaterWebJs(startAt: Double): String = """
-        (function(){
-          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,ytm-pivot-bar-renderer,'+
-            '.player-controls-content,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,'+
-            '.ytp-gradient-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.plyr__controls,'+
-            '.art-bottom,.art-controls,.dplayer-controller,video::-webkit-media-controls'+
-            '{display:none!important;opacity:0!important;pointer-events:none!important}'+
-            'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
-            'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
-            'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;'+
-            'background:#000!important;object-fit:var(--kinox-fit,contain)!important}';
-          function hideControls(){
-            try{
-              if(!document.getElementById('kinox-theater-style')){
-                var st=document.createElement('style');st.id='kinox-theater-style';
-                st.textContent=CSS;(document.head||document.documentElement).appendChild(st);
-              }
-            }catch(e){}
-          }
-          function report(v){
-            try{KinoXTheaterBridge.state(v.currentTime||0,v.duration||0,!!v.paused);}catch(e){}
-          }
-          var sought=false;
-          function arm(){
-            hideControls();
-            var v=document.querySelector('video');
-            if(!v)return;
-            window.__kinoxVideo=v;
-            v.controls=false;
-            if(!sought&&$startAt>0&&v.duration&&Math.abs((v.currentTime||0)-$startAt)>3){
-              try{v.currentTime=$startAt;sought=true;}catch(e){}
-            }
-            v.muted=false;v.volume=1.0;
-            if(v.paused){var p=v.play();if(p&&p.catch)p.catch(function(){});}
-            report(v);
-          }
-          window.__kinoxCmd=function(type,val){
-            var v=window.__kinoxVideo||document.querySelector('video');
-            if(!v)return;
-            try{
-              if(type==='playpause'){v.paused?v.play():v.pause();}else if(type==='play'){v.play();}
-              else if(type==='seekto'){v.currentTime=Math.min((v.duration||val)-1,Math.max(0,val));}
-              else if(type==='seekby'){v.currentTime=Math.min((v.duration||1e9)-1,Math.max(0,(v.currentTime||0)+val));}
-              else if(type==='rate'){v.playbackRate=val;}
-              else if(type==='pause'){v.pause();}
-              else if(type==='loop'){v.loop=!!val;}
-              else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}
-              report(v);
-            }catch(e){}
-          };
-          arm();
-          if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
-          window.__kinoxTheaterTimer=setInterval(arm,500);
-        })();
-    """.trimIndent()
+    private fun theaterWebJs(startAt: Double): String = theaterJs(startAt)
     private fun destroyTheaterWebView() {
         val tw = theaterWebView ?: return
         theaterWebView = null
@@ -1903,92 +1867,93 @@ class MainActivity : AppCompatActivity() {
     }
     private fun theaterJs(startAt: Double): String = """
         (function(){
-          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,ytm-pivot-bar-renderer,'+
-            '.player-controls-content,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,'+
-            '.ytp-gradient-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.plyr__controls,'+
-            '.art-bottom,.art-controls,.dplayer-controller,video::-webkit-media-controls'+
-            '{display:none!important;opacity:0!important;pointer-events:none!important}'+
-            'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:#000!important}'+
-            'video{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
-            'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;'+
-            'background:#000!important;object-fit:var(--kinox-fit,contain)!important}';
-          function hideControls(doc){
+          if(window.__kinoxTheaterToken===$theaterAttempt&&window.__kinoxTheaterTimer)return;
+          if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
+          if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();
+          window.__kinoxTheaterToken=$theaterAttempt;
+          var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0;
+          var restore=[], cssDocs=[];
+          function remember(el){
+            if(!el||restore.some(function(r){return r.el===el;}))return;
+            restore.push({el:el,style:el.getAttribute('style'),poster:el.getAttribute('poster'),controls:el.hasAttribute('controls')});
+          }
+          function full(el){
+            remember(el);
+            el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;'+
+              'max-width:100vw!important;max-height:100vh!important;z-index:2147483647!important;background:#000!important;';
+          }
+          function find(doc,frames,depth){
+            if(depth>4)return [];
+            var all=[];
             try{
-              if(!doc.getElementById('kinox-theater-style')){
-                var st=doc.createElement('style');st.id='kinox-theater-style';
-                st.textContent=CSS;(doc.head||doc.documentElement).appendChild(st);
-              }
+              Array.from(doc.querySelectorAll('video')).forEach(function(q){
+                if(q.currentSrc||q.src||q.querySelector('source'))all.push({v:q,frames:frames});
+              });
+              Array.from(doc.querySelectorAll('iframe')).forEach(function(f){
+                try{if(f.contentDocument)all=all.concat(find(f.contentDocument,frames.concat(f),depth+1));}catch(e){}
+              });
             }catch(e){}
+            return all;
           }
-          function report(v){
-            try{KinoXTheaterBridge.state(v.currentTime||0,v.duration||0,!!v.paused);}catch(e){}
+          function report(){
+            if(!v)return;
+            try{KinoXTheaterBridge.state(token,v.currentTime||0,Number.isFinite(v.duration)?v.duration:0,!!v.paused,armed&&v.readyState>=2&&v.videoWidth>0);}catch(e){}
           }
-          function armVideo(v,doc){
-            window.__kinoxVideo=v;
-            hideControls(doc);
-            v.controls=false;
-            if($startAt>0&&Math.abs((v.currentTime||0)-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
-            v.muted=false;v.volume=1.0;
-            var p=v.play();if(p&&p.catch)p.catch(function(){v.muted=true;v.play();});
-            setTimeout(function(){v.muted=false;v.volume=1.0;
-              var b=doc.querySelector('.ytp-unmute,.ytm-mute-button[aria-pressed="true"],[aria-label="Unmute"],[aria-label="Bật tiếng"]');
-              if(b)b.click();},400);
-            if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
-            window.__kinoxTheaterTimer=setInterval(function(){
-              v.controls=false;hideControls(doc);report(v);
-            },500);
-            report(v);
+          function play(){
+            if(!v||!wantPlay||!v.paused||Date.now()-lastTry<1000)return;
+            lastTry=Date.now();try{var a=v.play();if(a&&a.catch)a.catch(function(){});}catch(e){}
           }
-          var v=window.__activeVideo||document.querySelector('video');
-          var el=v;
-          if(!el){
-            var fs=document.querySelectorAll('iframe');var best=null,ba=0;
-            fs.forEach(function(f){var r=f.getBoundingClientRect();var a=r.width*r.height;
-              if(a>ba){ba=a;best=f;}});
-            el=best;window.__kinoxIframe=best;
-          }
-          if(el){
-            if(el.dataset.kinoxOldCss===undefined)el.dataset.kinoxOldCss=el.style.cssText||'';
-            window.__kinoxTheaterEl=el;
-            el.style.cssText+=';position:fixed!important;inset:0!important;width:100vw!important;'+
-              'height:100vh!important;z-index:2147483647!important;background:#000!important;';
-          }
-          hideControls(document);
-          if(v){armVideo(v,document);}
-          else if(window.__kinoxIframe){
-            try{
-              var idoc=window.__kinoxIframe.contentDocument;
-              var iv=idoc&&idoc.querySelector('video');
-              if(iv)armVideo(iv,idoc);
-            }catch(e){/* iframe cross-origin: overlay vẫn chạy, lệnh qua postMessage */}
+          function arm(){
+            if(!v||!v.isConnected){
+              var list=find(document,[],0);
+              list.sort(function(a,b){
+                function score(x){var r=x.v.getBoundingClientRect();return (x.v.paused?0:1e9)+(x.v.readyState>=2?1e8:0)+r.width*r.height;}
+                return score(b)-score(a);
+              });
+              if(!list.length)return;
+              v=list[0].v;window.__kinoxVideo=v;window.__kinoxFrameChain=list[0].frames;sought=false;armed=false;
+            }
+            if(!sought&&v.readyState>=1&&Number.isFinite(v.duration)){
+              sought=true;if($startAt>0&&$startAt<v.duration-1&&Math.abs(v.currentTime-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
+            }
+            play();
+            if(!armed&&v.readyState>=2&&v.videoWidth>0&&!v.paused&&!v.seeking){
+              window.__kinoxFrameChain.forEach(full);full(v);v.removeAttribute('poster');v.controls=false;
+              var d=v.ownerDocument,st=d.createElement('style');st.id='kinox-theater-style';
+              st.textContent='.ytp-chrome-top,.ytp-chrome-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.vjs-big-play-button,.jw-display,.plyr__controls,.plyr__control--overlaid,.art-controls,.dplayer-controller,video::-webkit-media-controls{display:none!important;pointer-events:none!important}';
+              (d.head||d.documentElement).appendChild(st);cssDocs.push(st);
+              v.style.setProperty('object-fit','contain','important');armed=true;
+            }
+            report();
           }
           window.__kinoxCmd=function(type,val){
-            var vid=window.__kinoxVideo;
-            if(!vid&&window.__kinoxIframe){
-              try{vid=window.__kinoxIframe.contentDocument.querySelector('video');}catch(e){}
-            }
-            if(vid){
-              try{
-                if(type==='playpause'){vid.paused?vid.play():vid.pause();}else if(type==='play'){vid.play();}
-                else if(type==='seekto'){vid.currentTime=Math.min((vid.duration||val)-1,Math.max(0,val));}
-                else if(type==='seekby'){vid.currentTime=Math.min((vid.duration||1e9)-1,Math.max(0,(vid.currentTime||0)+val));}
-                else if(type==='rate'){vid.playbackRate=val;}
-                else if(type==='pause'){vid.pause();}
-                else if(type==='loop'){vid.loop=!!val;}
-                else if(type==='aspect'){document.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');
-                  try{vid.ownerDocument.documentElement.style.setProperty('--kinox-fit',val?'cover':'contain');}catch(e){}}
-                report(vid);
-              }catch(e){}
-              return;
-            }
-            var f=window.__kinoxIframe;
-            if(f&&f.contentWindow){
-              try{f.contentWindow.postMessage({kinox:type,value:val},'*');}catch(e){}
-            }
+            if(!v)return;
+            try{
+              if(type==='playpause'){wantPlay=v.paused;wantPlay?v.play():v.pause();}
+              else if(type==='play'){wantPlay=true;v.play();}
+              else if(type==='pause'){wantPlay=false;v.pause();}
+              else if(type==='seekto'){v.currentTime=Math.max(0,Math.min(v.duration||val,val));}
+              else if(type==='seekby'){v.currentTime=Math.max(0,Math.min(v.duration||1e9,v.currentTime+val));}
+              else if(type==='rate'){v.playbackRate=val;}
+              else if(type==='loop'){v.loop=!!val;}
+              else if(type==='aspect'){v.style.setProperty('object-fit',val?'cover':'contain','important');}
+              report();
+            }catch(e){}
           };
+          window.__kinoxRestoreTheater=function(){
+            cssDocs.forEach(function(st){st.remove();});
+            restore.forEach(function(r){
+              if(r.style===null)r.el.removeAttribute('style');else r.el.setAttribute('style',r.style);
+              if(r.el.tagName==='VIDEO'){
+                if(r.poster===null)r.el.removeAttribute('poster');else r.el.setAttribute('poster',r.poster);
+                r.el.controls=r.controls;
+              }
+            });
+            window.__kinoxRestoreTheater=null;window.__kinoxVideo=null;window.__kinoxCmd=null;window.__kinoxTheaterToken=null;
+          };
+          arm();window.__kinoxTheaterTimer=setInterval(arm,350);
         })();
     """.trimIndent()
-
     /** v1.3.0: thoát Trình phát/Theater dọn sạch PiP/miniplayer dính trên feed,
         ẩn nút khi về feed, bars relayout không chồng chéo. */
     private fun cleanupAfterPlayerExit() {
@@ -2011,7 +1976,7 @@ class MainActivity : AppCompatActivity() {
     private fun playerExitCleanupJs(): String = """
         (function(){
           try{if(document.pictureInPictureElement&&document.exitPictureInPicture)document.exitPictureInPicture();}catch(e){}
-          try{if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}}catch(e){}
+          try{if(window.__kinoxTheaterTimer){clearInterval(window.__kinoxTheaterTimer);window.__kinoxTheaterTimer=null;}if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();}catch(e){}
           try{var st=document.getElementById('kinox-theater-style');if(st)st.remove();
             document.documentElement.style.removeProperty('--kinox-fit');
             document.documentElement.style.overflow='';document.body.style.overflow='';
@@ -2039,11 +2004,22 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         // Quay lại từ PlayerActivity: dọn PiP/miniplayer + nút/bars như thoát Theater.
-        if (!theater && ::webView.isInitialized) cleanupAfterPlayerExit()
+        if (!theater && customView == null && ::webView.isInitialized) cleanupAfterPlayerExit()
+        restoreVideoImmersive()
+    }
+    private fun failTheater() {
+        if (!theater) return
+        android.util.Log.w("KinoX", "Theater failed")
+        exitTheater()
+        toast("Không thể phát nguồn này, vui lòng đổi server khác")
     }
     private fun exitTheater() {
+        theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+        theaterAttempt++; theaterReady = false
+        theaterLoading.visibility = View.GONE
         val hadTheaterWebView = theaterWebView != null
         theater = false
+        blurEnabledState = null; refreshBlurState()
         theaterOverlay.hide()
         destroyTheaterWebView()
         theaterContainer.visibility = View.GONE
@@ -2252,8 +2228,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
     inner class TheaterBridge {
-        @JavascriptInterface fun state(time: Double, duration: Double, paused: Boolean) {
+        @JavascriptInterface fun state(attempt: Long, time: Double, duration: Double, paused: Boolean, ready: Boolean) {
             runOnUiThread {
+                if (!theater || attempt != theaterAttempt) return@runOnUiThread
+                if (!theaterReady) {
+                    if (!ready) return@runOnUiThread
+                    theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+                    theaterLoading.visibility = View.GONE
+                    if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
+                    theaterOverlay.visibility = View.VISIBLE; theaterOverlay.bringToFront(); restoreVideoImmersive()
+                }
                 videoTime = time; if (duration > 0) videoDuration = duration
                 if (theater) theaterOverlay.update(time, duration, paused)
                 theaterPlaying = !paused
@@ -2334,9 +2318,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             report(srcOf(v),95);scan(true);setTimeout(function(){scan(true);},250);
           }
         },true);
-        function isStream(u){var s=String(u||'').toLowerCase();
-          return s.indexOf('.m3u8')>=0||s.indexOf('.mp4')>=0||s.indexOf('mpegurl')>=0||
-            s.indexOf('muxed')>=0||s.indexOf('playlist')>=0;}
+        function isStream(u){try{var p=new URL(u,location.href);return /^https?:$/.test(p.protocol)&&/\.(m3u8|mp4|webm)$/i.test(p.pathname);}catch(e){return false;}}
         function report(u,score){try{
           if(!u)return;
           if(String(u).indexOf('blob:')===0){KinoXBridge.blobDetected();return;}
@@ -2564,8 +2546,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 if (!::webView.isInitialized || view !== webView) return super.shouldInterceptRequest(view, request)
                 val lower = url.lowercase()
                 // Cổng nhanh: đa số request không phải stream, thoát ngay không regex.
-                val maybeStream = lower.contains(".m3u8") || lower.contains(".mp4") ||
-                    lower.contains("mpegurl") || lower.contains("muxed") || lower.contains("playlist")
+                val maybeStream = mediaCandidate(url) && request?.isForMainFrame != true
                 if (!maybeStream) return super.shouldInterceptRequest(view, request)
                 val isStream = !lower.startsWith("blob:") &&
                     !IMG_EXT_RE.containsMatchIn(lower) && !isAdVideoUrl(url) &&
@@ -2576,8 +2557,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     val pageUrl = currentPageUrl
                     val cookie = runCatching {
                         val fromVideo = CookieManager.getInstance().getCookie(url)
-                        val fromPage = if (pageUrl.isNotEmpty()) CookieManager.getInstance().getCookie(pageUrl) else null
-                        listOfNotNull(fromVideo, fromPage).distinct().joinToString("; ")
+                        fromVideo
                     }.getOrNull()
                     if (!cookie.isNullOrEmpty() && headers.keys.none { it.equals("Cookie", true) }) headers["Cookie"] = cookie
                     if (headers.keys.none { it.equals("Referer", true) } && pageUrl.isNotEmpty()) headers["Referer"] = pageUrl
@@ -2834,11 +2814,13 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             enterFullscreen()
             if (!theater) {
-                theater = true
+                theater = true; theaterReady = true
+                theaterLoading.visibility = View.GONE
                 theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
                 webView.evaluateJavascript(theaterJs(0.0), null)
             }
             theaterOverlay.bringToFront()
+            restoreVideoImmersive()
         }
         override fun onHideCustomView() {
             val v = customView ?: return
@@ -2874,7 +2856,16 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             val b = Button(this).apply { text = opt; textSize = 13f; background = null
                 setTextColor(Theme.text(this@MainActivity))
                 if (i == selected) background = glass(dp(8).toFloat(), Theme.card(this@MainActivity))
-                setOnClickListener { onPick(i) } }
+                setOnClickListener {
+                    onPick(i)
+                    if (!opt.contains("🔒")) {
+                        for (j in 0 until seg.childCount) {
+                            val child = seg.getChildAt(j)
+                            child.background = if (j == i) glass(dp(8).toFloat(), Theme.card(this@MainActivity)) else null
+                            child.animate().alpha(0.85f).setDuration(80).withEndAction { child.animate().alpha(1f).setDuration(100).start() }.start()
+                        }
+                    }
+                } }
             seg.addView(b, LinearLayout.LayoutParams(0, dp(36), 1f))
         }
         row.addView(seg, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
@@ -3033,8 +3024,15 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         box.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return box
     }
+    private fun freezeSettingsSheet(open: Boolean) {
+        settingsSheets = (settingsSheets + if (open) 1 else -1).coerceAtLeast(0)
+        blurEnabledState = null; refreshBlurState()
+        if (!open) restoreVideoImmersive()
+    }
     private fun showSettings() {
+        freezeSettingsSheet(true)
         val dialog = BottomSheetDialog(this)
+        dialog.setOnDismissListener { freezeSettingsSheet(false) }
         val scroll = ScrollView(this).apply {
             setOnScrollChangeListener { _, _, y, _, old -> if (y != old) markScrolling() }
         }
@@ -3187,6 +3185,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             linkRow("Facebook Page: P2M Keymapper","https://www.facebook.com/search/top?q=P2M%20Keymapper"),
             linkRow("Telegram: @p2mkeymapper","https://t.me/p2mkeymapper"),
             linkRow("Threads: @hoangphuct1999","https://www.threads.net/@hoangphuct1999")))
+        addSheetFeedback(col)
         scroll.addView(col); dialog.setContentView(scroll); dialog.show()
     }
     private fun showDeleteData() {

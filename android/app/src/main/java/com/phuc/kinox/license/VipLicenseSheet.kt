@@ -12,11 +12,14 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.phuc.kinox.Theme
+import com.phuc.kinox.addSheetFeedback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -35,6 +38,7 @@ object VipLicenseSheet {
         context: Context,
         scope: CoroutineScope,
         highlightFeature: KinoXFeature? = null,
+        onDismiss: (() -> Unit)? = null,
         onStateUpdated: (() -> Unit)? = null
     ) {
         val manager = LicenseManager.getInstance(context)
@@ -158,7 +162,19 @@ object VipLicenseSheet {
             background = pillBg(Theme.accent(context), 12)
             setTextColor(Color.WHITE)
         }
-        col.addView(activateBtn, LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(10) })
+        fun progress() = ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
+            visibility = View.GONE
+            isIndeterminate = true
+        }
+        val activateProgress = progress()
+        val syncProgress = progress()
+        fun withProgress(button: Button, indicator: ProgressBar) = FrameLayout(context).apply {
+            addView(button, FrameLayout.LayoutParams(-1, -1))
+            addView(indicator, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                marginEnd = dp(10)
+            })
+        }
+        col.addView(withProgress(activateBtn, activateProgress), LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(10) })
 
         val actionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -175,7 +191,7 @@ object VipLicenseSheet {
             background = pillBg(Theme.pill(context), 10)
             setTextColor(Color.parseColor("#FF453A"))
         }
-        actionRow.addView(syncBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        actionRow.addView(withProgress(syncBtn, syncProgress), LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
         actionRow.addView(clearBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(6) })
         col.addView(actionRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
@@ -194,6 +210,20 @@ object VipLicenseSheet {
         }
         col.addView(featContainer, LinearLayout.LayoutParams(-1, -2))
 
+        var pendingAction: String? = null
+        var lastFlags: List<Boolean>? = null
+        var lastVip: Boolean? = null
+        fun updateBusy(st: LicenseUiState) {
+            val busy = pendingAction != null || st.isBusy
+            activateBtn.isEnabled = !busy
+            syncBtn.isEnabled = !busy
+            clearBtn.isEnabled = !busy
+            activateProgress.visibility = if (pendingAction == "activate") View.VISIBLE else View.GONE
+            syncProgress.visibility = if (pendingAction == "sync") View.VISIBLE else View.GONE
+            activateBtn.text = if (pendingAction == "activate") "Đang kích hoạt…" else "Kích hoạt VIP"
+            syncBtn.text = if (pendingAction == "sync") "Đang đồng bộ…" else "Đồng bộ online"
+        }
+
         fun renderState(st: LicenseUiState) {
             val isVip = st.isVip && manager.isVipActiveNow()
             badgeView.text = when {
@@ -204,11 +234,14 @@ object VipLicenseSheet {
                     "VIP • CẦN ĐỒNG BỘ ONLINE"
                 else -> "BẢN FREE"
             }
+            if (lastVip != isVip) {
+            lastVip = isVip
             badgeView.setTextColor(if (isVip) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"))
             badgeView.background = pillBg(
                 if (isVip) Color.argb(40, 16, 185, 129) else Color.argb(40, 245, 158, 11),
                 20
             )
+            }
             statusView.text = st.statusMessage
             didText.text = "Device ID: ${st.deviceId}"
 
@@ -228,14 +261,14 @@ object VipLicenseSheet {
                 expiryView.visibility = View.GONE
             }
 
-            activateBtn.isEnabled = !st.isBusy
-            syncBtn.isEnabled = !st.isBusy
-            clearBtn.isEnabled = !st.isBusy
-
+            updateBusy(st)
+            val flags = KinoXFeature.values().map { manager.hasFeature(it.bitMask) }
+            if (flags == lastFlags) return
+            lastFlags = flags
             featContainer.removeAllViews()
             KinoXFeature.values().forEachIndexed { idx, feat ->
                 // Native mask gate decides unlock state (UI/Kotlin never self-unlocks)
-                val unlocked = manager.hasFeature(feat.bitMask)
+                val unlocked = flags[idx]
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -263,31 +296,50 @@ object VipLicenseSheet {
         }
 
         activateBtn.setOnClickListener {
+            if (pendingAction != null || manager.state.value.isBusy) return@setOnClickListener
             val raw = keyInput.text.toString().trim()
             if (raw.isBlank()) {
                 Toast.makeText(context, "Vui lòng nhập mã VIP", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            pendingAction = "activate"
+            updateBusy(manager.state.value)
             scope.launch {
-                val updated = withContext(Dispatchers.IO) { manager.activateKey(raw) }
-                renderState(updated)
-                onStateUpdated?.invoke()
-                if (updated.isVip) {
-                    keyInput.setText("")
-                    Toast.makeText(context, "Kích hoạt VIP KinoX thành công!", Toast.LENGTH_SHORT).show()
+                try {
+                    val updated = withContext(Dispatchers.IO) { manager.activateKey(raw) }
+                    if (dialog.isShowing) {
+                        renderState(updated)
+                        if (updated.isVip) {
+                            keyInput.setText("")
+                            Toast.makeText(context, "Kích hoạt VIP KinoX thành công!", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    onStateUpdated?.invoke()
+                } finally {
+                    pendingAction = null
+                    if (dialog.isShowing) renderState(manager.state.value)
                 }
             }
         }
 
         syncBtn.setOnClickListener {
+            if (pendingAction != null || manager.state.value.isBusy) return@setOnClickListener
+            pendingAction = "sync"
+            updateBusy(manager.state.value)
             scope.launch {
-                val updated = withContext(Dispatchers.IO) { manager.reverifyOnline() }
-                renderState(updated)
-                onStateUpdated?.invoke()
+                try {
+                    val updated = withContext(Dispatchers.IO) { manager.reverifyOnline() }
+                    if (dialog.isShowing) renderState(updated)
+                    onStateUpdated?.invoke()
+                } finally {
+                    pendingAction = null
+                    if (dialog.isShowing) renderState(manager.state.value)
+                }
             }
         }
 
         clearBtn.setOnClickListener {
+            if (pendingAction != null || manager.state.value.isBusy) return@setOnClickListener
             manager.clearLicense()
             renderState(manager.state.value)
             onStateUpdated?.invoke()
@@ -300,9 +352,11 @@ object VipLicenseSheet {
         }
         dialog.setOnDismissListener {
             liveCollector.cancel()
+            onDismiss?.invoke()
         }
 
         renderState(manager.tickRemaining())
+        addSheetFeedback(col)
         scroll.addView(col)
         dialog.setContentView(scroll)
         dialog.show()

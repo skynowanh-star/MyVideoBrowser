@@ -29,6 +29,7 @@ import kotlin.math.abs
 class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     var onExit: () -> Unit = {}
+    var onControlsHidden: () -> Unit = {}
     var onTogglePlay: () -> Unit = {}
     var onPauseRequest: () -> Unit = {}
     var onSeekTo: (Double) -> Unit = {}
@@ -424,6 +425,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private fun closeMenu() {
         menuScroll.visibility = View.GONE
         menuScrim.visibility = View.GONE
+        onControlsHidden()
     }
 
     private fun cycleRate() {

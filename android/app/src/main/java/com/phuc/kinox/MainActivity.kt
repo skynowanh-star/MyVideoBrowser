@@ -155,7 +155,9 @@ class MainActivity : AppCompatActivity() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var homeVipBadge: TextView? = null
     private var vipStateCollectorJob: Job? = null
-    @Volatile private var lastOnlineReverifyMs = 0L
+    private var lastOnlineReverifyMs = 0L
+    private var validatedLicenseNetwork: Network? = null
+    private var licenseRecoveryJob: Job? = null
 
     private fun updateHomeVipBadge() {
         val badge = homeVipBadge ?: return
@@ -235,11 +237,18 @@ class MainActivity : AppCompatActivity() {
         val cm = getSystemService(ConnectivityManager::class.java)
         if (cm?.let { it.getNetworkCapabilities(it.activeNetwork) }
                 ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return
-        val now = System.currentTimeMillis()
-        if (!force && now - lastOnlineReverifyMs < 30_000L) return
+        if (licenseRecoveryJob?.isActive == true || licenseManager.state.value.isBusy) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && lastOnlineReverifyMs > 0L && now - lastOnlineReverifyMs < 30_000L) return
         lastOnlineReverifyMs = now
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { licenseManager.reverifyOnline() }
+        licenseRecoveryJob = lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { licenseManager.reverifyOnline() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                licenseManager.refreshOfflineState()
+            }
             applyEffectiveVipState()
         }
     }
@@ -3190,6 +3199,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             }
             networkCallback = null
         }
+        validatedLicenseNetwork = null
         if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
     override fun onStart() {
@@ -3214,8 +3224,18 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                            triggerBackgroundOnlineRecovery(force = false)
+                        lifecycleScope.launch {
+                            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                                if (validatedLicenseNetwork == network) validatedLicenseNetwork = null
+                            } else if (validatedLicenseNetwork != network) {
+                                validatedLicenseNetwork = network
+                                triggerBackgroundOnlineRecovery(force = true)
+                            }
+                        }
+                    }
+                    override fun onLost(network: Network) {
+                        lifecycleScope.launch {
+                            if (validatedLicenseNetwork == network) validatedLicenseNetwork = null
                         }
                     }
                 }

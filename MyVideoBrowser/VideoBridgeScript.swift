@@ -1024,7 +1024,7 @@ enum VideoBridgeScript {
     })();
     """#
 
-    /// ONE Cốc Cốc-style glass pill (PiP | Trình phát) on window.top
+    /// ONE Cốc Cốc-style glass pill (Trình phát thin-line icon + PiP) on window.top
     /// that jumps to the video nearest the viewport centre (playing
     /// first), pinned outside its bottom-right edge — inside for tall
     /// vertical clips. Social feeds keep muted/loop short clips.
@@ -1035,6 +1035,53 @@ enum VideoBridgeScript {
       const AD_REGEX = /(ads?|banner|vast|doubleclick|googlesyndication|popunder|promo)/i;
       const SOCIAL = /(facebook\.com|tiktok\.com|instagram\.com|(^|\.)x\.com|youtube\.com)/i.test(location.hostname);
       let host = null, currentTarget = null, rafId = null;
+      // QA8: nút kính hiện đầy đủ, sau 3s thu nhỏ/mờ, thêm 3s tự ẩn
+      // khi video đang phát; chạm vào khung video hoặc pause thì hiện lại.
+      let pillState = 'visible', dimTimer = null, hideTimer = null;
+      function clearPillTimers() {
+        if (dimTimer) { clearTimeout(dimTimer); dimTimer = null; }
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+      }
+      function applyPillState() {
+        if (!host) return;
+        if (pillState === 'hidden') {
+          host.style.opacity = '0';
+          host.style.transform = 'scale(0.7)';
+          host.style.pointerEvents = 'none';
+          host.style.visibility = 'hidden';
+        } else if (pillState === 'mini') {
+          host.style.opacity = '0.45';
+          host.style.transform = 'scale(0.72)';
+          host.style.pointerEvents = 'auto';
+          host.style.visibility = 'visible';
+        } else {
+          host.style.opacity = '1';
+          host.style.transform = 'scale(1)';
+          host.style.pointerEvents = 'auto';
+          host.style.visibility = 'visible';
+        }
+      }
+      function armPillAutoHide() {
+        clearPillTimers();
+        const t = currentTarget;
+        const playing = t && t.tagName === 'VIDEO' && !t.paused && !t.ended;
+        if (!playing) return; // pause/iframe: giữ nút để bấm
+        dimTimer = setTimeout(() => {
+          dimTimer = null;
+          if (currentTarget !== t || t.paused || t.ended) return;
+          pillState = 'mini'; applyPillState();
+          hideTimer = setTimeout(() => {
+            hideTimer = null;
+            if (currentTarget !== t || t.paused || t.ended) return;
+            pillState = 'hidden'; applyPillState();
+          }, 3000);
+        }, 3000);
+      }
+      function wakePill() {
+        pillState = 'visible';
+        applyPillState();
+        armPillAutoHide();
+      }
       const IS_YT = /(^|\.)youtube\.com$/i.test(location.hostname);
       let lastScrollAt = 0, lastLogAt = 0;
       if (window.__kinoxPillDebug === undefined) window.__kinoxPillDebug = IS_YT;
@@ -1127,10 +1174,12 @@ enum VideoBridgeScript {
         }
         host = document.createElement('div');
         host.setAttribute('data-kinox-pill-host', '1');
-        host.style.cssText = 'position:absolute;z-index:2147483646;pointer-events:auto;display:none;';
+        host.style.cssText = 'position:absolute;z-index:2147483646;pointer-events:auto;display:none;transform-origin:bottom right;transition:opacity .35s ease,transform .35s ease,visibility .35s;will-change:opacity,transform;';
         const shadow = host.attachShadow({ mode: 'open' });
         const pill = document.createElement('div');
-        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:4px 6px;border-radius:999px;background:rgba(20,20,24,0.88);border:1px solid rgba(255,255,255,0.3);box-shadow:0 4px 14px rgba(0,0,0,0.42);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+        // Mẫu chốt 26/12: pill kính mờ (frosted/liquid glass) bo góc mềm,
+        // khung màn hình tối giản + tam giác play nét mảnh 1.5px, không chữ.
+        pill.style.cssText = 'all:initial;display:inline-flex;align-items:center;gap:2px;padding:3px 5px;border-radius:16px;background:linear-gradient(160deg,rgba(255,255,255,0.28),rgba(255,255,255,0.10) 55%,rgba(255,255,255,0.16));-webkit-backdrop-filter:blur(8px) saturate(140%);backdrop-filter:blur(8px) saturate(140%);border:1px solid rgba(255,255,255,0.45);box-shadow:0 4px 16px rgba(0,0,0,0.35),inset 0 1px 0 rgba(255,255,255,0.55),inset 0 -1px 0 rgba(255,255,255,0.12);font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
         const mkBtn = (html, title, mode) => {
           const b = document.createElement('button');
           b.innerHTML = html; b.title = title;
@@ -1140,12 +1189,12 @@ enum VideoBridgeScript {
           }, true);
           return b;
         };
-        const sep = document.createElement('span');
-        sep.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.22);';
+        const sep = document.createElement('div');
+        sep.style.cssText = 'all:initial;width:1px;height:18px;background:rgba(255,255,255,0.28);';
         pill.append(
-          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="#fff"/></svg>', 'Ghim PiP', 'pip'),
+          mkBtn('<svg width="42" height="28" viewBox="0 0 48 32" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4" width="38" height="24" rx="7"/><path d="M20.5 10.8v10.4c0 .8.9 1.3 1.6.9l8.2-5.2c.6-.4.6-1.4 0-1.8l-8.2-5.2c-.7-.4-1.6.1-1.6.9z"/></svg>', 'Trình phát', 'launch'),
           sep,
-          mkBtn('<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span>Trình phát</span>', 'Mở Trình phát KinoX', 'launch')
+          mkBtn('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="3"/><rect x="12" y="11" width="7" height="5" rx="1.5"/></svg>', 'Ghim PiP', 'pip')
         );
         shadow.appendChild(pill);
         document.documentElement.appendChild(host);
@@ -1173,6 +1222,7 @@ enum VideoBridgeScript {
         // Video cuộn khỏi màn hình thì ẩn, không bám dai.
         if (visibleRatio(r) < 0.15) { host.style.display = 'none'; return; }
         host.style.display = 'block';
+        applyPillState();
         const pillW = host.offsetWidth || 148;
         const pillH = host.offsetHeight || 40;
         if (IS_YT || SOCIAL) {
@@ -1212,10 +1262,15 @@ enum VideoBridgeScript {
       function update() {
         ensureHost();
         if (currentTarget && currentTarget.tagName === 'VIDEO' &&
-            !currentTarget.paused && currentTarget.isConnected) {
+            !currentTarget.paused && !currentTarget.ended &&
+            currentTarget.isConnected) {
+          // Đang phát: không quét DOM, chỉ bám khung (mượt, kể cả khi nút đã ẩn).
           placePill(currentTarget.getBoundingClientRect(), false);
           return;
         }
+        if (currentTarget && currentTarget.tagName === 'VIDEO' &&
+            (currentTarget.paused || currentTarget.ended) &&
+            pillState !== 'visible') wakePill();
         let best = null, bestScore = -Infinity;
         const consider = el => {
           if (!isValid(el)) return;
@@ -1225,9 +1280,11 @@ enum VideoBridgeScript {
         const light = collectTargets(false);
         light.forEach(consider);
         if (!best && IS_YT) collectTargets(true).forEach(consider);
+        const targetChanged = best !== currentTarget;
         currentTarget = best;
         debugLog(best, light.length);
-        if (!best) { host.style.display = 'none'; return; }
+        if (!best) { host.style.display = 'none'; clearPillTimers(); return; }
+        if (targetChanged) wakePill();
         const r = best.getBoundingClientRect();
         placePill(r, r.height > r.width * 1.2);
       }
@@ -1257,7 +1314,17 @@ enum VideoBridgeScript {
       }
       ['yt-navigate-finish', 'yt-page-data-updated', 'popstate', 'hashchange']
         .forEach(ev => window.addEventListener(ev, scheduleSoon, { passive: true }));
-      document.addEventListener('play', scheduleSoon, true);
+      document.addEventListener('play', () => { wakePill(); scheduleSoon(); }, true);
+      document.addEventListener('pause', () => { wakePill(); }, true);
+      document.addEventListener('touchstart', (e) => {
+        if (!currentTarget || !currentTarget.isConnected) return;
+        try {
+          const r = currentTarget.getBoundingClientRect();
+          const t = e.touches && e.touches[0];
+          if (t && t.clientX >= r.left && t.clientX <= r.right &&
+              t.clientY >= r.top && t.clientY <= r.bottom) wakePill();
+        } catch(err) {}
+      }, { passive: true, capture: true });
       document.addEventListener('loadedmetadata', scheduleSoon, true);
       let mutTimer = null;
       new MutationObserver(() => {

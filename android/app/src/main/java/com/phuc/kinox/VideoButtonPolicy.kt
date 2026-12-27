@@ -54,3 +54,9 @@ internal object WebCompatibility {
         else -> false
     }
 }
+
+/** The browser is measured below the complete fixed address chrome, even when progress is GONE. */
+internal object BrowserChromeGeometry {
+    fun contentTop(status: Int, gapBefore: Int, pillHeight: Int, progressHeight: Int, gapAfter: Int): Int =
+        status.coerceAtLeast(0) + gapBefore + pillHeight + progressHeight + gapAfter
+}

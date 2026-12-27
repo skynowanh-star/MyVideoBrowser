@@ -32,6 +32,13 @@ class VideoButtonPolicyTest {
         assertEquals(304 to 536, VideoButtonGeometry.inside(0f, 80f, 360f, 800f, 360, 70, 592, 48, 48, 8, 48))
     }
 
+    @Test fun addressChromeReservesProgressAndStableInsets() {
+        assertEquals(82, BrowserChromeGeometry.contentTop(24, 4, 48, 2, 4))
+        assertEquals(58, BrowserChromeGeometry.contentTop(0, 4, 48, 2, 4))
+        assertEquals(106, BrowserChromeGeometry.contentTop(48, 4, 48, 2, 4))
+        assertEquals(174, BrowserChromeGeometry.contentTop(0, 12, 144, 6, 12))
+    }
+
     @Test fun firstPartyCompatibilityDoesNotExemptThirdPartyAds() {
         assertTrue(WebCompatibility.googlePage("www.google.com.vn"))
         assertTrue(WebCompatibility.firstParty("www.google.com.vn", "fonts.gstatic.com"))

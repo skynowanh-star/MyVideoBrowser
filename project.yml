@@ -24,6 +24,8 @@ targets:
       path: MyVideoBrowser/Info.plist
       properties:
         CFBundleDisplayName: KinoX
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSFaceIDUsageDescription: KinoX dùng Face ID để khóa ứng dụng và bảo vệ lịch sử duyệt web của bạn.
         UILaunchScreen: {}
         UIApplicationSceneManifest:
@@ -48,8 +50,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.phuc.myvideobrowser
-        MARKETING_VERSION: "1.2.3"
-        CURRENT_PROJECT_VERSION: "430"
+        MARKETING_VERSION: "1.2.9"
+        CURRENT_PROJECT_VERSION: "436"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

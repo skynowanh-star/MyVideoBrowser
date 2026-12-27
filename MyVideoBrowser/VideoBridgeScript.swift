@@ -1034,6 +1034,13 @@ enum VideoBridgeScript {
       window.__kinoxPillInit = true;
       const AD_REGEX = /(ads?|banner|vast|doubleclick|googlesyndication|popunder|promo)/i;
       const SOCIAL = /(facebook\.com|tiktok\.com|instagram\.com|(^|\.)x\.com|youtube\.com)/i.test(location.hostname);
+      // QA10 Facebook: Watch/Reels phát blob/MSE, src không dùng được.
+      // Nhận diện theo trạng thái <video> đang phát thật, không theo URL.
+      const IS_FB = /(^|\.)facebook\.com$/i.test(location.hostname);
+      function fbPlaying(el) {
+        return IS_FB && el && el.tagName === 'VIDEO' && !el.paused &&
+          !el.ended && el.readyState >= 2;
+      }
       let host = null, currentTarget = null, rafId = null;
       // QA8: nút kính hiện đầy đủ, sau 3s thu nhỏ/mờ, thêm 3s tự ẩn
       // khi video đang phát; chạm vào khung video hoặc pause thì hiện lại.
@@ -1121,6 +1128,11 @@ enum VideoBridgeScript {
       }
       function isValid(el) {
         const r = el.getBoundingClientRect();
+        if (fbPlaying(el)) {
+          // Đang phát thật trên FB: bỏ qua src blob/MSE, class/id
+          // React (dễ dính regex quảng cáo), muted/loop/thời lượng.
+          return r.width >= 160 && r.height >= 90 && visibleRatio(r) >= 0.1;
+        }
         if (r.width < 220 || r.height < 140) return false;
         // YouTube/social watch pages: masthead/overlay che một phần
         // khung nên nới visibleRatio, vẫn giữ ngưỡng kích thước.
@@ -1145,6 +1157,7 @@ enum VideoBridgeScript {
         let sc = -dist + Math.min(r.width * r.height, 400000) / 4000;
         if (el.tagName === 'VIDEO') {
           if (!el.paused && el.currentTime > 0) sc += 1000;
+          if (fbPlaying(el)) sc += 2000;
           if (el === window.__kinoxLastPlayedVideo) sc += 500;
         }
         return sc;
@@ -1231,7 +1244,9 @@ enum VideoBridgeScript {
           // Ưu tiên ngay dưới khung player; không đủ chỗ thì chồng
           // mép dưới trong khung, luôn trên thanh đáy (dự trữ 96px).
           host.style.position = 'fixed';
-          let top = tallVertical ? r.bottom - pillH - 10 : r.bottom + 6;
+          // FB: neo trong góc dưới phải khung video (mẫu Cốc Cốc),
+          // để dưới khung dễ bị thanh đáy/overlay FB che.
+          let top = (tallVertical || IS_FB) ? r.bottom - pillH - 10 : r.bottom + 6;
           if (top + pillH > window.innerHeight - 96) top = r.bottom - pillH - 10;
           host.style.top = Math.max(8, Math.min(top, window.innerHeight - pillH - 96)) + 'px';
           host.style.left = Math.max(8, Math.min(
@@ -1261,6 +1276,16 @@ enum VideoBridgeScript {
       }
       function update() {
         ensureHost();
+        const lastPlayed = window.__kinoxLastPlayedVideo;
+        if (lastPlayed && lastPlayed !== currentTarget &&
+            lastPlayed.isConnected && fbPlaying(lastPlayed) &&
+            isValid(lastPlayed)) {
+          // FB SPA đổi video: bám video vừa phát, không kẹt target cũ.
+          currentTarget = lastPlayed;
+          wakePill();
+          placePill(currentTarget.getBoundingClientRect(), false);
+          return;
+        }
         if (currentTarget && currentTarget.tagName === 'VIDEO' &&
             !currentTarget.paused && !currentTarget.ended &&
             currentTarget.isConnected) {
@@ -1314,15 +1339,26 @@ enum VideoBridgeScript {
       }
       ['yt-navigate-finish', 'yt-page-data-updated', 'popstate', 'hashchange']
         .forEach(ev => window.addEventListener(ev, scheduleSoon, { passive: true }));
-      document.addEventListener('play', () => { wakePill(); scheduleSoon(); }, true);
+      document.addEventListener('play', (e) => {
+        if (e.target && e.target.tagName === 'VIDEO')
+          window.__kinoxLastPlayedVideo = e.target;
+        wakePill(); scheduleSoon();
+      }, true);
       document.addEventListener('pause', () => { wakePill(); }, true);
       document.addEventListener('touchstart', (e) => {
-        if (!currentTarget || !currentTarget.isConnected) return;
         try {
-          const r = currentTarget.getBoundingClientRect();
           const t = e.touches && e.touches[0];
-          if (t && t.clientX >= r.left && t.clientX <= r.right &&
-              t.clientY >= r.top && t.clientY <= r.bottom) wakePill();
+          if (!t) return;
+          if (currentTarget && currentTarget.isConnected) {
+            const r = currentTarget.getBoundingClientRect();
+            if (t.clientX >= r.left && t.clientX <= r.right &&
+                t.clientY >= r.top && t.clientY <= r.bottom) {
+              wakePill(); return;
+            }
+          }
+          // FB: chưa bám được target (blob/MSE) thì chạm màn hình
+          // quét lại một lần rồi hiện nút, không polling nặng.
+          if (IS_FB) { wakePill(); scheduleSoon(); }
         } catch(err) {}
       }, { passive: true, capture: true });
       document.addEventListener('loadedmetadata', scheduleSoon, true);

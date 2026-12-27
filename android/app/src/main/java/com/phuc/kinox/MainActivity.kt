@@ -91,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var incognitoIcon: ImageView
     private lateinit var tabCountLabel: TextView
     private lateinit var webContainer: FrameLayout
+    private lateinit var addressBackdrop: View
     private var nextEpisodeUrl: String? = null
     private var theaterPlaying = false
     private val videoButtonCycle = VideoButtonCycle()
@@ -151,6 +152,16 @@ class MainActivity : AppCompatActivity() {
     private var autoPlayFromHistory = false
     private var autoPlayTimeout: Runnable? = null
     private var lastFallbackUrl = ""
+    private class NavigationState {
+        val guard = LinkRewriteGuard()
+        var sourceHost: String? = null
+        var committedHttp: String? = null
+        var recoveryIssued = false
+        var lastNoticeAt = -10_000L
+        fun begin() { guard.reset(); recoveryIssued = false }
+    }
+    private val navigationStates = java.util.WeakHashMap<WebView, NavigationState>()
+    private fun navigationState(view: WebView) = navigationStates.getOrPut(view) { NavigationState() }
     private var lastSave = 0L
     private val rimOverlays = mutableListOf<RimOverlayView>()
     private val antiAdblockHintedHosts = mutableSetOf<String>()
@@ -276,8 +287,8 @@ class MainActivity : AppCompatActivity() {
         root = FrameLayout(this).apply { clipChildren = false; clipToPadding = false
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Theme.bgTop(this@MainActivity), Theme.bgBottom(this@MainActivity))) }
-        webContainer = FrameLayout(this)
-        root.addView(webContainer, 0, FrameLayout.LayoutParams(-1, -1))
+        webContainer = FrameLayout(this).apply { clipChildren = true; clipToPadding = true }
+        root.addView(webContainer, 0, FrameLayout.LayoutParams(-1, -1, Gravity.TOP or Gravity.LEFT))
         val firstTab = BrowserTab(webView = createWebView(incognito = false), isIncognito = false)
         TabManager.tabs.clear(); TabManager.add(firstTab)
         webView = firstTab.webView
@@ -312,7 +323,8 @@ class MainActivity : AppCompatActivity() {
                 runCatching { RemoteBlocklist.refresh() }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            // Keep the browser viewport below stable chrome even during system bar transitions.
+            val bars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             statusInset = bars.top; navInset = bars.bottom; cutoutInset = maxOf(bars.left, bars.right)
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             layoutBars()
@@ -686,6 +698,8 @@ class MainActivity : AppCompatActivity() {
         // chạm ô Home để nhập (urlField focus) hoặc đã vào web (hideHome).
         if (::addressBar.isInitialized && onHome && !(::urlField.isInitialized && urlField.hasFocus()))
             addressBar.visibility = View.GONE
+        if (::addressBackdrop.isInitialized) addressBackdrop.visibility =
+            if (onHome || theater || customView != null) View.GONE else View.VISIBLE
         if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         updateShield(); updateTabButton()
@@ -787,6 +801,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildAddressBar() {
+        addressBackdrop = View(this).apply {
+            setBackgroundColor(Theme.bgTop(this@MainActivity)); isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        root.addView(addressBackdrop, FrameLayout.LayoutParams(-1, 0, Gravity.TOP))
         addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false; clipToPadding = false; translationZ = dp(10).toFloat() }
         val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             elevation = dp(4).toFloat(); translationZ = dp(4).toFloat()
@@ -1290,7 +1309,8 @@ class MainActivity : AppCompatActivity() {
         immersiveVideo(window)
     }
     private fun exitFullscreen() {
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        // Match the edge-to-edge root installed in onCreate; layoutBars owns the insets.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 28) {
             val attrs = window.attributes
             attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
@@ -1333,9 +1353,10 @@ class MainActivity : AppCompatActivity() {
     }
     private fun layoutBars() {
         val fullscreen = theater || customView != null
-        val topSafe = if (statusInset > 0) statusInset else dp(24)
-        val navSafe = if (navInset > 0) navInset else dp(24)
-        val topPad = topSafe + dp(56)
+        val topSafe = statusInset.coerceAtLeast(0)
+        val navSafe = navInset.coerceAtLeast(0)
+        // Reserve the entire 48dp pill + 2dp progress row + top/bottom gutters.
+        val topPad = BrowserChromeGeometry.contentTop(topSafe, dp(4), dp(48), dp(2), dp(4))
         val botPad = navSafe + dp(70)
         (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -1349,6 +1370,11 @@ class MainActivity : AppCompatActivity() {
         val margin = if (fullscreen) 0 else topPad
         val lp = webContainer.layoutParams as FrameLayout.LayoutParams
         if (lp.topMargin != margin) { lp.topMargin = margin; webContainer.layoutParams = lp }
+        if (::addressBackdrop.isInitialized) {
+            val chromeLp = addressBackdrop.layoutParams as FrameLayout.LayoutParams
+            if (chromeLp.height != topPad) { chromeLp.height = topPad; addressBackdrop.layoutParams = chromeLp }
+            addressBackdrop.visibility = if (fullscreen || home.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
         webContainer.setPadding(0, 0, 0, 0)
         TabManager.tabs.forEach { if (it.webView.paddingTop != 0) it.webView.setPadding(0, 0, 0, 0) }
         home.setPadding(0, topPad, 0, botPad)
@@ -1358,6 +1384,7 @@ class MainActivity : AppCompatActivity() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(Theme.bgTop(this), Theme.bgBottom(this)))
         root.background = grad; home.background = grad
+        if (::addressBackdrop.isInitialized) addressBackdrop.setBackgroundColor(Theme.bgTop(this))
         window.statusBarColor = Theme.bgTop(this); window.navigationBarColor = Theme.bg(this)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = !Theme.dark(this@MainActivity)
@@ -1621,22 +1648,105 @@ class MainActivity : AppCompatActivity() {
     // ---------- Navigation ----------
     private fun ensureScheme(s: String): String {
         val t = s.trim()
-        return if (t.startsWith("http://") || t.startsWith("https://")) t else "https://$t"
+        return if (LinkRouter.isHttp(t)) t else "https://$t"
+    }
+    // Preserve HTTPS share links, fragments and ports; only retain the existing mobile-host preference.
+    private fun browserAddress(raw: String): String {
+        val u = Uri.parse(raw)
+        if (u.port != -1 || u.userInfo != null) return raw
+        val host = u.host.orEmpty().lowercase()
+        val mobile = when (host) {
+            "www.youtube.com", "youtube.com" -> "m.youtube.com"
+            "www.facebook.com", "web.facebook.com", "facebook.com" ->
+                if (u.path.orEmpty().startsWith("/share/")) null else "m.facebook.com"
+            else -> null
+        }
+        return if (mobile == null) raw else u.buildUpon().authority(mobile).build().toString()
+    }
+    // Only browser navigations use this router; media requests and license traffic are untouched.
+    private fun routeNotice(view: WebView, message: String) {
+        val state = navigationState(view)
+        val now = android.os.SystemClock.uptimeMillis()
+        if (::webView.isInitialized && view === webView && now - state.lastNoticeAt >= 2000L) {
+            state.lastNoticeAt = now
+            toast(message)
+        }
+    }
+    private fun recoverUnknownScheme(view: WebView) {
+        val state = navigationState(view)
+        // Only a late WebView error needs recovery; normal override keeps the page without a reload.
+        if (state.recoveryIssued) return
+        state.recoveryIssued = true
+        view.stopLoading()
+        val prior = state.committedHttp
+        if (prior != null && LinkRouter.isHttp(prior)) {
+            val history = view.copyBackForwardList()
+            val previous = if (history.currentIndex > 0) history.getItemAtIndex(history.currentIndex - 1)?.url else null
+            if (previous == prior && view.canGoBack()) view.goBack() else view.loadUrl(prior)
+            if (view === webView) urlField.setText(prior)
+        } else if (view === webView) {
+            currentPageUrl = ""; showHome()
+        }
+    }
+    private fun handleCustomNavigation(view: WebView, raw: String, explicit: Boolean = false, lateError: Boolean = false): Boolean {
+        if (LinkRouter.isHttp(raw)) return false
+        val state = navigationState(view)
+        val decision = LinkRouter.route(raw, state.sourceHost ?: Uri.parse(view.url.orEmpty()).host, explicit)
+        if (decision is LinkRouter.Decision.Rewrite) {
+            val now = android.os.SystemClock.uptimeMillis()
+            var target = decision.url
+            // If Facebook attempts the same app link again, try its other web host once.
+            val fresh = state.guard.allow(target, now)
+            if (!fresh || target == view.url) {
+                val alternate = LinkRouter.facebookAlternate(target)
+                if (alternate == null || alternate == view.url || !state.guard.allow(alternate, now)) {
+                    routeNotice(view, "Không thể mở liên kết này trên web. Vui lòng thử lại.")
+                    if (lateError) recoverUnknownScheme(view)
+                    return true
+                }
+                target = alternate
+            }
+            if (lateError) view.stopLoading()
+            state.sourceHost = Uri.parse(target).host
+            if (::webView.isInitialized && view === webView) urlField.setText(target)
+            view.loadUrl(target)
+            return true
+        }
+        routeNotice(view, "Liên kết này chưa được hỗ trợ trên web.")
+        if (lateError) recoverUnknownScheme(view)
+        return true
     }
     private fun navigate(input: String) {
         val t = input.trim(); if (t.isBlank()) return
+        val state = navigationState(webView)
+        state.begin()
+        if (LinkRouter.hasExplicitScheme(t) && !LinkRouter.isHttp(t)) {
+            // Avoid hiding Home or changing the current page for an unsupported scheme.
+            if (LinkRouter.route(t, state.sourceHost, true) is LinkRouter.Decision.Rewrite) {
+                hideHome(); suggestBox.visibility = View.GONE
+            }
+            handleCustomNavigation(webView, t, explicit = true)
+            urlField.clearFocus()
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(urlField.windowToken, 0)
+            return
+        }
         hideHome(); suggestBox.visibility = View.GONE
-        val url = if (t.contains(".") && !t.contains(" ")) normalizeUrl(ensureScheme(t))
-                  else "https://www.google.com/search?q=" + Uri.encode(t)
+        val url = if (LinkRouter.isHttp(t) || (t.contains(".") && !t.contains(" "))) {
+            browserAddress(ensureScheme(t))
+        } else "https://www.google.com/search?q=" + Uri.encode(t)
+        state.sourceHost = Uri.parse(url).host
         urlField.setText(url); webView.loadUrl(url)
         urlField.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
             .hideSoftInputFromWindow(urlField.windowToken, 0)
     }
     private fun openHistoryUrl(url: String) {
+        if (!LinkRouter.isHttp(url)) { navigate(url); return }
+        navigationState(webView).begin()
         hideHome(); autoPlayFromHistory = true
         resetDetectedVideos()
-        val target = normalizeUrl(url); urlField.setText(target)
+        val target = browserAddress(url); urlField.setText(target)
         toast("Đang mở lại video...")
         webView.stopLoading(); webView.loadUrl(target)
         autoPlayTimeout?.let { handler.removeCallbacks(it) }
@@ -1773,7 +1883,7 @@ class MainActivity : AppCompatActivity() {
         // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
         val probe = """(function() {
           var v = window.__kinoxBestVideo || window.__kinoxLastPlayedVideo || document.querySelector('video');
-          if (v && (v.currentSrc || v.src) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100)) return JSON.stringify({type: 'direct'});
+          if (v && (v.currentSrc || v.src || (v.readyState>=2&&v.videoWidth>0)) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100)) return JSON.stringify({type: 'direct'});
           var iframes = Array.from(document.querySelectorAll('iframe'));
           var best = iframes.filter(f => f.src && f.src.startsWith('http') && f.clientWidth>=120 && f.clientHeight>=68 && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
                             .sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
@@ -1822,7 +1932,17 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Throwable) { }
                     return super.shouldInterceptRequest(view, request)
                 }
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val req = request ?: return false
+                    if (!req.isForMainFrame) return !LinkRouter.allowedFrameScheme(req.url.scheme)
+                    if (LinkRouter.isHttp(req.url.toString())) {
+                        if (view != null) navigationState(view).sourceHost = req.url.host
+                        return false
+                    }
+                    return view?.let { handleCustomNavigation(it, req.url.toString(), explicit = req.hasGesture()) } ?: true
+                }
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    if (url != null && !LinkRouter.isHttp(url)) return
                     view?.evaluateJavascript(theaterWebJs(startAt), null)
                     val lv = AdBlockManager.levelFor(url)
                     if (lv != AdBlockLevel.OFF) {
@@ -1886,7 +2006,7 @@ class MainActivity : AppCompatActivity() {
             var all=[];
             try{
               Array.from(doc.querySelectorAll('video')).forEach(function(q){
-                if(q.currentSrc||q.src||q.querySelector('source'))all.push({v:q,frames:frames});
+                if(q.currentSrc||q.src||q.querySelector('source')||(q.readyState>=2&&q.videoWidth>0))all.push({v:q,frames:frames});
               });
               Array.from(doc.querySelectorAll('iframe')).forEach(function(f){
                 try{if(f.contentDocument)all=all.concat(find(f.contentDocument,frames.concat(f),depth+1));}catch(e){}
@@ -1906,7 +2026,8 @@ class MainActivity : AppCompatActivity() {
             if(!v||!v.isConnected){
               var list=find(document,[],0);
               list.sort(function(a,b){
-                function score(x){var r=x.v.getBoundingClientRect();return (x.v.paused?0:1e9)+(x.v.readyState>=2?1e8:0)+r.width*r.height;}
+                function score(x){var r=x.v.getBoundingClientRect();var fb=/(^|\.)facebook\.com$/i.test(location.hostname);
+                return (fb&&x.v===window.__kinoxBestVideo?1e12:0)+(x.v.paused?0:1e9)+(x.v.readyState>=2?1e8:0)+r.width*r.height;}
                 return score(b)-score(a);
               });
               if(!list.length)return;
@@ -2180,7 +2301,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         @JavascriptInterface fun videoRect(l: Double, t: Double, r: Double, b: Double,
-                                           iw: Double, ih: Double, playing: Boolean, identity: String, frame: Boolean) {
+                                           iw: Double, ih: Double, playing: Boolean, identity: String, frame: Boolean, touched: Boolean) {
             runOnUiThread {
                 if (!active()) return@runOnUiThread
                 if (frame && detectedVideos.isEmpty()) return@runOnUiThread
@@ -2194,6 +2315,7 @@ class MainActivity : AppCompatActivity() {
                 if (changed) refreshBlurState()
                 if (buttonAllowed()) {
                     videoButtonCycle.observe(identity, videoRectAt)
+                    if (touched) videoButtonCycle.touch(videoRectAt)
                     renderVideoButton()
                 }
             }
@@ -2281,10 +2403,46 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           return /(^|[^a-z0-9])(bet|88|club)([^a-z0-9]|$)/.test(s);}
         function srcOf(v){return v.currentSrc||v.src||'';}
         var IS_YT=/(^|\.)youtube\.com$/i.test(location.hostname);
+        var IS_FB=/(^|\.)facebook\.com$/i.test(location.hostname);
+        function fbWatchPage(){return IS_FB&&(/(^|\/)(watch|reels?|videos?)(\/|$)/i.test(location.pathname)||/^\/share\/(v|r)(\/|$)/i.test(location.pathname));}
+        // Use the rendered video area, not the letterboxed full-frame wrapper.
+        function fbContentRect(v){
+          var r=v.getBoundingClientRect(),fit=getComputedStyle(v).objectFit;
+          if((fit==='contain'||fit==='scale-down')&&v.videoWidth>0&&v.videoHeight>0&&r.width>0&&r.height>0){
+            var scale=Math.min(r.width/v.videoWidth,r.height/v.videoHeight);
+            if(fit==='scale-down')scale=Math.min(1,scale);
+            var w=v.videoWidth*scale,h=v.videoHeight*scale;
+            var pos=getComputedStyle(v).objectPosition;
+            if(pos==='50% 50%'||pos==='center center'){
+              var x=r.left+(r.width-w)/2,y=r.top+(r.height-h)/2;
+              return {left:x,top:y,right:x+w,bottom:y+h,width:w,height:h};
+            }
+          }
+          return r;
+        }
+        function fbVisibleRatio(r){
+          if(r.width<=0||r.height<=0)return 0;
+          return Math.max(0,Math.min(r.right,innerWidth)-Math.max(r.left,0))*
+            Math.max(0,Math.min(r.bottom,innerHeight)-Math.max(r.top,0))/(r.width*r.height);
+        }
+        function fbEligible(v){
+          if(!fbWatchPage()||!v.isConnected||v.readyState<2||v.videoWidth<=0||v.videoHeight<=0)return false;
+          var r=fbContentRect(v);
+          if(r.width<120||r.height<68||fbVisibleRatio(r)<0.3)return false;
+          var s=srcOf(v);
+          // Avoid explicit third-party ad sources; Blob/MSE or a rendered first-party frame needs no direct URL.
+          if(s&&s.indexOf('blob:')!==0){
+            try{var h=new URL(s,location.href).hostname;
+              if(!/(^|\.)(facebook\.com|fbcdn\.net|fbsbx\.com)$/i.test(h)&&adUrl(s))return false;
+            }catch(e){return false;}
+          }
+          return !v.paused||v.currentTime>0||window.__kinoxLastPlayedVideo===v;
+        }
         var lastScrollAt=0,lastPerfIdx=0;
         window.addEventListener('scroll',function(){lastScrollAt=Date.now();},{passive:true,capture:true});
         function ytWatchPage(){return !IS_YT||/^\/(watch|shorts|live|embed)/.test(location.pathname);}
         function isAdBanner(v,total){
+          if(fbWatchPage())return !fbEligible(v);
           var r=v.getBoundingClientRect();
           if(r.width<220||r.height<130)return true;
           if(r.height>0&&r.width/r.height>3.2)return true;
@@ -2311,7 +2469,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
           return Math.max(0,bot-top)/r.height;
         }
         function scoreVideo(v){
-          var vr=visibleRatio(v),score=0;
+          var vr=fbWatchPage()?fbVisibleRatio(fbContentRect(v)):visibleRatio(v),score=0;
           if(!v.paused&&v.currentTime>0&&vr>0.3)score+=200;
           if(window.__kinoxLastPlayedVideo===v&&vr>0.2)score+=150;
           if(vr>=0.5)score+=100;
@@ -2354,12 +2512,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         var of=window.fetch;
         if(!COMPAT)window.fetch=function(u){try{maybeReport(typeof u==='string'?u:u.url);}catch(e){}return of.apply(this,arguments);};
         var lastRectKey='',rectRaf=0,rectSent=0,videoIds=new WeakMap(),seq=0;
-        function reportRect(force){
+        function reportRect(force,tap){
           try{
             var all=Array.from(document.querySelectorAll('video'));
             var valid=all.filter(function(v){return !isAdBanner(v,all.length);});
             var best=null,bs=-1e9;
-            valid.forEach(function(v){var r=v.getBoundingClientRect();
+            valid.forEach(function(v){var r=fbWatchPage()?fbContentRect(v):v.getBoundingClientRect();
               var sc=scoreVideo(v)+Math.min(r.width*r.height/10000,120);
               if(sc>bs){bs=sc;best=v;}});
             var frame=false;
@@ -2370,17 +2528,22 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             }
             if(!best||!ytWatchPage()){if(force===true||lastRectKey!=='gone'){lastRectKey='gone';
               try{KinoXBridge.videoRectGone();}catch(e){}}return;}
-            var r=best.getBoundingClientRect();
-            if(!videoIds.has(best))videoIds.set(best,++seq);
-            var identity=location.pathname+location.search+'#'+videoIds.get(best);
+            var r=fbWatchPage()&&!frame?fbContentRect(best):best.getBoundingClientRect();
+            if(tap&&(tap.clientX<r.left||tap.clientX>r.right||tap.clientY<r.top||tap.clientY>r.bottom))return;
+            if(fbWatchPage()&&!frame)window.__kinoxBestVideo=best;
+            var src=srcOf(best),old=videoIds.get(best);
+            if(!old||(fbWatchPage()&&src&&old.src!==src))videoIds.set(best,{id:++seq,src:src});
+            var identity=location.pathname+location.search+'#'+videoIds.get(best).id;
             var key=[identity,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),
               best.paused?0:1].join(',');
             if(force!==true&&key===lastRectKey&&Date.now()-rectSent<3500)return;lastRectKey=key;rectSent=Date.now();
             KinoXBridge.videoRect(r.left,r.top,r.right,r.bottom,
-              window.innerWidth,window.innerHeight,!frame&&!best.paused&&best.currentTime>0,identity,frame);
+              window.innerWidth,window.innerHeight,!frame&&!best.paused&&best.readyState>=2,identity,frame,!!tap);
           }catch(e){}
         }
         window.__kinoxRect=function(){reportRect(true);};
+        // Re-open the same 3s + 3s cycle from a genuine tap even after a late MSE mount.
+        if(IS_FB)document.addEventListener('click',function(e){if(e.isTrusted&&fbWatchPage())reportRect(true,e);},true);
         var lastRectAt=0;
         function rectSoon(){var n=Date.now();if(rectRaf||n-lastRectAt<150)return;lastRectAt=n;
           rectRaf=requestAnimationFrame(function(){rectRaf=0;reportRect();});}
@@ -2617,16 +2780,35 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             return true
         }
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-            val url = request?.url?.toString() ?: return false
+            val req = request ?: return false
+            val url = req.url.toString()
+            if (!req.isForMainFrame) return !LinkRouter.allowedFrameScheme(req.url.scheme)
+            if (!LinkRouter.isHttp(url)) {
+                if (url == "about:blank") return false
+                if (view == null || view !== webView) return true
+                return handleCustomNavigation(view, url, explicit = req.hasGesture())
+            }
             if (AdBlockManager.levelFor(view?.url) >= AdBlockLevel.MEDIUM && request?.isForMainFrame == true) {
                 val cur = mainDomain(Uri.parse(view?.url ?: "").host)
                 val next = mainDomain(request.url.host)
                 if (cur.isNotBlank() && next.isNotBlank() && cur != next &&
                     AdBlockManager.shouldBlock(url, view?.url)) { toast("Đã chặn 1 trang quảng cáo"); return true }
             }
+            if (view != null) {
+                val state = navigationState(view)
+                if (req.hasGesture() && !req.isRedirect) state.begin()
+                state.sourceHost = req.url.host
+            }
             return false
         }
         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            if (view != null && url != null && url != "about:blank") {
+                if (!LinkRouter.isHttp(url)) {
+                    if (view === webView) handleCustomNavigation(view, url, lateError = true) else view.stopLoading()
+                    return
+                }
+                navigationState(view).sourceHost = Uri.parse(url).host
+            }
             val tab = TabManager.tabs.firstOrNull { it.webView === view }
             if (tab != null && url != null) { tab.url = url }
             if (view !== webView) return
@@ -2644,6 +2826,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             view.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
         }
         override fun onPageFinished(view: WebView?, url: String?) {
+            if (url != null && url != "about:blank" && !LinkRouter.isHttp(url)) return
             val tab = TabManager.tabs.firstOrNull { it.webView === view }
             if (tab != null && url != null) {
                 tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
@@ -2695,11 +2878,18 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
+            if (view != null && url != null && LinkRouter.isHttp(url)) {
+                navigationState(view).committedHttp = url
+            }
             if (view === webView) view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame != true) return
             val code = error?.errorCode ?: return
+            if (code == ERROR_UNSUPPORTED_SCHEME && view != null && view === webView) {
+                handleCustomNavigation(view, request.url.toString(), lateError = true)
+                return
+            }
             if (code == ERROR_CONNECT || code == ERROR_TIMEOUT || code == ERROR_HOST_LOOKUP || code == ERROR_FAILED_SSL_HANDSHAKE) {
                 val url = request.url.toString()
                 if (BypassManager.effectiveMode() == BypassMode.DPI && licenseManager.hasBypassProxyRelay() && lastFallbackUrl != url) {
@@ -2810,13 +3000,17 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
         override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
             val href = view?.hitTestResult?.extra
+            if (href != null && !LinkRouter.isHttp(href)) {
+                if (isUserGesture && view === webView) handleCustomNavigation(webView, href, explicit = true)
+                return false
+            }
             if (AdBlockManager.levelFor(webView.url) >= AdBlockLevel.MEDIUM && href != null) {
                 val cur = mainDomain(Uri.parse(webView.url ?: "").host)
                 val next = mainDomain(Uri.parse(href).host)
                 if (cur.isNotBlank() && next.isNotBlank() && cur != next) {
                     toast("Đã chặn 1 trang quảng cáo"); return false
                 }
-                hideHome(); webView.loadUrl(normalizeUrl(href)); return false
+                hideHome(); webView.loadUrl(browserAddress(href)); return false
             }
             return false
         }
@@ -2826,6 +3020,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             customView = view; customCallback = callback
             floatingBtn.visibility = View.GONE; addressBar.visibility = View.GONE
             toolbarWrap.visibility = View.GONE; suggestBox.visibility = View.GONE
+            layoutBars()
             theaterContainer.setBackgroundColor(Color.BLACK)
             theaterContainer.setPadding(0, 0, 0, 0)
             theaterContainer.visibility = View.VISIBLE

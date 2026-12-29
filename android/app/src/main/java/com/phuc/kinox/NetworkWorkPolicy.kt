@@ -3,7 +3,11 @@ package com.phuc.kinox
 /** OS link capability is a hint, not a speed test or a promise of ISP speed. */
 internal data class NetworkProfile(val strong: Boolean, val constrained: Boolean)
 internal data class PlayerBufferProfile(val minMs: Int, val maxMs: Int, val startMs: Int,
-                                        val rebufferMs: Int, val maxBytes: Int, val prioritizeTime: Boolean)
+                                        val rebufferMs: Int, val maxBytes: Int, val prioritizeTime: Boolean) {
+    // A data class otherwise emits a diagnostic field/value string in DEX.
+    // Keep value equality/copy semantics but never serialize buffer diagnostics.
+    override fun toString(): String = "PlayerBufferProfile"
+}
 
 internal fun networkProfile(validated: Boolean, unmetered: Boolean, downstreamKbps: Int,
                             lowResources: Boolean): NetworkProfile =

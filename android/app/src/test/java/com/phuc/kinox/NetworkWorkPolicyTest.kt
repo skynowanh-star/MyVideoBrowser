@@ -28,6 +28,8 @@ class NetworkWorkPolicyTest {
         val offline = playerBufferProfile(true, strong)
         assertEquals(700, offline.startMs)
         assertEquals(1200, offline.rebufferMs)
+        assertEquals("PlayerBufferProfile", offline.toString())
+        assertEquals(offline, offline.copy())
     }
 
     @Test fun noPostFrameFallbackForBoundedTransientRetry() {

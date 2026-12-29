@@ -44,6 +44,15 @@ final class GlassBackdropView: UIView {
         }
     }
 
+    /// Optional fixed corner radius for non-pill surfaces (browser menu).
+    var fixedCornerRadius: CGFloat? {
+        didSet { setNeedsLayout() }
+    }
+    private(set) var usesNativeGlass = false
+    // Cache the system style so slider edits within the same style do
+    // not recreate the visual effect during every drag frame.
+    private var nativeClearStyle: Bool?
+    private var nativeTintStep: Int?
     private let blurView = UIVisualEffectView(effect: nil)
     private let tintOverlay = UIView()
     private let refractionSheenLayer = CAGradientLayer()
@@ -160,7 +169,7 @@ final class GlassBackdropView: UIView {
     /// bars controller when scrolling settles.
     var scrollFrostBoost: CGFloat = 0 {
         didSet {
-            if mode == .liquidGlass {
+            if mode == .liquidGlass, !usesNativeGlass {
                 blurView.alpha = min(0.9, baseBlurAlpha + scrollFrostBoost)
             }
         }
@@ -172,7 +181,12 @@ final class GlassBackdropView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let radius = bounds.height / 2
+        let radius = min(fixedCornerRadius ?? bounds.height / 2,
+                         min(bounds.width, bounds.height) / 2)
+        if #available(iOS 26.0, *), usesNativeGlass {
+            blurView.cornerConfiguration = .corners(radius: .fixed(Double(radius)))
+            return
+        }
         layer.cornerRadius = radius
         blurView.layer.cornerRadius = radius
         blurView.layer.masksToBounds = true
@@ -193,26 +207,72 @@ final class GlassBackdropView: UIView {
         let verticalRect = bounds.insetBy(dx: 1.4, dy: 1.4)
         verticalMaskLayer.path = UIBezierPath(
             roundedRect: verticalRect,
-            cornerRadius: max(0, verticalRect.height / 2)
+            cornerRadius: max(0, radius - 1.4)
         ).cgPath
 
         let innerRect = bounds.insetBy(dx: 1.8, dy: 1.8)
         innerHairlineLayer.frame = bounds
         innerHairlineLayer.path = UIBezierPath(
             roundedRect: innerRect,
-            cornerRadius: max(0, innerRect.height / 2)
+            cornerRadius: max(0, radius - 1.8)
         ).cgPath
     }
 
     private func applyMode() {
+        // The iOS 26 SDK is now used by the existing CI workflow. Use
+        // the same real system refraction as the native player, not
+        // alpha-blended blur. The user's transparency preference picks
+        // clear vs regular on modern iOS; legacy keeps its continuous
+        // slider. Low-power/video/thermal mode always avoids live blur.
+        if #available(iOS 26.0, *), mode == .liquidGlass {
+            let clearStyle = GlassTransparency.value >= 60
+            // A small, quantized tint preserves the user's slider
+            // without alpha-blending the native effect. Keep light
+            // attenuation deliberately subtle to retain lens detail.
+            let tintStep = Int((100 - GlassTransparency.value) / 5)
+            if !usesNativeGlass || nativeClearStyle != clearStyle || nativeTintStep != tintStep {
+                let effect = UIGlassEffect(style: clearStyle ? .clear : .regular)
+                effect.isInteractive = false
+                if tintStep > 0 {
+                    effect.tintColor = UIColor.black.withAlphaComponent(CGFloat(tintStep) * 0.006)
+                }
+                blurView.effect = effect
+                nativeClearStyle = clearStyle
+                nativeTintStep = tintStep
+            }
+            usesNativeGlass = true
+            blurView.alpha = 1
+            layer.cornerRadius = 0
+            clipsToBounds = false
+            blurView.layer.cornerRadius = 0
+            blurView.layer.masksToBounds = false
+            tintOverlay.isHidden = true
+            refractionSheenLayer.isHidden = true
+            outerRimLayer.isHidden = true
+            verticalRimLayer.isHidden = true
+            innerHairlineLayer.isHidden = true
+            setNeedsLayout()
+            return
+        }
+
+        if usesNativeGlass {
+            usesNativeGlass = false
+            nativeClearStyle = nil
+            nativeTintStep = nil
+            if #available(iOS 26.0, *) {
+                blurView.cornerConfiguration = .corners(radius: .fixed(0))
+            }
+        }
+        clipsToBounds = true
+        refractionSheenLayer.isHidden = false
+        outerRimLayer.isHidden = false
+        verticalRimLayer.isHidden = false
+        innerHairlineLayer.isHidden = false
+        setNeedsLayout()
         switch mode {
         case .liquidGlass:
-            // Adaptive ultra-thin material: light over light pages,
-            // dark over dark pages, so web content scrolls visibly
-            // blurred under the bars instead of solid black. The
-            // dynamic iOS 26 glass class is deliberately not used:
-            // resolved at runtime without the iOS 26 SDK it renders
-            // opaque black on device.
+            // iOS 16–25 retains the original continuously adjustable
+            // material and manually drawn rim.
             blurView.effect = UIBlurEffect(
                 style: .systemUltraThinMaterial
             )

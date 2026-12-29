@@ -10,7 +10,10 @@ import UIKit
 /// icons and labels are never dimmed by the blur alpha.
 final class LiquidGlassView: UIView {
 
+    enum NativeStyle { case clear, regular }
+
     let contentView = UIView()
+    private(set) var usesNativeGlass = false
 
     private let blurView = UIVisualEffectView(
         effect: UIBlurEffect(style: .systemUltraThinMaterial)
@@ -31,12 +34,48 @@ final class LiquidGlassView: UIView {
     init(
         cornerRadius: CGFloat,
         blurAlpha: CGFloat = 0.30,
-        tintColor: UIColor = UIColor.white.withAlphaComponent(0.03)
+        tintColor: UIColor = UIColor.white.withAlphaComponent(0.03),
+        nativeStyle: NativeStyle? = nil,
+        interactive: Bool = false
     ) {
         glassCornerRadius = cornerRadius
         super.init(frame: .zero)
 
         backgroundColor = .clear
+        // Player chrome opts in to system glass on iOS 26. Keep the
+        // existing material for other callers and iOS 16–25.
+        if #available(iOS 26.0, *), let nativeStyle {
+            usesNativeGlass = true
+            let effect: UIGlassEffect
+            switch nativeStyle {
+            case .clear: effect = UIGlassEffect(style: .clear)
+            case .regular: effect = UIGlassEffect(style: .regular)
+            }
+            effect.isInteractive = interactive
+            blurView.effect = effect
+            blurView.cornerConfiguration = .corners(radius: .fixed(Double(cornerRadius)))
+            blurView.alpha = 1
+            blurView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(blurView)
+            contentView.translatesAutoresizingMaskIntoConstraints = false
+            blurView.contentView.addSubview(contentView)
+            // Pin to the wrapper, not the UIKit-managed intermediate
+            // contentView frame, so intrinsic capsule widths can resolve.
+            NSLayoutConstraint.activate([
+                blurView.topAnchor.constraint(equalTo: topAnchor),
+                blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                contentView.topAnchor.constraint(equalTo: topAnchor),
+                contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                contentView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+            // System glass supplies the rim, refraction and highlights.
+            // No manual stroke, opacity blend or clipping on this path.
+            return
+        }
+
         layer.cornerRadius = cornerRadius
         layer.masksToBounds = true
 
@@ -115,6 +154,7 @@ final class LiquidGlassView: UIView {
     }
 
     private func applyRimColors() {
+        guard !usesNativeGlass else { return }
         if isRimHighlighted {
             rimGradientLayer.colors = [
                 UIColor.white.withAlphaComponent(0.95).cgColor,
@@ -132,6 +172,7 @@ final class LiquidGlassView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard !usesNativeGlass else { return }
         // Frame-based layers follow bounds on every rotation/resize.
         sheenLayer.frame = bounds
         rimGradientLayer.frame = bounds

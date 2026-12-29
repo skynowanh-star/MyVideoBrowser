@@ -136,11 +136,23 @@ class MainActivity : AppCompatActivity() {
     private var theaterReady = false
     private var theaterStartedAt = 0L
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        resumeBrowserAfterNative()
+        val handoff = result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER
+        if (handoff && ::theaterContainer.isInitialized && ::theaterLoading.isInitialized) {
+            // Cover the browser before restoring its suspended media; the same
+            // loading surface is reused by enterTheater below.
+            theaterContainer.setBackgroundColor(Color.BLACK)
+            theaterContainer.visibility = View.VISIBLE
+            theaterLoading.visibility = View.VISIBLE
+            theaterLoading.bringToFront()
+            addressBar.visibility = View.GONE
+            toolbarWrap.visibility = View.GONE
+        }
+        resumeBrowserAfterNative(handoff)
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
-        if (result.resultCode == PlayerActivity.RESULT_FALLBACK_THEATER) {
+        if (handoff) {
             if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Native fallback received")
             val at = result.data?.getDoubleExtra("startAt", videoTime) ?: videoTime
+            toast("Đang chuyển sang chế độ tương thích")
             enterTheater(at)
         } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
             result.data?.getStringExtra("nextUrl")?.let { openNextEpisode(it) }
@@ -749,7 +761,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             try {
                 if (customView != null) { (customView?.parent as? ViewGroup)?.removeView(customView); customView = null; customCallback = null }
-                theater = false; theaterOverlay.hide(); destroyTheaterWebView(); theaterContainer.visibility = View.GONE
+                theater = false; NetworkWorkState.theaterStreaming = false; theaterOverlay.hide(); destroyTheaterWebView(); theaterContainer.visibility = View.GONE
                 floatingBtn.visibility = View.GONE
                 addressBar.visibility = View.VISIBLE; toolbarWrap.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1164,6 +1176,7 @@ class MainActivity : AppCompatActivity() {
         videoButtonCycle.reset(); videoRect = null; videoRectAt = 0; rectRequestedAt = -1000L
         val wasPlaying = videoRectPlaying
         videoRectPlaying = false
+        NetworkWorkState.browserStreaming = false
         if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
         if (wasPlaying && ::addressBar.isInitialized) refreshBlurState()
     }
@@ -1859,16 +1872,17 @@ class MainActivity : AppCompatActivity() {
           window.__kinoxSuspendMedia=function(){stops.forEach(function(f){f();});window.__kinoxSuspendMedia=null;};
         })();
     """.trimIndent()
-    private fun resumeBrowserAfterNative() {
+    private fun resumeBrowserAfterNative(handoff: Boolean = false) {
         nativePlayerOpening = false
         val browser = nativePlayerWebView ?: return
         nativePlayerWebView = null
         runCatching { browser.onResume(); browser.evaluateJavascript("if(window.__kinoxSuspendMedia)window.__kinoxSuspendMedia();",null) }
-        blurEnabledState = null; refreshBlurState()
+        blurEnabledState = null
+        if (!handoff) refreshBlurState()
     }
     private fun enterTheater(startAt: Double) {
         if (theater) return
-        theater = true; theaterStartAt = startAt; theaterReady = false; val attempt = ++theaterAttempt
+        theater = true; NetworkWorkState.theaterStreaming = true; theaterStartAt = startAt; theaterReady = false; val attempt = ++theaterAttempt
         theaterStartedAt = android.os.SystemClock.elapsedRealtime()
         hideHome()
         blurEnabledState = null; refreshBlurState()
@@ -2173,7 +2187,7 @@ class MainActivity : AppCompatActivity() {
             (detectedVideoUrl != null || videoDuration > 0))
             showFloatingBtn() // qua gate feed YouTube
         applyForceDarkAll()
-        theaterPlaying = false; PlaybackControl.stop(this)
+        theaterPlaying = false; NetworkWorkState.theaterStreaming = false; PlaybackControl.stop(this)
     }
     private fun registerTheaterPlayback() {
         PlaybackControl.handler = object : PlaybackControl.Handler {
@@ -2327,7 +2341,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 videoRect = floatArrayOf(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(), iw.toFloat(), ih.toFloat())
                 val changed = videoRectPlaying != playing
-                videoRectPlaying = playing; videoRectAt = android.os.SystemClock.uptimeMillis()
+                videoRectPlaying = playing
+                NetworkWorkState.browserStreaming = playing
+                videoRectAt = android.os.SystemClock.uptimeMillis()
                 if (changed) refreshBlurState()
                 if (buttonAllowed()) {
                     videoButtonCycle.observe(identity, videoRectAt)
@@ -2745,10 +2761,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 if (!::webView.isInitialized || view !== webView) return super.shouldInterceptRequest(view, request)
+                val path = request?.url?.path.orEmpty()
+                val plausibleMedia = path.endsWith(".m3u8", ignoreCase = true) ||
+                    path.endsWith(".mp4", ignoreCase = true) || path.endsWith(".webm", ignoreCase = true)
+                if (!plausibleMedia || request?.isForMainFrame == true || !mediaCandidate(url))
+                    return super.shouldInterceptRequest(view, request)
                 val lower = url.lowercase()
-                // Cổng nhanh: đa số request không phải stream, thoát ngay không regex.
-                val maybeStream = mediaCandidate(url) && request?.isForMainFrame != true
-                if (!maybeStream) return super.shouldInterceptRequest(view, request)
                 val isStream = !lower.startsWith("blob:") &&
                     !IMG_EXT_RE.containsMatchIn(lower) && !isAdVideoUrl(url) &&
                     !STREAM_JUNK_RE.containsMatchIn(lower)
@@ -2845,7 +2863,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             if (url != null && url != "about:blank" && !LinkRouter.isHttp(url)) return
             val tab = TabManager.tabs.firstOrNull { it.webView === view }
             if (tab != null && url != null) {
-                tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url; tab.capture()
+                tab.url = url; tab.title = view?.title?.ifBlank { url } ?: url
+                // Capture on tab switching/opening the tab grid, not the page-load critical path.
             }
             if (view === webView) currentUserAgent = view?.settings?.userAgentString ?: currentUserAgent
             view?.evaluateJavascript(scanIntervalJs() + bridgeJs, null)
@@ -3505,6 +3524,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
     }
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        NetworkWorkState.browserStreaming = false
+        NetworkWorkState.theaterStreaming = false
         if (::licenseManager.isInitialized) licenseManager.onTierChanged = null
         scope.cancel(); destroyTheaterWebView()
         PlaybackControl.stop(this)

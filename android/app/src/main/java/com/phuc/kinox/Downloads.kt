@@ -26,19 +26,20 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.*
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.UUID
 
 data class DownloadItem(
     val id: String = UUID.randomUUID().toString(),
     var title: String,
     var url: String,
-    var localPath: String = "",
-    var sizeBytes: Long = 0,
-    var status: String = "downloading", // downloading | done | error
-    var progress: Int = 0,
+    @Volatile var localPath: String = "",
+    @Volatile var sizeBytes: Long = 0,
+    @Volatile var status: String = "downloading", // downloading | done | error
+    @Volatile var progress: Int = 0,
     var createdAt: Long = System.currentTimeMillis(),
     var headersJson: String = ""
 ) {
@@ -62,18 +63,24 @@ object DownloadManager {
     private val gson = Gson()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var appContext: Context? = null
-    val items = mutableListOf<DownloadItem>()
-    private val jobs = mutableMapOf<String, Job>()
-    var onChanged: (() -> Unit)? = null
+    private var initialized = false
+    val items = CopyOnWriteArrayList<DownloadItem>()
+    private val jobs = ConcurrentHashMap<String, Job>()
+    private val removals = ConcurrentHashMap<String, Job>()
+    private val downloadSlot = Semaphore(1)
+    @Volatile var transferActive = false
+        private set
+    @Volatile var onChanged: (() -> Unit)? = null
 
-    fun init(context: Context) {
+    @Synchronized fun init(context: Context) {
         appContext = context.applicationContext
-        if (items.isNotEmpty()) return
+        if (initialized) return
+        initialized = true
         val json = Prefs.sp.getString("downloads_json", null) ?: return
         try {
             val loaded: MutableList<DownloadItem> =
                 gson.fromJson(json, object : TypeToken<MutableList<DownloadItem>>() {}.type) ?: mutableListOf()
-            loaded.forEach { if (it.status == "downloading") { it.status = "error"; it.progress = 0 } }
+            loaded.forEach { if (it.status == "downloading") it.status = "error" }
             items.addAll(loaded)
         } catch (_: Exception) { }
     }
@@ -81,61 +88,90 @@ object DownloadManager {
         val ctx = appContext ?: throw IllegalStateException("DownloadManager chưa init")
         return File(ctx.filesDir, "KinoXDownloads").apply { mkdirs() }
     }
-    private fun persist() {
+    @Synchronized private fun persist() {
         runCatching { Prefs.sp.edit().putString("downloads_json", gson.toJson(items)).apply() }
         Handler(Looper.getMainLooper()).post { onChanged?.invoke() }
     }
-    fun enqueue(context: Context, title: String, url: String, headers: Map<String, String>): DownloadItem {
+    @Synchronized fun enqueue(context: Context, title: String, url: String, headers: Map<String, String>): DownloadItem {
         init(context)
-        items.firstOrNull { it.url == url && it.status == "done" }?.let { return it }
-        val item = DownloadItem(
+        items.firstOrNull { it.url == url && it.status in listOf("done", "downloading") }?.let { return it }
+        val item = items.firstOrNull { it.url == url && it.status == "error" } ?: DownloadItem(
             title = title.ifBlank { Uri.parse(url).host ?: "Phim đã tải" },
-            url = url,
-            headersJson = gson.toJson(headers)
-        )
-        items.add(0, item); persist()
-        jobs[item.id] = scope.launch {
-            try {
-                if (item.isHls) downloadHls(item, headers) else downloadMp4(item, headers)
-                item.status = "done"; item.progress = 100
-            } catch (e: CancellationException) {
-                item.status = "error"
-            } catch (e: Exception) {
-                item.status = "error"
-            } finally {
-                jobs.remove(item.id); persist()
-            }
-        }
+            url = url
+        ).also { items.add(0, it) }
+        item.headersJson = gson.toJson(headers)
+        startDownload(item, headers)
         return item
     }
-    private fun downloadMp4(item: DownloadItem, headers: Map<String, String>) {
-        val out = File(dir(), item.id + ".mp4")
-        val conn = URL(item.url).openConnection() as HttpURLConnection
-        conn.instanceFollowRedirects = true
-        conn.connectTimeout = 15000; conn.readTimeout = 30000
-        headers.forEach { (k, v) -> if (v.isNotBlank()) conn.setRequestProperty(k, v) }
-        if (headers.keys.none { it.equals("User-Agent", true) })
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) KinoX/3.4.1")
-        conn.connect()
-        if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
-        val total = conn.contentLengthLong
-        var done = 0L; var lastPct = -1
-        conn.inputStream.use { input ->
-            FileOutputStream(out).use { output ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf); if (n <= 0) break
-                    output.write(buf, 0, n); done += n
-                    if (total > 0) {
-                        val pct = (done * 100 / total).toInt().coerceIn(0, 99)
-                        if (pct != lastPct) { lastPct = pct; item.progress = pct; item.sizeBytes = done; persist() }
-                    }
+
+    @Synchronized fun retry(context: Context, item: DownloadItem) {
+        init(context)
+        if (!items.contains(item) || item.status != "error" || jobs.containsKey(item.id)) return
+        val type = object : TypeToken<Map<String, String>>() {}.type
+        val headers = runCatching {
+            gson.fromJson<Map<String, String>>(item.headersJson ?: "", type) ?: emptyMap()
+        }.getOrDefault(emptyMap())
+        startDownload(item, headers)
+    }
+
+    private fun startDownload(item: DownloadItem, headers: Map<String, String>) {
+        item.status = "downloading"; item.progress = 0; item.sizeBytes = 0
+        persist()
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                // A preceding removal of the same HLS cache must finish before reuse.
+                removals[item.url]?.join()
+                downloadSlot.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    transferActive = true
+                    try {
+                        if (item.isHls) downloadHls(item, headers) else downloadMp4(item, headers)
+                        currentCoroutineContext().ensureActive()
+                        item.status = "done"; item.progress = 100
+                    } finally { transferActive = false }
                 }
+            } catch (_: CancellationException) {
+                item.status = "error"
+            } catch (_: Exception) {
+                item.status = "error"
+            } finally {
+                currentCoroutineContext()[Job]?.let { jobs.remove(item.id, it) }
+                persist()
             }
         }
+        jobs[item.id] = job
+        job.start()
+    }
+
+    private suspend fun downloadMp4(item: DownloadItem, headers: Map<String, String>) {
+        val ctx = appContext ?: throw IllegalStateException("no context")
+        val out = File(dir(), item.id + ".mp4")
+        val job = currentCoroutineContext()[Job] ?: throw IllegalStateException("no download job")
+        val initialProfile = NetworkWorkState.snapshot(ctx)
+        var lastAt = 0L
+        var lastPct = -1
+        HttpRangeDownload.download(item.url, headers, out,
+            downloadWorkers(initialProfile, NetworkWorkState.streaming()),
+            object : HttpRangeDownload.Control {
+                override fun active(): Boolean = job.isActive
+                override fun allowParallel(): Boolean =
+                    !NetworkWorkState.streaming() && NetworkWorkState.snapshot(ctx).strong
+            },
+            HttpRangeDownload.Progress { done, total ->
+                item.sizeBytes = done
+                val now = android.os.SystemClock.elapsedRealtime()
+                val pct = if (total > 0) (done.toDouble() * 100.0 / total).toInt().coerceIn(0, 99) else item.progress
+                item.progress = pct
+                // Avoid serializing the whole download list for each small read.
+                if ((pct != lastPct && now - lastAt >= 750L) || now - lastAt >= 3000L) {
+                    lastAt = now; lastPct = pct; persist()
+                }
+            })
+        currentCoroutineContext().ensureActive()
         item.localPath = out.absolutePath; item.sizeBytes = out.length()
     }
-    private fun downloadHls(item: DownloadItem, headers: Map<String, String>) {
+
+    private suspend fun downloadHls(item: DownloadItem, headers: Map<String, String>) {
         val ctx = appContext ?: throw IllegalStateException("no context")
         val factory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -152,31 +188,59 @@ object DownloadManager {
         val cacheFactory = CacheDataSource.Factory()
             .setCache(DownloadCache.get(ctx))
             .setUpstreamDataSourceFactory(factory)
+        // Keep the existing Media3 single executor: do not multiply requests
+        // for master variants whose selected stream keys are not known.
         val downloader = HlsDownloader(mediaItem, cacheFactory)
-        var lastPct = -1
-        downloader.download { _, bytesDownloaded, percent ->
-            item.sizeBytes = bytesDownloaded
-            val pct = if (percent.isNaN()) item.progress else percent.toInt().coerceIn(0, 99)
-            if (pct != lastPct) { lastPct = pct; item.progress = pct; persist() }
-        }
+        var lastAt = 0L; var lastPct = -1
+        try {
+            runInterruptible(Dispatchers.IO) {
+                downloader.download { _, bytesDownloaded, percent ->
+                    item.sizeBytes = bytesDownloaded
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val pct = if (percent.isNaN()) item.progress else percent.toInt().coerceIn(0, 99)
+                    item.progress = pct
+                    if ((pct != lastPct && now - lastAt >= 750L) || now - lastAt >= 3000L) {
+                        lastAt = now; lastPct = pct; persist()
+                    }
+                }
+            }
+        } finally { downloader.cancel() }
+        currentCoroutineContext().ensureActive()
         item.localPath = "hls-cache:" + item.url
         if (item.sizeBytes <= 0) item.sizeBytes = DownloadCache.get(ctx).getCachedBytes(item.url, 0, Long.MAX_VALUE)
     }
-    fun delete(context: Context, item: DownloadItem) {
+
+    @Synchronized fun delete(context: Context, item: DownloadItem) {
         init(context)
-        jobs.remove(item.id)?.cancel()
-        scope.launch {
+        val app = context.applicationContext
+        val running = jobs.remove(item.id)
+        running?.cancel()
+        val previous = removals[item.url]
+        val cleanup = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (item.isHls) {
-                    val mediaItem = MediaItem.Builder().setUri(Uri.parse(item.url))
-                        .setMimeType(MimeTypes.APPLICATION_M3U8).setCustomCacheKey(item.url).build()
-                    val cacheFactory = CacheDataSource.Factory().setCache(DownloadCache.get(context))
-                    HlsDownloader(mediaItem, cacheFactory).remove()
-                } else if (item.localPath.isNotBlank()) File(item.localPath).delete()
+                previous?.join()
+                running?.join()
+                downloadSlot.withPermit {
+                    if (item.isHls) {
+                        val mediaItem = MediaItem.Builder().setUri(Uri.parse(item.url))
+                            .setMimeType(MimeTypes.APPLICATION_M3U8).setCustomCacheKey(item.url).build()
+                        val cacheFactory = CacheDataSource.Factory().setCache(DownloadCache.get(app))
+                        HlsDownloader(mediaItem, cacheFactory).remove()
+                    } else {
+                        val file = File(dir(), item.id + ".mp4")
+                        HttpRangeDownload.removePartial(file)
+                        file.delete()
+                        if (item.localPath.isNotBlank() && item.localPath != file.absolutePath) File(item.localPath).delete()
+                    }
+                }
             } catch (_: Exception) { }
+            finally { currentCoroutineContext()[Job]?.let { removals.remove(item.url, it) } }
         }
+        removals[item.url] = cleanup
         items.remove(item); persist()
+        cleanup.start()
     }
+
     fun fmtSize(bytes: Long): String = when {
         bytes <= 0 -> "—"
         bytes < 1024 * 1024 -> "${bytes / 1024} KB"
@@ -248,7 +312,7 @@ class DownloadsActivity : AppCompatActivity() {
             val status = when (item.status) {
                 "done" -> "${DownloadManager.fmtSize(item.sizeBytes)} • Xem offline"
                 "downloading" -> "Đang tải ${item.progress}% • ${DownloadManager.fmtSize(item.sizeBytes)}"
-                else -> "Tải lỗi — chạm để thử mở, hoặc xóa tải lại"
+                else -> "Tải lỗi • Chạm để thử tải lại"
             }
             texts.addView(label(status, 13f, Theme.sub(this)))
             row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
@@ -273,6 +337,11 @@ class DownloadsActivity : AppCompatActivity() {
     private fun open(item: DownloadItem) {
         if (item.status == "downloading") {
             Toast.makeText(this, "Đang tải ${item.progress}%", Toast.LENGTH_SHORT).show(); return
+        }
+        if (item.status != "done") {
+            DownloadManager.retry(this, item)
+            Toast.makeText(this, "Đang thử tải lại…", Toast.LENGTH_SHORT).show()
+            return
         }
         val stream = if (item.isHls) item.url else item.localPath
         if (!item.isHls && (stream.isBlank() || !File(stream).exists())) {

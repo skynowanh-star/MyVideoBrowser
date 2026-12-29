@@ -60,6 +60,7 @@ final class BrowserGlassMenuView: UIView {
         addSubview(panel)
 
         backdrop.fixedCornerRadius = 26
+        backdrop.prioritizesTextLegibility = true
         backdrop.mode = mode
         backdrop.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(backdrop)
@@ -173,6 +174,19 @@ final class BrowserGlassMenuView: UIView {
             config.imagePadding = 12
             config.titlePadding = 3
             config.baseForegroundColor = .white
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var attributes = incoming
+                attributes.font = UIFontMetrics(forTextStyle: .body).scaledFont(
+                    for: .systemFont(ofSize: 16, weight: .medium))
+                return attributes
+            }
+            config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var attributes = incoming
+                attributes.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+                    for: .systemFont(ofSize: 13, weight: .medium))
+                attributes.foregroundColor = .white
+                return attributes
+            }
             config.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12)
             config.titleLineBreakMode = .byWordWrapping
             config.subtitleLineBreakMode = .byWordWrapping
@@ -186,8 +200,8 @@ final class BrowserGlassMenuView: UIView {
                 button.configuration?.image = UIImage(systemName: "checkmark.circle.fill")
             }
             button.layer.shadowColor = UIColor.black.cgColor
-            button.layer.shadowOpacity = 0.50
-            button.layer.shadowRadius = 3
+            button.layer.shadowOpacity = 0.60
+            button.layer.shadowRadius = 2
             button.layer.shadowOffset = CGSize(width: 0, height: 1)
             button.addAction(UIAction { [weak self] _ in
                 guard let self else { return }

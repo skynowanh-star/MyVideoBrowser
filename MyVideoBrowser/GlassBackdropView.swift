@@ -21,9 +21,10 @@ enum GlassTransparency {
             return stored == 0 ? 68 : min(100, max(10, stored))
         }
         set {
+            let clamped = min(100, max(10, newValue))
+            guard clamped != value else { return }
             UserDefaults.standard.set(
-                min(100, max(10, newValue)),
-                forKey: "pref_glass_transparency")
+                clamped, forKey: "pref_glass_transparency")
             NotificationCenter.default.post(
                 name: .glassTransparencyChanged, object: nil)
         }
@@ -49,10 +50,17 @@ final class GlassBackdropView: UIView {
         didSet { setNeedsLayout() }
     }
     private(set) var usesNativeGlass = false
-    // Cache the system style so slider edits within the same style do
-    // not recreate the visual effect during every drag frame.
+    /// The menu has dense white text and needs a stronger contrast floor.
+    /// The URL/tab bars and settings preview use the clearer lens.
+    var prioritizesTextLegibility = false {
+        didSet {
+            guard prioritizesTextLegibility != oldValue else { return }
+            applyMode()
+        }
+    }
+    // Native refraction stays at full opacity. Only the cheap scrim
+    // changes during a slider drag; no effect recreation per step.
     private var nativeClearStyle: Bool?
-    private var nativeTintStep: Int?
     private let blurView = UIVisualEffectView(effect: nil)
     private let tintOverlay = UIView()
     private let refractionSheenLayer = CAGradientLayer()
@@ -163,7 +171,23 @@ final class GlassBackdropView: UIView {
         applyMode()
     }
 
-    @objc private func transparencyChanged() { applyMode() }
+    @objc private func transparencyChanged() {
+        if usesNativeGlass {
+            applyNativeScrim()
+        } else if mode != .lowPowerScrim {
+            applyMode()
+        }
+    }
+
+    private func applyNativeScrim() {
+        // Map the entire 10–100 range continuously; the native material
+        // stays a real lens, independent of the chosen tint opacity.
+        let density = CGFloat((100 - GlassTransparency.value) / 90)
+        let minimum: CGFloat = prioritizesTextLegibility ? 0.32 : 0.06
+        let maximum: CGFloat = prioritizesTextLegibility ? 0.72 : 0.62
+        tintOverlay.backgroundColor = .black
+        tintOverlay.alpha = minimum + (maximum - minimum) * density
+    }
 
     /// Temporary extra frost while scrolling fast; restored by the
     /// bars controller when scrolling settles.
@@ -185,6 +209,8 @@ final class GlassBackdropView: UIView {
                          min(bounds.width, bounds.height) / 2)
         if #available(iOS 26.0, *), usesNativeGlass {
             blurView.cornerConfiguration = .corners(radius: .fixed(Double(radius)))
+            tintOverlay.layer.cornerRadius = radius
+            tintOverlay.layer.cornerCurve = .continuous
             return
         }
         layer.cornerRadius = radius
@@ -219,26 +245,17 @@ final class GlassBackdropView: UIView {
     }
 
     private func applyMode() {
-        // The iOS 26 SDK is now used by the existing CI workflow. Use
-        // the same real system refraction as the native player, not
-        // alpha-blended blur. The user's transparency preference picks
-        // clear vs regular on modern iOS; legacy keeps its continuous
-        // slider. Low-power/video/thermal mode always avoids live blur.
+        // Use real iOS 26 refraction at full opacity. Choose a stable
+        // native style per surface, not per slider threshold. A rounded
+        // scrim gives a visibly continuous density adjustment and
+        // never changes the opacity of the effect or its foreground.
         if #available(iOS 26.0, *), mode == .liquidGlass {
-            let clearStyle = GlassTransparency.value >= 60
-            // A small, quantized tint preserves the user's slider
-            // without alpha-blending the native effect. Keep light
-            // attenuation deliberately subtle to retain lens detail.
-            let tintStep = Int((100 - GlassTransparency.value) / 5)
-            if !usesNativeGlass || nativeClearStyle != clearStyle || nativeTintStep != tintStep {
+            let clearStyle = !prioritizesTextLegibility
+            if !usesNativeGlass || nativeClearStyle != clearStyle {
                 let effect = UIGlassEffect(style: clearStyle ? .clear : .regular)
                 effect.isInteractive = false
-                if tintStep > 0 {
-                    effect.tintColor = UIColor.black.withAlphaComponent(CGFloat(tintStep) * 0.006)
-                }
                 blurView.effect = effect
                 nativeClearStyle = clearStyle
-                nativeTintStep = tintStep
             }
             usesNativeGlass = true
             blurView.alpha = 1
@@ -246,7 +263,8 @@ final class GlassBackdropView: UIView {
             clipsToBounds = false
             blurView.layer.cornerRadius = 0
             blurView.layer.masksToBounds = false
-            tintOverlay.isHidden = true
+            tintOverlay.isHidden = false
+            applyNativeScrim()
             refractionSheenLayer.isHidden = true
             outerRimLayer.isHidden = true
             verticalRimLayer.isHidden = true
@@ -258,7 +276,7 @@ final class GlassBackdropView: UIView {
         if usesNativeGlass {
             usesNativeGlass = false
             nativeClearStyle = nil
-            nativeTintStep = nil
+            tintOverlay.layer.cornerRadius = 0
             if #available(iOS 26.0, *) {
                 blurView.cornerConfiguration = .corners(radius: .fixed(0))
             }

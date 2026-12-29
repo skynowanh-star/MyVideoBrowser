@@ -203,6 +203,8 @@ final class BrowserSettingsViewController: UIViewController {
         glassSlider.minimumValue = 10
         glassSlider.maximumValue = 100
         glassSlider.value = Float(GlassTransparency.value)
+        glassSlider.accessibilityLabel = "Độ xuyên thấu kính"
+        glassSlider.accessibilityValue = "\(Int(GlassTransparency.value.rounded())) phần trăm"
         glassSlider.addTarget(
             self, action: #selector(glassSliderChanged), for: .valueChanged)
         glassValueLabel.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -289,8 +291,10 @@ final class BrowserSettingsViewController: UIViewController {
     }
 
     @objc private func glassSliderChanged() {
-        GlassTransparency.value = Double(glassSlider.value)
-        glassValueLabel.text = "\(Int(glassSlider.value))%"
+        let value = Double(glassSlider.value.rounded())
+        GlassTransparency.value = value
+        glassValueLabel.text = "\(Int(value))%"
+        glassSlider.accessibilityValue = "\(Int(value)) phần trăm"
         glassPresetSegment.selectedSegmentIndex = -1
     }
 
@@ -300,6 +304,7 @@ final class BrowserSettingsViewController: UIViewController {
         GlassTransparency.value = presets[index]
         glassSlider.value = Float(presets[index])
         glassValueLabel.text = "\(Int(presets[index]))%"
+        glassSlider.accessibilityValue = "\(Int(presets[index])) phần trăm"
         haptic()
     }
 
@@ -670,7 +675,8 @@ final class BrowserSettingsViewController: UIViewController {
         adLevelSegment.isEnabled = adBlockSwitch.isOn
         remoteListField.text = AdBlockManager.shared.remoteListURL
         glassSlider.value = Float(GlassTransparency.value)
-        glassValueLabel.text = "\(Int(GlassTransparency.value))%"
+        glassValueLabel.text = "\(Int(GlassTransparency.value.rounded()))%"
+        glassSlider.accessibilityValue = "\(Int(GlassTransparency.value.rounded())) phần trăm"
         desktopSwitch.isOn = UserDefaults.standard.bool(forKey: "pref_desktop_site")
         faceIDLockSwitch.isOn = AppLockManager.shared.isEnabled
         let introOptions = [60, 85, 90, 120]

@@ -8,7 +8,6 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.RadialGradient
@@ -90,6 +89,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bypassDot: View
     private lateinit var incognitoIcon: ImageView
     private lateinit var tabCountLabel: TextView
+    private lateinit var tabSquare: FrameLayout
     private lateinit var webContainer: FrameLayout
     private lateinit var addressBackdrop: View
     private var nextEpisodeUrl: String? = null
@@ -410,8 +410,12 @@ class MainActivity : AppCompatActivity() {
             blur.setOverlayColor(blurOverlayColor())
             blur.setBlurRadius(blurRadiusFor())
         }
-        // v1.3.3: thanh đáy nền đục hơn hẳn, hết trong suốt đè thumbnail.
-        toolbarBlur?.setOverlayColor(if (Theme.dark(this)) Color.argb(185, 15, 20, 32) else Color.argb(200, 255, 255, 255))
+        // The existing VIP-only, idle backdrop blur gets a softer optical tint.
+        // When blur is disabled, refreshBlurState still uses a denser static fill
+        // to keep the foreground readable over video/scrolling content.
+        toolbarBlur?.setOverlayColor(if (Theme.dark(this))
+            Color.argb((176 - t * 40).toInt(), 15, 20, 30)
+            else Color.argb((200 - t * 32).toInt(), 255, 255, 255))
         rimOverlays.forEach { it.transparency = t }
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
         val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -456,44 +460,22 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bottomPaint)
         }
     }
-    /** Viền sáng gradient mảnh 1dp chồng trên BlurView, dưới foreground, không chặn chạm. */
+    /** Static optical rim on top of the existing toolbar blur (below icons). */
     private inner class RimOverlayView(private val radiusDp: Int) : View(this@MainActivity) {
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.2f * resources.displayMetrics.density
+        var transparency: Float = effectiveGlassTransparency() / 100f
+            set(v) {
+                field = v.coerceIn(0.10f, 1.0f)
+                background?.alpha = (255f * (1.15f - field * 0.28f)).toInt().coerceIn(160, 255)
+            }
+        init {
+            isClickable = false; isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            elevation = 0f; translationZ = dp(1).toFloat(); rimOverlays.add(this)
+            refreshPalette()
         }
-        private val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 0.5f * resources.displayMetrics.density
-            color = Color.argb(110, 255, 255, 255)
-        }
-        private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        /** Đồng bộ slider xuyên thấu: kính càng trong, viền/khúc xạ càng dịu. */
-        var transparency: Float = Prefs.glassTransparency / 100f
-            set(v) { field = v.coerceIn(0.10f, 1.0f); invalidate() }
-        init { isClickable = false; isFocusable = false
-            elevation = 0f; translationZ = dp(1).toFloat(); rimOverlays.add(this) }
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            rimPaint.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
-                intArrayOf(Color.argb(210, 255, 255, 255), Color.argb(65, 255, 255, 255),
-                    Color.argb(140, 255, 255, 255)),
-                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
-            refractionPaint.shader = LinearGradient(0f, 0f, w.toFloat(), 0f,
-                intArrayOf(Color.argb(52, 255, 255, 255), Color.TRANSPARENT,
-                    Color.TRANSPARENT, Color.argb(52, 255, 255, 255)),
-                floatArrayOf(0f, 0.28f, 0.72f, 1f), Shader.TileMode.CLAMP)
-        }
-        override fun onDraw(canvas: Canvas) {
-            val edgeAlpha = (255f * (1.34f - transparency * 0.5f)).toInt().coerceIn(90, 255)
-            rimPaint.alpha = edgeAlpha; innerPaint.alpha = edgeAlpha; refractionPaint.alpha = edgeAlpha
-            val inset = rimPaint.strokeWidth / 2f
-            val r = dp(radiusDp).toFloat()
-            val rect = RectF(inset, inset, width - inset, height - inset)
-            canvas.drawRoundRect(rect, r, r, refractionPaint)
-            canvas.drawRoundRect(rect, r, r, rimPaint)
-            val ii = inset + 2.2f * resources.displayMetrics.density
-            canvas.drawRoundRect(RectF(ii, ii, width - ii, height - ii), r, r, innerPaint)
+        fun refreshPalette() {
+            background = liquidGlass(this@MainActivity, radiusDp, GlassStyle.RIM_ONLY, Theme.dark(this@MainActivity))
+            background.alpha = (255f * (1.15f - transparency * 0.28f)).toInt().coerceIn(160, 255)
         }
     }
     /** Tắt blur khi video đang phát/máy yếu để tránh rớt FPS/đen video; overlay giữ nguyên. */
@@ -512,7 +494,7 @@ class MainActivity : AppCompatActivity() {
             val isToolbar = blur === toolbarBlur
             blur.setBackgroundColor(when {
                 enabled -> Color.TRANSPARENT
-                isToolbar -> if (Theme.dark(this)) Color.argb(225, 15, 20, 32) else Color.argb(235, 255, 255, 255)
+                isToolbar -> if (Theme.dark(this)) Color.argb(220, 15, 20, 30) else Color.argb(230, 255, 255, 255)
                 isScrolling -> if (Theme.dark(this)) Color.argb(165, 18, 24, 38)
                     else Color.argb(175, 255, 255, 255)
                 else -> blurOverlayColor()
@@ -871,9 +853,10 @@ class MainActivity : AppCompatActivity() {
         setImageResource(iconRes); setColorFilter(Theme.text(this@MainActivity))
         scaleType = ImageView.ScaleType.CENTER_INSIDE
         val pad = dp(14); setPadding(pad, pad, pad, pad)
-        background = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
+        background = glassTouch(this@MainActivity, 27, Theme.dark(this@MainActivity))
         contentDescription = desc
         elevation = dp(4).toFloat()
+        isFocusable = true
         setOnClickListener { click() }
         layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
     }
@@ -891,11 +874,12 @@ class MainActivity : AppCompatActivity() {
         toolbar.addView(navIconBtn(R.drawable.ic_nav_home, "Trang chủ") { showHome() })
         // Nút Đa Tab: khung vuông cố định 22x22dp, không giãn ngang.
         val tabBtn = FrameLayout(this).apply {
-            isClickable = true; contentDescription = "Đa Tab"
+            isClickable = true; isFocusable = true; contentDescription = "Đa Tab"
+            background = glassTouch(this@MainActivity, 27, Theme.dark(this@MainActivity))
             setOnClickListener { showTabGrid() }
             layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
         }
-        val tabSquare = FrameLayout(this).apply {
+        tabSquare = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 cornerRadius = dp(6).toFloat(); setColor(Color.TRANSPARENT)
                 setStroke((1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Theme.text(this@MainActivity))
@@ -911,7 +895,6 @@ class MainActivity : AppCompatActivity() {
         tabBtn.addView(tabSquare, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
         toolbar.addView(tabBtn)
         btnMoreMenu = navIconBtn(R.drawable.ic_nav_more, "Menu tiện ích") { showUtilityMenu() }
-        if (Theme.dark(this)) btnMoreMenu.setColorFilter(Color.WHITE)
         toolbar.addView(btnMoreMenu)
         wrap.addView(toolbar, FrameLayout.LayoutParams(-1, dp(54)))
         wrap.setOnTouchListener { _, _ -> if (barsHidden) { scrollAccum = 0; setBarsHidden(false) }; false }
@@ -922,28 +905,34 @@ class MainActivity : AppCompatActivity() {
     private fun showUtilityMenu() {
         menuOpenFreeze = true; blurEnabledState = null; refreshBlurState()
         glassBackdrops.forEach { it.scrollingFreeze = true }
-        // PopupWindow kính mờ chuẩn iOS: neo ngay trên góc phải nút •••, dùng cả ở Home lẫn WebView.
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+        // Denser glass menu: no extra backdrop capture, readable text and
+        // scrollable rows. It remains anchored above ••• even in landscape.
+        val dark = Theme.dark(this)
+        val titleColor = Theme.text(this)
+        val subtitleColor = if (dark) 0xB8FFFFFF.toInt() else 0xFF475569.toInt()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat(); setColor(Color.parseColor("#F7131822"))
-                setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#59FFFFFF")) } }
+        }
         lateinit var popup: PopupWindow
         fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
-            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(14))
-                isClickable = true
-                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.TRANSPARENT) }
-                setOnClickListener { popup.dismiss(); click() } }
-            r.addView(ImageView(this).apply { setImageResource(icon); setColorFilter(Color.WHITE) },
-                LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(12) })
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isClickable = true; isFocusable = true
+                background = glassTouch(this@MainActivity, 16, dark)
+                setOnClickListener { popup.dismiss(); click() }
+            }
+            r.addView(ImageView(this).apply { setImageResource(icon); setColorFilter(titleColor) },
+                LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(12) })
             val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(label(title, 16f, Color.WHITE))
-            if (subtitle != null) texts.addView(label(subtitle, 11f, Color.parseColor("#99FFFFFF")))
+            texts.addView(label(title, 15f, titleColor))
+            if (subtitle != null) texts.addView(label(subtitle, 12f, subtitleColor))
             r.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
             if (tick) r.addView(ImageView(this).apply {
-                setImageResource(R.drawable.ic_menu_check); setColorFilter(Color.parseColor("#38BDF8")) },
-                LinearLayout.LayoutParams(dp(18), dp(18)))
+                setImageResource(R.drawable.ic_menu_check); setColorFilter(Theme.accent(this@MainActivity)) },
+                LinearLayout.LayoutParams(dp(18), dp(18)).apply { leftMargin = dp(8) })
             col.addView(r)
         }
         // Thứ tự đúng iOS: KinoX VIP / Cài đặt / Ép tối / Máy tính / Vượt chặn / Đã tải / Lịch sử
@@ -990,21 +979,31 @@ class MainActivity : AppCompatActivity() {
             }
             showProxyProfileDialog(pageForQc)
         }
-        val menuWidth = minOf(dp(280), (resources.displayMetrics.widthPixels * 0.62f).toInt())
-        popup = PopupWindow(col, menuWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
-            isFocusable = true; isOutsideTouchable = true; elevation = dp(16).toFloat()
-            setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
-        }
+        val visible = android.graphics.Rect()
+        root.getWindowVisibleDisplayFrame(visible)
+        val anchorPosition = IntArray(2)
+        btnMoreMenu.getLocationOnScreen(anchorPosition)
+        val menuWidth = minOf(dp(320), (visible.width() - dp(24)).coerceAtLeast(dp(160)))
+        val menuMaxHeight = (anchorPosition[1] - visible.top - dp(12)).coerceAtLeast(dp(48))
         col.measure(View.MeasureSpec.makeMeasureSpec(menuWidth, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
-        val xOff = btnMoreMenu.width - menuWidth + dp(24)
-        val yOff = -(col.measuredHeight + btnMoreMenu.height + dp(8))
+        val menuHeight = minOf(col.measuredHeight, menuMaxHeight)
+        val scroll = ScrollView(this).apply {
+            background = liquidGlass(this@MainActivity, 26, GlassStyle.REGULAR, dark)
+            clipToOutline = true
+            isVerticalScrollBarEnabled = false
+            addView(col, FrameLayout.LayoutParams(-1, -2))
+        }
+        popup = PopupWindow(scroll, menuWidth, menuHeight, true).apply {
+            isFocusable = true; isOutsideTouchable = true; elevation = dp(12).toFloat()
+            setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
+        }
         popup.setOnDismissListener {
             menuOpenFreeze = false
             handler.postDelayed({ glassBackdrops.forEach { it.scrollingFreeze = false; it.invalidate() }
                 blurEnabledState = null; refreshBlurState() }, 300)
         }
-        popup.showAsDropDown(btnMoreMenu, xOff, yOff)
+        popup.showAsDropDown(btnMoreMenu, 0, -(menuHeight + btnMoreMenu.height + dp(8)), Gravity.END)
     }
     private fun showAdBlockLevelDialog(page: String) {
         val cur = AdBlockManager.levelFor(page)
@@ -1389,6 +1388,22 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = !Theme.dark(this@MainActivity)
             isAppearanceLightNavigationBars = !Theme.dark(this@MainActivity)
+        }
+        if (::toolbar.isInitialized) {
+            val dark = Theme.dark(this)
+            for (i in 0 until toolbar.childCount) {
+                val child = toolbar.getChildAt(i)
+                if (child is ImageButton) child.setColorFilter(Theme.text(this))
+                child.background = glassTouch(this, 27, dark)
+            }
+            tabCountLabel.setTextColor(Theme.text(this))
+            tabCountLabel.setShadowLayer(if (dark) 4f else 0f, 0f, 1f, Color.argb(115, 0, 0, 0))
+            tabSquare.background = GradientDrawable().apply {
+                cornerRadius = dp(6).toFloat(); setColor(Color.TRANSPARENT)
+                setStroke((1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Theme.text(this@MainActivity))
+            }
+            rimOverlays.forEach { it.refreshPalette() }
+            applyGlassTransparency()
         }
         updateShield()
     }

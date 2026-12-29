@@ -16,8 +16,13 @@ public class HttpRangeDownloadLoopbackTest {
         public boolean active() { return true; }
         public boolean allowParallel() { return true; }
     }; }
-    private static void download(String url, File f, int workers, HttpRangeDownload.Control c) throws IOException {
-        HttpRangeDownload.download(url, Collections.emptyMap(), f, workers, c, (a,b) -> {});
+    private static long download(String url, File f, int workers, HttpRangeDownload.Control c) throws IOException {
+        AtomicLong received = new AtomicLong();
+        HttpRangeDownload.download(url, Collections.emptyMap(), f, workers, c, new HttpRangeDownload.Progress() {
+            public void update(long saved,long total) {}
+            public void transferred(long n) { received.addAndGet(n); }
+        });
+        return received.get();
     }
 
     @Test public void exactBytesFallbackAndResume() throws Exception {
@@ -65,10 +70,10 @@ public class HttpRangeDownloadLoopbackTest {
         File dir = Files.createTempDirectory("kinox-range-test").toFile();
         String base = "http://127.0.0.1:" + server.getAddress().getPort();
         try {
-            File a = new File(dir,"range.mp4"); download(base+"/normal",a,3,allowed());
+            File a = new File(dir,"range.mp4"); assertEquals(data.length + 512L, download(base+"/normal",a,3,allowed()));
             assertArrayEquals(data, Files.readAllBytes(a.toPath()));
             assertEquals(3, segments.get()); assertTrue(peak.get() <= 3);
-            File b = new File(dir,"ignore.mp4"); download(base+"/ignore",b,3,allowed());
+            File b = new File(dir,"ignore.mp4"); assertEquals(data.length, download(base+"/ignore",b,3,allowed()));
             assertArrayEquals(data, Files.readAllBytes(b.toPath())); assertEquals(1, ignored.get());
             File c = new File(dir,"change.mp4"); download(base+"/changed",c,3,allowed());
             assertArrayEquals(data, Files.readAllBytes(c.toPath())); assertEquals(1, changedFull.get());
@@ -82,7 +87,8 @@ public class HttpRangeDownloadLoopbackTest {
             File d = new File(dir,"resume.mp4");
             try { download(base+"/resume",d,2,oneAfterProbe); fail("Expected HTTP 503"); } catch (IOException expected) {}
             assertFalse(d.exists()); assertTrue(new File(d+".range").exists()); assertEquals(1,firstResume.get());
-            failResume.set(false); download(base+"/resume",d,1,allowed());
+            failResume.set(false);
+            assertEquals(data.length - HttpRangeDownload.CHUNK + 512L, download(base+"/resume",d,1,allowed()));
             assertArrayEquals(data, Files.readAllBytes(d.toPath()));
             assertEquals(1,firstResume.get()); assertFalse(new File(d+".range").exists());
         } finally {

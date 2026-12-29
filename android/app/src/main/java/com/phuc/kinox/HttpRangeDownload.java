@@ -27,7 +27,10 @@ final class HttpRangeDownload {
         boolean active();
         boolean allowParallel();
     }
-    interface Progress { void update(long bytes, long total); }
+    interface Progress {
+        void update(long bytes, long total);
+        default void transferred(long payloadBytes) {}
+    }
 
     static final class Range {
         final long start, end, total;
@@ -264,7 +267,7 @@ final class HttpRangeDownload {
                             check(control);
                             int n = input.read(prefix, pos, prefix.length - pos);
                             if (n < 0) throw new EOFException("Truncated range probe");
-                            pos += n;
+                            pos += n; progress.transferred(n);
                         }
                         if (input.read() != -1) throw new UnsupportedRange();
                     }
@@ -294,6 +297,7 @@ final class HttpRangeDownload {
         if (!mediaResponse(c)) throw new IOException("Invalid media response");
         removePartial(out);
         long total = c.getContentLengthLong(), done = 0;
+        progress.update(0, total);
         try (InputStream in = c.getInputStream(); FileOutputStream output = new FileOutputStream(part(out))) {
             byte[] buffer = new byte[128 * 1024];
             for (;;) {
@@ -303,6 +307,7 @@ final class HttpRangeDownload {
                 if (n == 0) continue;
                 if (!control.active()) throw new InterruptedIOException("Download cancelled");
                 if (total >= 0 && n > total - done) throw new IOException("Unexpected media length");
+                progress.transferred(n);
                 output.write(buffer, 0, n);
                 done += n; progress.update(done, total);
             }
@@ -334,7 +339,7 @@ final class HttpRangeDownload {
                             int i = next.getAndIncrement();
                             if (i >= count(identity.total)) return;
                             if (state.has(i)) continue;
-                            chunkWithRetry(root, headers, state, i, control, failure);
+                            chunkWithRetry(root, headers, state, i, control, failure, progress);
                             check(control);
                             synchronized (state) {
                                 state.mark(i);
@@ -369,9 +374,9 @@ final class HttpRangeDownload {
     }
 
     private static void chunkWithRetry(URL root, Map<String, String> headers, State state, int i,
-                                       Control control, AtomicReference<IOException> failure) throws IOException {
+                                       Control control, AtomicReference<IOException> failure, Progress progress) throws IOException {
         for (int attempt = 0; ; attempt++) {
-            try { chunk(root, headers, state, i, control, failure); return; }
+            try { chunk(root, headers, state, i, control, failure, progress); return; }
             catch (UnsupportedRange | HttpFailure e) { throw e; }
             catch (IOException e) {
                 check(control);
@@ -384,7 +389,7 @@ final class HttpRangeDownload {
     }
 
     private static void chunk(URL root, Map<String, String> headers, State state, int i,
-                              Control control, AtomicReference<IOException> failure) throws IOException {
+                              Control control, AtomicReference<IOException> failure, Progress progress) throws IOException {
         Identity id = state.identity;
         long start = i * CHUNK, end = Math.min(id.total - 1, start + CHUNK - 1), expected = end - start + 1;
         HttpURLConnection c = open(root, headers, "bytes=" + start + "-" + end, id.etag, control);
@@ -408,7 +413,7 @@ final class HttpRangeDownload {
                     int n = input.read(buffer, 0, (int) Math.min((long) buffer.length, left));
                     if (n < 0) throw new EOFException("Truncated range");
                     if (n == 0) continue;
-                    f.write(buffer, 0, n); left -= n;
+                    progress.transferred(n); f.write(buffer, 0, n); left -= n;
                 }
                 if (input.read() != -1) throw new UnsupportedRange();
                 f.getFD().sync();

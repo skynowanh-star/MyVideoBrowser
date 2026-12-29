@@ -54,13 +54,16 @@ class TabGridDialog(
     private val activity: MainActivity,
     private val onSelect: (BrowserTab) -> Unit,
     private val onClose: (BrowserTab) -> Unit,
-    private val onNewTab: (Boolean) -> Unit
+    private val onNewTab: (Boolean) -> Unit,
+    private val canUndo: () -> Boolean = { false },
+    private val onUndo: () -> Unit = {}
 ) {
     private var incognito = TabManager.active?.isIncognito ?: false
     private lateinit var dialog: BottomSheetDialog
     private lateinit var gridBox: LinearLayout
     private lateinit var segNormal: Button
     private lateinit var segIncognito: Button
+    private lateinit var undoButton: Button
 
     private fun dp(v: Int) = (v * activity.resources.displayMetrics.density).toInt()
     private fun glass(r: Int, fill: Int) = GradientDrawable().apply {
@@ -100,7 +103,9 @@ class TabGridDialog(
         val scroll = ScrollView(activity)
         gridBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(14), 0, dp(6)) }
         scroll.addView(gridBox)
-        root.addView(scroll, LinearLayout.LayoutParams(-1, dp(430)))
+        val gridHeight = (activity.resources.displayMetrics.heightPixels - dp(190))
+            .coerceIn(dp(96), dp(430))
+        root.addView(scroll, LinearLayout.LayoutParams(-1, gridHeight))
 
         val bottom = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -110,7 +115,14 @@ class TabGridDialog(
             contentDescription = "Tab mới"
             setOnClickListener { dialog.dismiss(); onNewTab(incognito) }
         }, LinearLayout.LayoutParams(dp(56), dp(48)))
-        bottom.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        undoButton = Button(activity).apply {
+            text = "↶ Mở lại tab"
+            textSize = 13f; background = null; setTextColor(Theme.accent(activity))
+            contentDescription = "Mở lại tab thường vừa đóng"
+            setOnClickListener { dialog.dismiss(); onUndo() }
+        }
+        bottom.addView(undoButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+
         bottom.addView(Button(activity).apply {
             text = "Xong"; background = null; setTextColor(Theme.accent(activity)); textSize = 16f
             setOnClickListener { dialog.dismiss() }
@@ -122,6 +134,7 @@ class TabGridDialog(
     }
 
     private fun refresh() {
+        undoButton.visibility = if (!incognito && canUndo()) View.VISIBLE else View.INVISIBLE
         segNormal.background = if (!incognito) glass(9, Theme.card(activity)) else null
         segIncognito.background = if (incognito) glass(9, Theme.card(activity)) else null
         gridBox.removeAllViews()

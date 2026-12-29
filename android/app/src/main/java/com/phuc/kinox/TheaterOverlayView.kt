@@ -45,6 +45,11 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     var onWebButton: (() -> Unit)? = null
     var onNextEpisode: (() -> Unit)? = null
     var onDownload: (() -> Unit)? = null
+    internal var watchingProfile = WatchingProfile()
+    internal var vividAvailable: () -> Boolean = { false }
+    internal var profileVolumeAvailable: () -> Boolean = { false }
+    internal var rememberWatchingSite = false
+    internal var onWatchingProfile: (WatchingProfile) -> Unit = {}
     private var nextEpisodeAvailable = false
     var longPressRate: Float
         get() = Prefs.holdSpeed
@@ -64,7 +69,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private var fillMode = false
     private var repeating = false
     private var selectedRate = 1f
-    private var pickerPanel: PlayerSettingPicker? = null
+    private var pickerPanel: View? = null
     private var pickerReturnToMenu = false
     private var sleepTimer: CountDownTimer? = null
     private var sleepMinutes = 0
@@ -437,7 +442,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         }
         menuLabels[key] = tv
         row.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
-        if (key in listOf("timer", "rate", "hold", "seek")) {
+        if (key in listOf("timer", "rate", "hold", "seek", "profile")) {
             row.addView(TextView(context).apply {
                 text = "›"; textSize = 20f; setTextColor(0xB8FFFFFF.toInt())
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -478,6 +483,9 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
                 showHud("Thời gian tua: $value giây")
             }
         }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(menuRow("profile", R.drawable.ic_menu_settings, "Hồ sơ xem") {
+            showWatchingProfilePicker()
+        }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("download", R.drawable.ic_menu_download, "Tải phim về máy") {
             closeMenu()
             val cb = onDownload
@@ -496,6 +504,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         menuLabels["gesture"]?.text = "Cử chỉ vuốt · ${if (Prefs.swipeGestures) "Bật" else "Tắt"}"
         menuLabels["hold"]?.text = "Tốc độ nhấn giữ (${fmtRate(Prefs.holdSpeed)})"
         menuLabels["seek"]?.text = "Thời gian tua (${Prefs.seekSeconds}s)"
+        menuLabels["profile"]?.text = "Hồ sơ xem · ${watchingProfile.effectiveMode(vividAvailable()).label}"
     }
 
     private fun toggleMenu() {
@@ -521,13 +530,29 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     private fun showPicker(setting: PlayerSetting, initial: Int, apply: (Int) -> Unit) {
         if (pickerPanel != null || locked || webMode) return
+        openPicker(PlayerSettingPicker(context, setting, initial,
+            onCancel = { dismissPicker() },
+            onApply = { value -> apply(value); dismissPicker() }))
+    }
+
+    private fun showWatchingProfilePicker() {
+        if (pickerPanel != null || locked || webMode) return
+        openPicker(WatchingProfilePicker(context, watchingProfile, vividAvailable(),
+            profileVolumeAvailable(), rememberWatchingSite,
+            onCancel = { dismissPicker() },
+            onApply = { value ->
+                watchingProfile = value
+                onWatchingProfile(value)
+                refreshMenuLabels()
+                dismissPicker()
+            }))
+    }
+
+    private fun openPicker(panel: View) {
         pickerReturnToMenu = menuScroll.visibility == View.VISIBLE
         menuScroll.visibility = View.GONE
         menuScrim.visibility = View.VISIBLE
         handler.removeCallbacks(hideRunnable)
-        val panel = PlayerSettingPicker(context, setting, initial,
-            onCancel = { dismissPicker() },
-            onApply = { value -> apply(value); dismissPicker() })
         pickerPanel = panel
         addView(panel, LayoutParams(pickerWidth(width), pickerHeight(height),
             Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(12) })

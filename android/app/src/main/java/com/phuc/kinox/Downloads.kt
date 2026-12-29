@@ -16,6 +16,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import android.os.SystemClock
+import java.util.Locale
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -38,7 +43,8 @@ data class DownloadItem(
     var url: String,
     @Volatile var localPath: String = "",
     @Volatile var sizeBytes: Long = 0,
-    @Volatile var status: String = "downloading", // downloading | done | error
+    @Volatile var totalBytes: Long = 0,
+    @Volatile var status: String = "downloading", // downloading | stopping | paused | done | error
     @Volatile var progress: Int = 0,
     var createdAt: Long = System.currentTimeMillis(),
     var headersJson: String = ""
@@ -68,6 +74,8 @@ object DownloadManager {
     private val jobs = ConcurrentHashMap<String, Job>()
     private val removals = ConcurrentHashMap<String, Job>()
     private val downloadSlot = Semaphore(1)
+    private val meters = ConcurrentHashMap<String, DownloadRateMeter>()
+    @Volatile private var activeId: String? = null
     @Volatile var transferActive = false
         private set
     @Volatile var onChanged: (() -> Unit)? = null
@@ -80,7 +88,9 @@ object DownloadManager {
         try {
             val loaded: MutableList<DownloadItem> =
                 gson.fromJson(json, object : TypeToken<MutableList<DownloadItem>>() {}.type) ?: mutableListOf()
-            loaded.forEach { if (it.status == "downloading") it.status = "error" }
+            loaded.forEach {
+                if (it.status == "downloading" || it.status == "stopping") it.status = "paused"
+            }
             items.addAll(loaded)
         } catch (_: Exception) { }
     }
@@ -94,8 +104,8 @@ object DownloadManager {
     }
     @Synchronized fun enqueue(context: Context, title: String, url: String, headers: Map<String, String>): DownloadItem {
         init(context)
-        items.firstOrNull { it.url == url && it.status in listOf("done", "downloading") }?.let { return it }
-        val item = items.firstOrNull { it.url == url && it.status == "error" } ?: DownloadItem(
+        items.firstOrNull { it.url == url && it.status in listOf("done", "downloading", "stopping") }?.let { return it }
+        val item = items.firstOrNull { it.url == url && it.status in listOf("error", "paused") } ?: DownloadItem(
             title = title.ifBlank { Uri.parse(url).host ?: "Phim đã tải" },
             url = url
         ).also { items.add(0, it) }
@@ -106,7 +116,7 @@ object DownloadManager {
 
     @Synchronized fun retry(context: Context, item: DownloadItem) {
         init(context)
-        if (!items.contains(item) || item.status != "error" || jobs.containsKey(item.id)) return
+        if (!items.contains(item) || item.status !in listOf("error", "paused") || jobs.containsKey(item.id)) return
         val type = object : TypeToken<Map<String, String>>() {}.type
         val headers = runCatching {
             gson.fromJson<Map<String, String>>(item.headersJson ?: "", type) ?: emptyMap()
@@ -115,7 +125,7 @@ object DownloadManager {
     }
 
     private fun startDownload(item: DownloadItem, headers: Map<String, String>) {
-        item.status = "downloading"; item.progress = 0; item.sizeBytes = 0
+        item.status = "downloading"; item.progress = 0; item.sizeBytes = 0; item.totalBytes = 0
         persist()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -123,19 +133,24 @@ object DownloadManager {
                 removals[item.url]?.join()
                 downloadSlot.withPermit {
                     currentCoroutineContext().ensureActive()
-                    transferActive = true
+                    transferActive = true; activeId = item.id
+                    meters[item.id] = DownloadRateMeter(SystemClock.elapsedRealtime())
                     try {
                         if (item.isHls) downloadHls(item, headers) else downloadMp4(item, headers)
                         currentCoroutineContext().ensureActive()
                         item.status = "done"; item.progress = 100
-                    } finally { transferActive = false }
+                    } finally {
+                        transferActive = false; activeId = null
+                        meters.remove(item.id)
+                    }
                 }
             } catch (_: CancellationException) {
-                item.status = "error"
+                if (item.status !in listOf("stopping", "cancelled")) item.status = "error"
             } catch (_: Exception) {
-                item.status = "error"
+                if (item.status !in listOf("stopping", "cancelled")) item.status = "error"
             } finally {
                 currentCoroutineContext()[Job]?.let { jobs.remove(item.id, it) }
+                if (item.status == "stopping") item.status = "paused"
                 persist()
             }
         }
@@ -150,23 +165,36 @@ object DownloadManager {
         val initialProfile = NetworkWorkState.snapshot(ctx)
         var lastAt = 0L
         var lastPct = -1
-        HttpRangeDownload.download(item.url, headers, out,
+        try { HttpRangeDownload.download(item.url, headers, out,
             downloadWorkers(initialProfile, NetworkWorkState.streaming()),
             object : HttpRangeDownload.Control {
                 override fun active(): Boolean = job.isActive
                 override fun allowParallel(): Boolean =
                     !NetworkWorkState.streaming() && NetworkWorkState.snapshot(ctx).strong
             },
-            HttpRangeDownload.Progress { done, total ->
-                item.sizeBytes = done
-                val now = android.os.SystemClock.elapsedRealtime()
-                val pct = if (total > 0) (done.toDouble() * 100.0 / total).toInt().coerceIn(0, 99) else item.progress
-                item.progress = pct
-                // Avoid serializing the whole download list for each small read.
-                if ((pct != lastPct && now - lastAt >= 750L) || now - lastAt >= 3000L) {
-                    lastAt = now; lastPct = pct; persist()
+            object : HttpRangeDownload.Progress {
+                override fun transferred(payloadBytes: Long) {
+                    meters[item.id]?.record(payloadBytes, SystemClock.elapsedRealtime())
+                }
+                override fun update(done: Long, total: Long) {
+                    item.sizeBytes = done
+                    item.totalBytes = if (total > 0) total else 0
+                    val now = SystemClock.elapsedRealtime()
+                    val pct = if (total > 0) (done.toDouble() * 100.0 / total).toInt().coerceIn(0, 99) else 0
+                    item.progress = pct
+                    // No preferences or UI rebuild on each packet/segment read.
+                    if ((pct != lastPct && now - lastAt >= 750L) || now - lastAt >= 3000L) {
+                        lastAt = now; lastPct = pct; persist()
+                    }
                 }
             })
+        } finally {
+            // Sequential bodies are deliberately discarded on cancellation.
+            // Do not display their former byte count as a saved/resumable file.
+            if (!out.isFile && !(File(out.path + ".part").isFile && File(out.path + ".range").isFile)) {
+                item.sizeBytes = 0; item.progress = 0
+            }
+        }
         currentCoroutineContext().ensureActive()
         item.localPath = out.absolutePath; item.sizeBytes = out.length()
     }
@@ -176,6 +204,14 @@ object DownloadManager {
         val factory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15000).setReadTimeoutMs(30000)
+            .setTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                    if (isNetwork) meters[item.id]?.record(bytesTransferred.toLong(), SystemClock.elapsedRealtime())
+                }
+            })
             .apply {
                 headers["User-Agent"]?.let { setUserAgent(it) }
                 setDefaultRequestProperties(headers)
@@ -194,8 +230,9 @@ object DownloadManager {
         var lastAt = 0L; var lastPct = -1
         try {
             runInterruptible(Dispatchers.IO) {
-                downloader.download { _, bytesDownloaded, percent ->
+                downloader.download { contentLength, bytesDownloaded, percent ->
                     item.sizeBytes = bytesDownloaded
+                    item.totalBytes = if (contentLength > 0) contentLength else 0
                     val now = android.os.SystemClock.elapsedRealtime()
                     val pct = if (percent.isNaN()) item.progress else percent.toInt().coerceIn(0, 99)
                     item.progress = pct
@@ -210,9 +247,41 @@ object DownloadManager {
         if (item.sizeBytes <= 0) item.sizeBytes = DownloadCache.get(ctx).getCachedBytes(item.url, 0, Long.MAX_VALUE)
     }
 
+    /** Stop the current transfer. Resume revalidates Range/ETag or retries safely from zero. */
+    @Synchronized fun stop(item: DownloadItem) {
+        if (item.status != "downloading") return
+        val job = jobs[item.id] ?: return
+        item.status = "stopping"; persist()
+        job.cancel()
+        scope.launch {
+            job.join()
+            synchronized(DownloadManager) {
+                jobs.remove(item.id, job)
+                // Also handles a queued job cancelled before its coroutine started.
+                if (item.status == "stopping") { item.status = "paused"; persist() }
+            }
+        }
+    }
+
+    fun isTransferring(item: DownloadItem): Boolean = activeId == item.id && item.status == "downloading"
+
+    fun rate(item: DownloadItem): Double? {
+        if (!isTransferring(item)) return null
+        val meter = meters[item.id] ?: return null
+        val value = meter.sample(SystemClock.elapsedRealtime())
+        return value.takeIf { meter.hasSample }
+    }
+
+    fun canRetry(item: DownloadItem): Boolean =
+        item.status in listOf("paused", "error") && !jobs.containsKey(item.id)
+
+    fun fmtRate(bytesPerSec: Double): String =
+        String.format(Locale.US, "%.2f MB/s", bytesPerSec.coerceAtLeast(0.0) / 1048576.0)
+
     @Synchronized fun delete(context: Context, item: DownloadItem) {
         init(context)
         val app = context.applicationContext
+        item.status = "cancelled"
         val running = jobs.remove(item.id)
         running?.cancel()
         val previous = removals[item.url]
@@ -251,9 +320,15 @@ object DownloadManager {
 
 class DownloadsActivity : AppCompatActivity() {
     private lateinit var listBox: LinearLayout
+    private data class CardViews(val title: TextView, val status: TextView, val details: TextView,
+                                 val progress: ProgressBar, val action: Button)
+    private val cards = linkedMapOf<String, CardViews>()
+    private var displayedIds: List<String>? = null
+    private var resumed = false
     private val handler = Handler(Looper.getMainLooper())
+    private val refreshSoon = Runnable { if (resumed) refresh() }
     private val ticker = object : Runnable {
-        override fun run() { refresh(); handler.postDelayed(this, 1000) }
+        override fun run() { if (resumed) { refresh(); handler.postDelayed(this, 1000) } }
     }
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun label(t: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
@@ -273,74 +348,147 @@ class DownloadsActivity : AppCompatActivity() {
             text = "‹"; textSize = 26f; background = null; setTextColor(Theme.text(this@DownloadsActivity))
             setOnClickListener { finish() }
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
-        head.addView(label("Phim đã tải", 22f, Theme.text(this), true), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(label("Trung tâm tải xuống", 22f, Theme.text(this), true), LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(head)
         val scroll = ScrollView(this)
         listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(14), 0, dp(20)) }
         scroll.addView(listBox)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
-        DownloadManager.onChanged = { runOnUiThread { refresh() } }
         refresh()
     }
-    override fun onResume() { super.onResume(); handler.post(ticker) }
-    override fun onPause() { handler.removeCallbacks(ticker); super.onPause() }
-    override fun onDestroy() { DownloadManager.onChanged = null; super.onDestroy() }
+    override fun onResume() {
+        super.onResume(); resumed = true
+        DownloadManager.onChanged = {
+            if (resumed) { handler.removeCallbacks(refreshSoon); handler.postDelayed(refreshSoon, 250L) }
+        }
+        handler.removeCallbacks(ticker); handler.post(ticker)
+    }
+    override fun onPause() {
+        resumed = false; DownloadManager.onChanged = null
+        handler.removeCallbacks(ticker); handler.removeCallbacks(refreshSoon)
+        super.onPause()
+    }
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
 
     private fun refresh() {
         if (!::listBox.isInitialized) return
-        listBox.removeAllViews()
-        if (DownloadManager.items.isEmpty()) {
-            listBox.addView(label("Chưa có phim nào được tải.\nMở trình phát, bấm menu … → Tải phim về máy.",
-                15f, Theme.sub(this)).apply { gravity = Gravity.CENTER; setPadding(dp(10), dp(60), dp(10), 0) })
-            return
+        val items = DownloadManager.items.toList()
+        val ids = items.map { it.id }
+        // Rebuild only when the actual list changes. Update labels/progress in place.
+        if (displayedIds != ids) {
+            displayedIds = ids; cards.clear(); listBox.removeAllViews()
+            if (items.isEmpty()) {
+                listBox.addView(label("Chưa có phim nào được tải.\nMở trình phát, bấm menu … → Tải phim về máy.",
+                    15f, Theme.sub(this)).apply { gravity = Gravity.CENTER; setPadding(dp(10), dp(60), dp(10), 0) })
+            } else items.forEach { addCard(it) }
         }
-        for (item in DownloadManager.items.toList()) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(16).toFloat(); setColor(Theme.card(this@DownloadsActivity))
-                    setStroke(1, Theme.border(this@DownloadsActivity))
-                }
-                setPadding(dp(16), dp(14), dp(10), dp(14))
-                isClickable = true
-                setOnClickListener { open(item) }
+        items.forEach { item -> cards[item.id]?.let { updateCard(item, it) } }
+    }
+
+    private fun addCard(item: DownloadItem) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat(); setColor(Theme.card(this@DownloadsActivity))
+                setStroke(1, Theme.border(this@DownloadsActivity))
             }
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(label(item.title, 16f, Theme.text(this), true).apply { maxLines = 2 })
-            val status = when (item.status) {
-                "done" -> "${DownloadManager.fmtSize(item.sizeBytes)} • Xem offline"
-                "downloading" -> "Đang tải ${item.progress}% • ${DownloadManager.fmtSize(item.sizeBytes)}"
-                else -> "Tải lỗi • Chạm để thử tải lại"
-            }
-            texts.addView(label(status, 13f, Theme.sub(this)))
-            row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(Button(this).apply {
-                text = "Xóa"; background = null; setTextColor(Color.parseColor("#FF453A"))
-                setOnClickListener {
-                    DownloadManager.delete(this@DownloadsActivity, item)
-                    Toast.makeText(this@DownloadsActivity, "Đã xóa", Toast.LENGTH_SHORT).show()
-                    refresh()
-                }
-            }, LinearLayout.LayoutParams(-2, dp(44)))
-            card.addView(row)
-            if (item.status == "downloading") {
-                card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100; progress = item.progress
-                    progressTintList = android.content.res.ColorStateList.valueOf(Theme.accent(this@DownloadsActivity))
-                }, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(10); rightMargin = dp(6) })
-            }
-            listBox.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+            setPadding(dp(14), dp(12), dp(14), dp(8))
+            isClickable = true
+            setOnClickListener { open(item) }
         }
+        val title = label(item.title, 16f, Theme.text(this), true).apply { maxLines = 2 }
+        val status = label("", 13f, Theme.sub(this)).apply { setPadding(0, dp(6), 0, 0) }
+        val details = label("", 13f, Theme.text(this)).apply { setPadding(0, dp(4), 0, 0) }
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = android.content.res.ColorStateList.valueOf(Theme.accent(this@DownloadsActivity))
+        }
+        card.addView(title); card.addView(status); card.addView(details)
+        card.addView(progress, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(8) })
+        val actions = LinearLayout(this).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        val action = Button(this).apply {
+            background = null; setTextColor(Theme.accent(this@DownloadsActivity)); textSize = 14f
+            minimumHeight = dp(48)
+            setOnClickListener {
+                if (item.status == "downloading") DownloadManager.stop(item)
+                else if (DownloadManager.canRetry(item)) DownloadManager.retry(this@DownloadsActivity, item)
+                refresh()
+            }
+        }
+        actions.addView(action, LinearLayout.LayoutParams(-2, dp(48)))
+        actions.addView(Button(this).apply {
+            text = "Xóa"; background = null; setTextColor(Color.parseColor("#FF453A"))
+            minimumHeight = dp(48)
+            setOnClickListener {
+                DownloadManager.delete(this@DownloadsActivity, item)
+                Toast.makeText(this@DownloadsActivity, "Đã xóa", Toast.LENGTH_SHORT).show()
+                refresh()
+            }
+        }, LinearLayout.LayoutParams(-2, dp(48)))
+        card.addView(actions, LinearLayout.LayoutParams(-1, -2))
+        listBox.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        cards[item.id] = CardViews(title, status, details, progress, action)
+    }
+
+    private fun etaLabel(seconds: Long): String = when {
+        seconds >= 3600L -> "${seconds / 3600}h ${(seconds % 3600) / 60}p"
+        seconds >= 60L -> "${seconds / 60}p ${seconds % 60}s"
+        else -> "${seconds}s"
+    }
+
+    private fun updateCard(item: DownloadItem, views: CardViews) {
+        val size = if (item.sizeBytes <= 0) "0 MB" else DownloadManager.fmtSize(item.sizeBytes)
+        val total = item.totalBytes.takeIf { it > 0 }
+        val active = DownloadManager.isTransferring(item)
+        val rate = if (active) DownloadManager.rate(item) else null
+        val eta = if (active && total != null && rate != null) downloadEtaSeconds(item.sizeBytes, total, rate) else null
+        views.title.text = item.title
+        views.status.text = when (item.status) {
+            "done" -> "Đã tải xong • Xem offline"
+            "downloading" -> if (!active) "Đang chờ tải" else if (total == null) "Đang tải • Chưa rõ tổng kích thước" else "Đang tải ${item.progress}%"
+            "stopping" -> "Đang dừng…"
+            "paused" -> "Đã dừng • Tiếp tục nếu nguồn hỗ trợ"
+            else -> "Tải lỗi • Có thể thử lại"
+        }
+        val amount = if (total != null) "$size / ${DownloadManager.fmtSize(total)}" else size
+        views.details.text = buildString {
+            append(if (item.status == "done") size else "Đã ghi $amount")
+            if (active) {
+                append(" • "); append(if (rate != null) DownloadManager.fmtRate(rate) else "Đang đo tốc độ…")
+                if (eta != null) { append(" • Còn ~"); append(etaLabel(eta)) }
+            } else if (item.status == "paused" || item.status == "error") {
+                append("\nNếu nguồn không hỗ trợ, sẽ tải lại từ đầu.")
+            }
+        }
+        val showProgress = item.status in listOf("downloading", "stopping", "paused", "error")
+        views.progress.visibility = if (showProgress) View.VISIBLE else View.GONE
+        val indeterminate = active && total == null
+        if (views.progress.isIndeterminate != indeterminate) views.progress.isIndeterminate = indeterminate
+        if (!indeterminate && views.progress.progress != item.progress) views.progress.progress = item.progress
+        views.action.visibility = if (item.status in listOf("downloading", "stopping", "paused", "error")) View.VISIBLE else View.GONE
+        views.action.text = when (item.status) {
+            "downloading" -> "Dừng"
+            "stopping" -> "Đang dừng"
+            "paused" -> "Tiếp tục"
+            "error" -> "Thử lại"
+            else -> ""
+        }
+        views.action.isEnabled = item.status == "downloading" || DownloadManager.canRetry(item)
     }
     private fun open(item: DownloadItem) {
-        if (item.status == "downloading") {
-            Toast.makeText(this, "Đang tải ${item.progress}%", Toast.LENGTH_SHORT).show(); return
+        if (item.status == "downloading" || item.status == "stopping") {
+            Toast.makeText(this, if (item.status == "stopping") "Đang dừng tải" else "Đang tải", Toast.LENGTH_SHORT).show()
+            return
         }
         if (item.status != "done") {
-            DownloadManager.retry(this, item)
-            Toast.makeText(this, "Đang thử tải lại…", Toast.LENGTH_SHORT).show()
+            if (DownloadManager.canRetry(item)) {
+                DownloadManager.retry(this, item)
+                Toast.makeText(this, "Đang thử tải lại…", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         val stream = if (item.isHls) item.url else item.localPath

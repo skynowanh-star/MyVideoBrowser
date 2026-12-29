@@ -51,6 +51,9 @@ class PlayerActivity : AppCompatActivity() {
     private var fallbackJob: Job? = null
     private lateinit var playerView: PlayerView
     private lateinit var loading: ProgressBar
+    private lateinit var watchingTint: View
+    private var watchingSite: String? = null
+    private var watchingProfile = WatchingProfile()
     private var attemptStartedAt = 0L
     private var playbackStartedAt = 0L
     private var rebufferStartedAt = 0L
@@ -113,6 +116,8 @@ class PlayerActivity : AppCompatActivity() {
         incognito = intent.getBooleanExtra("incognito", false)
         if (Prefs.appLock) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         pageUrl = intent.getStringExtra("pageUrl") ?: stream; pageTitle = intent.getStringExtra("title") ?: ""
+        watchingSite = watchingSiteHost(pageUrl, incognito || offline)
+        watchingProfile = WatchingProfileStore.load(watchingSite)
         val referer = intent.getStringExtra("referer") ?: pageUrl
         val ua = intent.getStringExtra("ua") ?: ""
         val origin = intent.getStringExtra("origin")?.ifBlank { originOf(referer) } ?: originOf(referer)
@@ -122,6 +127,12 @@ class PlayerActivity : AppCompatActivity() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         playerView = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
+        watchingTint = View(this).apply {
+            isClickable = false; isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = View.GONE
+        }
+        root.addView(watchingTint, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         immersiveVideo(window)
         loading = ProgressBar(this).apply { isIndeterminate = true }
@@ -171,6 +182,7 @@ class PlayerActivity : AppCompatActivity() {
             .setBandwidthMeter(bandwidthMeter)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build(); playerView.player = player
+        applyWatchingProfile(watchingProfile)
         player.setSeekParameters(androidx.media3.exoplayer.SeekParameters(500_000L, 500_000L))
         runCatching { mediaSession = MediaSession.Builder(this, player).build() }
         registerPlaybackControl()
@@ -268,6 +280,16 @@ class PlayerActivity : AppCompatActivity() {
         overlay = TheaterOverlayView(this).apply {
             longPressRate = Prefs.longPressSpeed
             onExit = { closePlayer() }
+            // Native uses the original decoder/SurfaceView. Vivid is unavailable here.
+            watchingProfile = this@PlayerActivity.watchingProfile
+            vividAvailable = { false }
+            profileVolumeAvailable = { true }
+            rememberWatchingSite = watchingSite != null
+            onWatchingProfile = { profile ->
+                this@PlayerActivity.watchingProfile = profile
+                WatchingProfileStore.save(watchingSite, profile)
+                applyWatchingProfile(profile)
+            }
             onControlsHidden = { rehideBars() }
             onTogglePlay = {
                 if (player.playerError != null) {
@@ -334,13 +356,18 @@ class PlayerActivity : AppCompatActivity() {
                     Toast.makeText(this@PlayerActivity, "Đang tải phim về máy…", Toast.LENGTH_SHORT).show()
                     lifecycleScope.launch {
                         var last = -1
-                        while (item.status == "downloading") {
+                        while (item.status == "downloading" || item.status == "stopping") {
                             if (item.progress != last && item.progress % 25 == 0 && item.progress > 0) {
                                 last = item.progress; showHud("Tải phim: ${item.progress}%")
                             }
                             delay(1000)
                         }
-                        showHud(if (item.status == "done") "Đã tải xong" else "Tải phim lỗi")
+                        when (item.status) {
+                            "done" -> showHud("Đã tải xong")
+                            "paused" -> showHud("Đã dừng tải")
+                            "error" -> showHud("Tải phim lỗi")
+                            else -> Unit
+                        }
                     }
                 }
             }
@@ -371,6 +398,13 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(loading, FrameLayout.LayoutParams(loadingSize, loadingSize, Gravity.CENTER))
         preparePlayback()
         handler.post(ticker)
+    }
+
+    private fun applyWatchingProfile(profile: WatchingProfile) {
+        watchingBrightness(window, profile.brightness)
+        watchingTintView(watchingTint, profile.effectiveMode(false))
+        // Per-player volume only; no changes to the system media stream.
+        player.volume = if (profile.volume < 0) 1f else profile.volume / 100f
     }
 
     private fun makeHttpFactory(headers: Map<String, String>, useProxy: Boolean): DataSource.Factory {

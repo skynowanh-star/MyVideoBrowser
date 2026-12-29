@@ -88,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var addressPill: LinearLayout
     private lateinit var bypassDot: View
     private lateinit var incognitoIcon: ImageView
+    private var lastClosedRegularTab: ClosedTabSnapshot? = null
     private lateinit var tabCountLabel: TextView
     private lateinit var tabSquare: FrameLayout
     private lateinit var webContainer: FrameLayout
@@ -133,6 +134,14 @@ class MainActivity : AppCompatActivity() {
     private var theaterAttempt = 0L
     private var theaterTimeout: Runnable? = null
     private lateinit var theaterLoading: ProgressBar
+    private lateinit var theaterWatchingTint: View
+    private var theaterWatchingSite: String? = null
+    private var theaterWatchingProfile = WatchingProfile()
+    private var theaterOriginalBrightness: Float? = null
+    private var theaterProfileVideoAccessible = false
+    private var theaterVividAvailable = false
+    private var theaterVividApplied = false
+    private var lastVividCheckAt = 0L
     private var theaterReady = false
     private var theaterStartedAt = 0L
     private val playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -730,6 +739,12 @@ class MainActivity : AppCompatActivity() {
     private fun closeTab(tab: BrowserTab) {
         val wasActive = tab.id == TabManager.activeId
         val hadIncognito = tab.isIncognito
+        // Never retain incognito URL/title/scroll. Only keep the latest valid regular tab in memory.
+        if (!hadIncognito) {
+            closedTabSnapshot(tab.webView.url ?: tab.url, tab.title,
+                if (wasActive) tab.webView.scrollY else tab.scrollY,
+                tab.homeVisible, false).let { lastClosedRegularTab = it }
+        }
         TabManager.remove(tab)
         runCatching {
             tab.webView.stopLoading(); tab.webView.webChromeClient = null
@@ -750,18 +765,38 @@ class MainActivity : AppCompatActivity() {
         if (wasActive) TabManager.active?.let { switchTab(it) }
         updateTabButton(); syncAddressChrome(); saveSession()
     }
+    private fun reopenClosedRegularTab() {
+        val saved = lastClosedRegularTab ?: return
+        lastClosedRegularTab = null
+        activeTab()?.let { current ->
+            current.capture()
+            current.homeVisible = home.visibility == View.VISIBLE
+            current.scrollY = current.webView.scrollY
+        }
+        val tab = BrowserTab(webView = createWebView(false), isIncognito = false).apply {
+            url = saved.url; title = saved.title
+            scrollY = saved.scrollY; restoredScrollY = saved.scrollY
+            homeVisible = saved.homeVisible
+        }
+        TabManager.add(tab)
+        webContainer.addView(tab.webView, FrameLayout.LayoutParams(-1, -1))
+        switchTab(tab)
+    }
+
     private fun showTabGrid() {
         TabGridDialog(this,
             onSelect = { switchTab(it) },
             onClose = { closeTab(it) },
-            onNewTab = { incog -> newTab(incog) }
+            onNewTab = { incog -> newTab(incog) },
+            canUndo = { lastClosedRegularTab != null },
+            onUndo = { reopenClosedRegularTab() }
         ).show()
     }
     private fun recreateWebViewAfterRendererGone() {
         runOnUiThread {
             try {
                 if (customView != null) { (customView?.parent as? ViewGroup)?.removeView(customView); customView = null; customCallback = null }
-                theater = false; NetworkWorkState.theaterStreaming = false; theaterOverlay.hide(); destroyTheaterWebView(); theaterContainer.visibility = View.GONE
+                theater = false; NetworkWorkState.theaterStreaming = false; endTheaterWatchingProfile(); theaterOverlay.hide(); destroyTheaterWebView(); theaterContainer.visibility = View.GONE
                 floatingBtn.visibility = View.GONE
                 addressBar.visibility = View.VISIBLE; toolbarWrap.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -956,6 +991,8 @@ class MainActivity : AppCompatActivity() {
             openVipSheet()
         }
         row(R.drawable.ic_menu_settings, "Cài đặt") { showSettings() }
+        if (!isIncognitoActive() && lastClosedRegularTab != null)
+            row(R.drawable.ic_nav_history, "Mở lại tab vừa đóng") { reopenClosedRegularTab() }
         row(R.drawable.ic_menu_moon, "Ép nền tối web", null, Prefs.forceDarkWeb) { setForceDark(!Prefs.forceDarkWeb) }
         row(R.drawable.ic_menu_desktop, "Chế độ Máy tính", null, Prefs.desktopSite) { setDesktopSite(!Prefs.desktopSite) }
         val bypassState = when (BypassManager.effectiveMode()) {
@@ -1226,6 +1263,13 @@ class MainActivity : AppCompatActivity() {
     }
     private fun buildTheaterOverlay() {
         theaterOverlay = TheaterOverlayView(this).apply {
+            vividAvailable = { theaterVividAvailable }
+            profileVolumeAvailable = { theaterProfileVideoAccessible && customView == null }
+            onWatchingProfile = { profile ->
+                theaterWatchingProfile = profile
+                WatchingProfileStore.save(theaterWatchingSite, profile)
+                applyTheaterWatchingProfile()
+            }
             onExit = { exitTheater() }
             onControlsHidden = { restoreVideoImmersive() }
             onNextEpisode = { nextEpisodeUrl?.let { openNextEpisode(it) } }
@@ -1267,11 +1311,55 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 0)
             isClickable = false
         }
+        theaterWatchingTint = View(this).apply {
+            isClickable = false; isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = View.GONE
+        }
+        theaterContainer.addView(theaterWatchingTint, FrameLayout.LayoutParams(-1, -1))
         theaterContainer.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
         theaterLoading = ProgressBar(this).apply { visibility = View.GONE }
         theaterContainer.addView(theaterLoading, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
         root.addView(theaterContainer, FrameLayout.LayoutParams(-1, -1))
     }
+    private fun beginTheaterWatchingProfile() {
+        if (theaterOriginalBrightness == null) theaterOriginalBrightness = window.attributes.screenBrightness
+        theaterWatchingSite = watchingSiteHost(webView.url ?: currentPageUrl, isIncognitoActive())
+        theaterWatchingProfile = WatchingProfileStore.load(theaterWatchingSite)
+        theaterOverlay.watchingProfile = theaterWatchingProfile
+        theaterOverlay.rememberWatchingSite = theaterWatchingSite != null
+        theaterProfileVideoAccessible = false
+        theaterVividAvailable = false; theaterVividApplied = false
+        applyTheaterWatchingProfile()
+    }
+
+    private fun applyTheaterWatchingProfile() {
+        val access = theaterProfileVideoAccessible && customView == null
+        theaterVividAvailable = access && Build.VERSION.SDK_INT >= 29 && !NetworkWorkState.snapshot(this).constrained
+        val mode = theaterWatchingProfile.effectiveMode(theaterVividAvailable)
+        watchingBrightness(window, theaterWatchingProfile.brightness,
+            theaterOriginalBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+        watchingTintView(theaterWatchingTint, mode)
+        theaterVividApplied = mode == WatchingMode.VIVID
+        lastVividCheckAt = android.os.SystemClock.elapsedRealtime()
+        if (access) {
+            val target = theaterWebView ?: webView
+            val vivid = if (theaterVividApplied) "true" else "false"
+            val volume = theaterWatchingProfile.volume
+            // Fixed booleans/integers only; never inject arbitrary profile text or URL.
+            target.evaluateJavascript("if(window.__kinoxWatchProfile)window.__kinoxWatchProfile($vivid,$volume);", null)
+        }
+    }
+
+    private fun endTheaterWatchingProfile() {
+        theaterOriginalBrightness?.let { watchingBrightness(window, -1, it) }
+        theaterOriginalBrightness = null
+        if (::theaterWatchingTint.isInitialized) watchingTintView(theaterWatchingTint, WatchingMode.NATURAL)
+        theaterWatchingSite = null; theaterProfileVideoAccessible = false
+        theaterVividAvailable = false; theaterVividApplied = false
+        theaterWatchingProfile = WatchingProfile()
+    }
+
     private fun theaterCmd(type: String, value: Double) {
         val target = theaterWebView ?: webView
         target.evaluateJavascript(
@@ -1897,6 +1985,7 @@ class MainActivity : AppCompatActivity() {
         theaterContainer.setPadding(0, 0, 0, 0)
         theaterContainer.visibility = View.VISIBLE
         enterFullscreen()
+        beginTheaterWatchingProfile()
         theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
         theaterOverlay.updateIntroSkip()
         theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
@@ -2020,7 +2109,42 @@ class MainActivity : AppCompatActivity() {
           if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();
           window.__kinoxTheaterToken=$theaterAttempt;
           var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0, frameReady=false, lastTime=-1, frameAsked=false;
-          var restore=[], cssDocs=[];
+          var restore=[], cssDocs=[], watchRecord=null;
+          var watchVivid=false,watchVolume=-1,watchSet=false;
+          function restoreWatch(){
+            var r=watchRecord;if(!r)return;
+            try{
+              if(r.volumeTouched)r.el.volume=r.volume;
+              if(r.filterTouched){if(r.filter)r.el.style.setProperty('filter',r.filter,r.priority);else r.el.style.removeProperty('filter');}
+            }catch(e){}
+            watchRecord=null;
+          }
+          function applyWatch(){
+            if(!v||!watchSet)return;
+            try{
+              if(watchRecord&&watchRecord.el!==v)restoreWatch();
+              if(!watchRecord&&!watchVivid&&watchVolume<0)return;
+              if(!watchRecord){
+                var computed='none';try{computed=v.ownerDocument.defaultView.getComputedStyle(v).filter;}catch(e){}
+                watchRecord={el:v,filter:v.style.getPropertyValue('filter'),priority:v.style.getPropertyPriority('filter'),
+                    computed:computed,volume:v.volume,volumeTouched:false,filterTouched:false};
+              }
+              var r=watchRecord;
+              if(watchVivid){
+                var old=r.computed&&r.computed!=='none'?r.computed+' ':'';
+                v.style.setProperty('filter',old+'saturate(1.18) contrast(1.04)','important');
+                r.filterTouched=true;
+              }else if(r.filterTouched){
+                if(r.filter)v.style.setProperty('filter',r.filter,r.priority);else v.style.removeProperty('filter');
+                r.filterTouched=false;
+              }
+              if(watchVolume>=0){v.volume=Math.max(0,Math.min(1,watchVolume/100));r.volumeTouched=true;}
+              else if(r.volumeTouched){v.volume=r.volume;r.volumeTouched=false;}
+            }catch(e){}
+          }
+          window.__kinoxWatchProfile=function(vivid,volume){
+            watchSet=true;watchVivid=!!vivid;watchVolume=Number(volume);applyWatch();
+          };
           function remember(el){
             if(!el||restore.some(function(r){return r.el===el;}))return;
             restore.push({el:el,style:el.getAttribute('style'),poster:el.getAttribute('poster'),controls:el.hasAttribute('controls')});
@@ -2072,6 +2196,7 @@ class MainActivity : AppCompatActivity() {
               st.textContent='.ytp-chrome-top,.ytp-chrome-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.vjs-big-play-button,.jw-display,.plyr__controls,.plyr__control--overlaid,.art-controls,.dplayer-controller,video::-webkit-media-controls{display:none!important;pointer-events:none!important}';
               (d.head||d.documentElement).appendChild(st);cssDocs.push(st);
               v.style.setProperty('object-fit','contain','important');armed=true;lastTime=v.currentTime;
+              applyWatch();
                if(v.requestVideoFrameCallback&&!frameAsked){frameAsked=true;var target=v;
                  target.requestVideoFrameCallback(function(){if(v===target&&window.__kinoxTheaterToken===token){frameReady=true;report();}});}
              }
@@ -2096,6 +2221,7 @@ class MainActivity : AppCompatActivity() {
             }catch(e){}
           };
           window.__kinoxRestoreTheater=function(){
+            restoreWatch();window.__kinoxWatchProfile=null;
             cssDocs.forEach(function(st){st.remove();});
             restore.forEach(function(r){
               if(r.style===null)r.el.removeAttribute('style');else r.el.setAttribute('style',r.style);
@@ -2174,6 +2300,7 @@ class MainActivity : AppCompatActivity() {
         theaterLoading.visibility = View.GONE
         val hadTheaterWebView = theaterWebView != null
         theater = false
+        endTheaterWatchingProfile()
         blurEnabledState = null; refreshBlurState()
         theaterOverlay.hide()
         destroyTheaterWebView()
@@ -2213,13 +2340,18 @@ class MainActivity : AppCompatActivity() {
         toast("Đang tải phim về máy…")
         scope.launch {
             var last = -1
-            while (item.status == "downloading") {
+            while (item.status == "downloading" || item.status == "stopping") {
                 if (item.progress != last && item.progress % 25 == 0 && item.progress > 0) {
                     last = item.progress; toast("Tải phim: ${item.progress}%")
                 }
                 delay(1000)
             }
-            toast(if (item.status == "done") "Đã tải xong, xem ở Phim đã tải" else "Tải phim lỗi")
+            when (item.status) {
+                "done" -> toast("Đã tải xong, xem ở Trung tâm tải xuống")
+                "paused" -> toast("Đã dừng tải")
+                "error" -> toast("Tải phim lỗi")
+                else -> Unit
+            }
         }
     }
     private fun scanNextEpisode() {
@@ -2394,13 +2526,24 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface fun state(attempt: Long, time: Double, duration: Double, paused: Boolean, ready: Boolean) {
             runOnUiThread {
                 if (!theater || attempt != theaterAttempt) return@runOnUiThread
+                if (ready && customView == null && !theaterProfileVideoAccessible) {
+                    theaterProfileVideoAccessible = true
+                    if (theaterReady) applyTheaterWatchingProfile()
+                }
                 if (!theaterReady) {
                     if (!ready) return@runOnUiThread
                     theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
                     if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
                     theaterLoading.visibility = View.GONE
                     if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
+                    applyTheaterWatchingProfile()
                     theaterOverlay.visibility = View.VISIBLE; theaterOverlay.bringToFront(); restoreVideoImmersive()
+                }
+                // Only opted-in Vivid triggers a slow thermal/power recheck.
+                val profileNow = android.os.SystemClock.elapsedRealtime()
+                if (theaterVividApplied && profileNow - lastVividCheckAt >= 15000L) {
+                    lastVividCheckAt = profileNow
+                    if (NetworkWorkState.snapshot(this@MainActivity).constrained) applyTheaterWatchingProfile()
                 }
                 videoTime = time; if (duration > 0) videoDuration = duration
                 if (theater) theaterOverlay.update(time, duration, paused)
@@ -3064,6 +3207,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             enterFullscreen()
             if (!theater) {
                 theater = true; theaterReady = true
+                NetworkWorkState.theaterStreaming = true
+                beginTheaterWatchingProfile()
                 theaterLoading.visibility = View.GONE
                 theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
                 webView.evaluateJavascript(theaterJs(0.0), null)

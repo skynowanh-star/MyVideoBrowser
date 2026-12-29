@@ -18,6 +18,7 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
     }
 
     var actions = Actions()
+    var onGlassModeChanged: ((GlassBackdropView.Mode) -> Void)?
     var urlAtBottom = false {
         didSet { updateContentInsets() }
     }
@@ -172,6 +173,7 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
         let mode: GlassBackdropView.Mode = constrained
             ? .lowPowerScrim : .liquidGlass
         backdrops.forEach { $0.mode = mode }
+        onGlassModeChanged?(mode)
     }
 
     /// Web view is full-screen edge-to-edge; insets only reserve
@@ -201,15 +203,24 @@ final class FloatingBrowserBarsController: NSObject, UIScrollViewDelegate {
     func setBarsHidden(_ hidden: Bool, animated: Bool) {
         guard barsHidden != hidden || !animated else { return }
         barsHidden = hidden
-        let addressY: CGFloat = hidden ? (urlAtBottom ? 130 : -110) : 0
-        let bottomY: CGFloat = hidden ? 96 : 0
+        // Native glass must keep its view and ancestors at alpha 1.
+        // Move the whole bar well beyond the safe area on iOS 26.
+        let native: Bool
+        if #available(iOS 26.0, *) { native = true } else { native = false }
+        let addressY: CGFloat = hidden
+            ? (urlAtBottom ? (native ? 220 : 130) : (native ? -180 : -110)) : 0
+        let bottomY: CGFloat = hidden ? (native ? 140 : 96) : 0
+        addressContainer?.isUserInteractionEnabled = !hidden
+        bottomBar?.isUserInteractionEnabled = !hidden
+        addressContainer?.accessibilityElementsHidden = hidden
+        bottomBar?.accessibilityElementsHidden = hidden
         let apply = { [weak self] in
             self?.addressContainer?.transform =
                 CGAffineTransform(translationX: 0, y: addressY)
-            self?.addressContainer?.alpha = hidden ? 0 : 1
+            self?.addressContainer?.alpha = native || !hidden ? 1 : 0
             self?.bottomBar?.transform =
                 CGAffineTransform(translationX: 0, y: bottomY)
-            self?.bottomBar?.alpha = hidden ? 0 : 1
+            self?.bottomBar?.alpha = native || !hidden ? 1 : 0
         }
         guard animated else {
             apply()

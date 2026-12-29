@@ -2248,6 +2248,7 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            theater && ::theaterOverlay.isInitialized && theaterOverlay.dismissMenuIfOpen() -> Unit
             theater -> exitTheater()
             customView != null -> chrome.onHideCustomView()
             home.visibility == View.VISIBLE -> super.onBackPressed()

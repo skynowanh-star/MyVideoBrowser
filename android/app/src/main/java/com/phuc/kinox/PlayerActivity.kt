@@ -697,6 +697,11 @@ class PlayerActivity : AppCompatActivity() {
             WatchHistoryManager.save(pageUrl, pageTitle, player.currentPosition / 1000.0, player.duration / 1000.0)
     }
     private fun rehideBars() { if (!isInPictureInPictureMode && !isFinishing) immersiveVideo(window) }
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (::overlay.isInitialized && overlay.dismissMenuIfOpen()) return
+        super.onBackPressed()
+    }
     override fun onResume() { super.onResume(); rehideBars() }
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus) rehideBars() }
     override fun onPause() { super.onPause(); prefetchJob?.cancel(); saveHistory() }

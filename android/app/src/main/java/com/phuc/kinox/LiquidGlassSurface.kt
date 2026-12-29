@@ -13,6 +13,7 @@ import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -68,6 +69,8 @@ private class LiquidGlassSurface(
     private var gleam: Shader? = null
     private var lowerLight: Shader? = null
     private var rim: Shader? = null
+    private var lensDepth: Shader? = null
+    private var lensInnerRim: Shader? = null
     private var opacity = 255
     private var filter: ColorFilter? = null
     private var r = 0f
@@ -82,29 +85,50 @@ private class LiquidGlassSurface(
         inner.inset(1.7f * density, 1.7f * density)
         val x = shape.left; val y = shape.top
         val w = shape.width().coerceAtLeast(1f); val h = shape.height().coerceAtLeast(1f)
+        val lens = style == GlassStyle.LENS
         val fillColors = when {
-            style == GlassStyle.REGULAR && dark -> intArrayOf(0xEC252730.toInt(), 0xE716181E.toInt(), 0xF21A1C22.toInt())
-            style == GlassStyle.REGULAR -> intArrayOf(0xF8FFFFFF.toInt(), 0xF1F0F3F7.toInt(), 0xF6E0E5ED.toInt())
-            dark -> intArrayOf(0xA62D3038.toInt(), 0x86101318.toInt(), 0xA71C2029.toInt())
-            else -> intArrayOf(0xBBFFFFFF.toInt(), 0xA6F5F7FA.toInt(), 0xAFDBE0E9.toInt())
+            style == GlassStyle.REGULAR && dark -> intArrayOf(0xEC242424.toInt(), 0xE6151518.toInt(), 0xF21B1B20.toInt())
+            style == GlassStyle.REGULAR -> intArrayOf(0xF8FFFFFF.toInt(), 0xF1F3F3F5.toInt(), 0xF6E4E5E8.toInt())
+            lens && dark -> intArrayOf(0x7118181A, 0x63101012, 0x89202022.toInt())
+            dark -> intArrayOf(0x85262628.toInt(), 0x70131315, 0x8E1C1C20.toInt())
+            else -> intArrayOf(0xBBFFFFFF.toInt(), 0xA6F6F6F9.toInt(), 0xAFE4E4E9.toInt())
         }
         fill = LinearGradient(x, y, x + w, y + h, fillColors,
             floatArrayOf(0f, .48f, 1f), Shader.TileMode.CLAMP)
-        // Off-axis highlights emulate a soft lens edge rather than a hard
-        // white border; the center stays darker for icon contrast.
-        val lens = style == GlassStyle.LENS
-        gleam = RadialGradient(x + w * .14f, y - h * .08f, maxOf(h * .88f, w * .34f),
-            intArrayOf(if (lens) 0x80FFFFFF.toInt() else 0x30FFFFFF,
-                if (lens) 0x2BFFFFFF else 0x0CFFFFFF, Color.TRANSPARENT),
-            floatArrayOf(0f, .4f, 1f), Shader.TileMode.CLAMP)
-        lowerLight = RadialGradient(x + w * .86f, y + h * 1.08f, maxOf(h * .78f, w * .26f),
-            intArrayOf(if (lens) 0x65CCD6E5 else 0x24CCD6E5, Color.TRANSPARENT),
-            null, Shader.TileMode.CLAMP)
-        rim = LinearGradient(x, y, x + w, y + h,
-            if (selected) intArrayOf(0xCC38BDF8.toInt(), 0x4538BDF8, 0xCC38BDF8.toInt())
-            else if (dark) intArrayOf(0xA0FFFFFF.toInt(), 0x20FFFFFF, 0x52E4EBF3)
-            else intArrayOf(0xD8FFFFFF.toInt(), 0x2096A6BA, 0x6296A6BA),
-            floatArrayOf(0f, .56f, 1f), Shader.TileMode.CLAMP)
+
+        // Neutral glass with opposing soft specular lobes and inner edge depth.
+        // Gradients are created only when the drawable changes size, never per frame.
+        gleam = RadialGradient(x + w * .20f, y - h * .06f, maxOf(h * .78f, w * .22f),
+            intArrayOf(if (lens) 0xC8FFFFFF.toInt() else 0x55FFFFFF,
+                if (lens) 0x49FFFFFF else 0x18FFFFFF, Color.TRANSPARENT),
+            floatArrayOf(0f, .32f, 1f), Shader.TileMode.CLAMP)
+        lowerLight = RadialGradient(x + w * .78f, y + h * 1.06f, maxOf(h * .62f, w * .18f),
+            intArrayOf(if (lens) 0xB8FFFFFF.toInt() else 0x43FFFFFF,
+                if (lens) 0x35FFFFFF else 0x13FFFFFF, Color.TRANSPARENT),
+            floatArrayOf(0f, .38f, 1f), Shader.TileMode.CLAMP)
+        if (lens) {
+            lensDepth = RadialGradient(x + w / 2f, y + h / 2f, minOf(w, h) / 2f,
+                intArrayOf(0xA4000000.toInt(), 0x74000000, 0x16000000, 0x5A000000, 0x24FFFFFF),
+                floatArrayOf(0f, .47f, .68f, .84f, 1f), Shader.TileMode.CLAMP)
+            lensInnerRim = LinearGradient(x, y, x + w, y + h,
+                intArrayOf(0x5CFFFFFF, 0x98000000.toInt(), 0x0AFFFFFF, 0x9CFFFFFF.toInt()),
+                floatArrayOf(0f, .35f, .62f, 1f), Shader.TileMode.CLAMP)
+        }
+        rim = when {
+            selected -> LinearGradient(x, y, x + w, y + h,
+                intArrayOf(0xE638BDF8.toInt(), 0x5438BDF8, 0xD938BDF8.toInt()),
+                floatArrayOf(0f, .56f, 1f), Shader.TileMode.CLAMP)
+            lens -> SweepGradient(x + w / 2f, y + h / 2f,
+                intArrayOf(0x3AFFFFFF, 0xE5FFFFFF.toInt(), 0x38FFFFFF, 0x16FFFFFF,
+                    0xC9FFFFFF.toInt(), 0x89FFFFFF.toInt(), 0x3AFFFFFF),
+                floatArrayOf(0f, .13f, .34f, .47f, .66f, .82f, 1f))
+            dark -> LinearGradient(x, y, x + w * .18f, y + h,
+                intArrayOf(0xA6FFFFFF.toInt(), 0x26FFFFFF, 0x0DFFFFFF, 0x6EFFFFFF),
+                floatArrayOf(0f, .27f, .62f, 1f), Shader.TileMode.CLAMP)
+            else -> LinearGradient(x, y, x + w * .18f, y + h,
+                intArrayOf(0xE3FFFFFF.toInt(), 0x2796A6BA, 0x0D96A6BA, 0x6296A6BA),
+                floatArrayOf(0f, .27f, .62f, 1f), Shader.TileMode.CLAMP)
+        }
     }
 
     override fun draw(canvas: Canvas) {
@@ -115,18 +139,21 @@ private class LiquidGlassSurface(
             paint.shader = fill
             canvas.drawRoundRect(shape, r, r, paint)
         }
+        if (style == GlassStyle.LENS) {
+            paint.shader = lensDepth
+            canvas.drawRoundRect(shape, r, r, paint)
+        }
         paint.shader = gleam
         canvas.drawRoundRect(shape, r, r, paint)
         paint.shader = lowerLight
         canvas.drawRoundRect(shape, r, r, paint)
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = density
+        paint.strokeWidth = if (style == GlassStyle.LENS) 1.2f * density else density
         paint.shader = rim
         canvas.drawRoundRect(shape, r, r, paint)
         if (style == GlassStyle.LENS && inner.width() > 0 && inner.height() > 0) {
-            paint.strokeWidth = .65f * density
-            paint.shader = null
-            paint.color = Color.argb((32 * opacity / 255), 255, 255, 255)
+            paint.strokeWidth = .85f * density
+            paint.shader = lensInnerRim
             val innerR = (r - 1.7f * density).coerceAtLeast(0f)
             canvas.drawRoundRect(inner, innerR, innerR, paint)
         }

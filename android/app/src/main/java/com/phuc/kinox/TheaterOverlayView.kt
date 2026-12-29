@@ -63,20 +63,21 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private var introSkip = 90
     private var fillMode = false
     private var repeating = false
-    private val rates = floatArrayOf(0.75f, 1f, 1.25f, 1.5f, 2f)
-    private var rateIndex = 1
+    private var selectedRate = 1f
+    private var pickerPanel: PlayerSettingPicker? = null
+    private var pickerReturnToMenu = false
     private var sleepTimer: CountDownTimer? = null
     private var sleepMinutes = 0
     private var sleepRemainingMs = 0L
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun fmtRate(r: Float) = if (r == r.toInt().toFloat()) "${r.toInt()}x" else "${r}x"
+    private fun fmtRate(r: Float) = PlayerSetting.formatRate(r)
 
     private fun circleBtn(iconRes: Int, sizeDp: Int, iconDp: Int, desc: String,
                           standalone: Boolean = true, click: () -> Unit) =
         ImageButton(context).apply {
             setImageResource(iconRes)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            scaleType = ImageView.ScaleType.FIT_CENTER
             val p = dp((sizeDp - iconDp) / 2)
             setPadding(p, p, p, p)
             background = if (standalone) liquidGlass(context, sizeDp / 2, GlassStyle.LENS, clickable = true)
@@ -212,14 +213,14 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             val s = Prefs.seekSeconds; onSeekBy(-s.toDouble()); showHud("-${s}s") }
         replayNum = replay.second
         centerControls.addView(replay.first,
-            LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(22) })
-        playBtn = circleBtn(R.drawable.ic_player_pause, 66, 34, "Phát/Tạm dừng") { onTogglePlay() }
+            LinearLayout.LayoutParams(dp(54), dp(54)).apply { rightMargin = dp(22) })
+        playBtn = circleBtn(R.drawable.ic_player_pause, 72, 36, "Phát/Tạm dừng") { onTogglePlay() }
         centerControls.addView(playBtn,
-            LinearLayout.LayoutParams(dp(66), dp(66)).apply { rightMargin = dp(22) })
+            LinearLayout.LayoutParams(dp(72), dp(72)).apply { rightMargin = dp(22) })
         val forward = seekCircle(R.drawable.ic_player_forward_10, "Tua tới") {
             val s = Prefs.seekSeconds; onSeekBy(s.toDouble()); showHud("+${s}s") }
         forwardNum = forward.second
-        centerControls.addView(forward.first, LinearLayout.LayoutParams(dp(48), dp(48)))
+        centerControls.addView(forward.first, LinearLayout.LayoutParams(dp(54), dp(54)))
         addView(centerControls, LayoutParams(-2, -2, Gravity.CENTER))
 
         // Separate seek and playback actions. On narrow screens the actions
@@ -268,13 +269,13 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         seekPill.addView(seekBar, LinearLayout.LayoutParams(0, dp(44), 1f))
         seekPill.addView(totalLabel, LinearLayout.LayoutParams(-2, -2))
         speedTopLabel = TextView(context).apply {
-            text = "1x"; textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            text = fmtRate(1f); textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             background = glassTouch(context)
             isClickable = true; isFocusable = true; contentDescription = "Tốc độ phát"
-            setOnClickListener { cycleRate(); pokeControls() }
+            setOnClickListener { showRatePicker() }
         }
-        secondaryBar.addView(speedTopLabel, LinearLayout.LayoutParams(dp(48), dp(44)))
+        secondaryBar.addView(speedTopLabel, LinearLayout.LayoutParams(dp(60), dp(44)))
         repeatBtn = circleBtn(R.drawable.ic_player_repeat, 44, 22, "Lặp lại", false) { toggleRepeat() }
         secondaryBar.addView(repeatBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
         webBtn = circleBtn(R.drawable.ic_player_web, 44, 22, "Chạm xuyên web", false) {
@@ -363,6 +364,17 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         val w = View.MeasureSpec.getSize(widthMeasureSpec)
         val h = View.MeasureSpec.getSize(heightMeasureSpec)
         val wide = w >= dp(520) || (w > h && w >= dp(440))
+        val edgeMargin = dp(if (w < dp(300)) 4 else 16)
+        (topBar.layoutParams as LayoutParams).apply {
+            leftMargin = edgeMargin; rightMargin = edgeMargin
+        }
+        (bottomBar.layoutParams as LayoutParams).apply {
+            leftMargin = edgeMargin; rightMargin = edgeMargin
+        }
+        val centerGap = dp(if (w < dp(300)) 12 else 22)
+        for (i in 0..1) {
+            (centerControls.getChildAt(i).layoutParams as LinearLayout.LayoutParams).rightMargin = centerGap
+        }
         if (wideChrome != wide) {
             wideChrome = wide
             bottomBar.removeAllViews()
@@ -380,12 +392,17 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             (menuScroll.layoutParams as LayoutParams).bottomMargin = dp(12 + bottomHeight + 12 + 44 + 8)
         }
         titleLabel.visibility = if (w >= dp(420) && titleLabel.text.isNotBlank()) View.VISIBLE else View.GONE
+        pickerPanel?.let { panel ->
+            val lp = panel.layoutParams as LayoutParams
+            lp.width = pickerWidth(w)
+            lp.height = pickerHeight(h)
+        }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     private fun seekCircle(iconRes: Int, desc: String, click: () -> Unit): Pair<FrameLayout, TextView> {
         val box = FrameLayout(context).apply {
-            background = liquidGlass(context, 24, GlassStyle.LENS, clickable = true)
+            background = liquidGlass(context, 27, GlassStyle.LENS, clickable = true)
             isClickable = true; isFocusable = true; contentDescription = desc
             setOnClickListener { click(); pokeControls() }
         }
@@ -420,6 +437,13 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         }
         menuLabels[key] = tv
         row.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
+        if (key in listOf("timer", "rate", "hold", "seek")) {
+            row.addView(TextView(context).apply {
+                text = "›"; textSize = 20f; setTextColor(0xB8FFFFFF.toInt())
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(16), -2))
+        }
         return row
     }
 
@@ -432,24 +456,28 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         panel.addView(menuRow("lock", R.drawable.ic_player_lock, "Khóa cảm ứng") {
             closeMenu(); setLocked(true) }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("timer", R.drawable.ic_player_timer, "Hẹn giờ tắt") {
-            cycleSleepTimer() }, LinearLayout.LayoutParams(-1, -2))
+            showPicker(PlayerSetting.TIMER, sleepMinutes) { setSleepTimer(it) } }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("rate", R.drawable.ic_player_speed, "Tốc độ phát · 1x") {
-            cycleRate() }, LinearLayout.LayoutParams(-1, -2))
+            showRatePicker() }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("gesture", R.drawable.ic_player_gesture, "Cử chỉ vuốt · Bật") {
             Prefs.swipeGestures = !Prefs.swipeGestures; refreshMenuLabels(); pokeControls() },
             LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("hold", R.drawable.ic_player_hold, "Tốc độ nhấn giữ (2x)") {
-            val opts = floatArrayOf(1.5f, 2f, 2.5f, 3f)
-            val i = opts.indexOfFirst { it == Prefs.holdSpeed }.let { if (it < 0) 1 else it }
-            Prefs.holdSpeed = opts[(i + 1) % opts.size]
-            refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, -2))
+            showPicker(PlayerSetting.HOLD, PlayerSetting.rateUnits(Prefs.holdSpeed)) { value ->
+                Prefs.holdSpeed = value / 100f
+                refreshMenuLabels()
+                showHud("Tốc độ nhấn giữ: ${fmtRate(Prefs.holdSpeed)}")
+            }
+        }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("seek", R.drawable.ic_player_seek, "Thời gian tua (10s)") {
-            val opts = intArrayOf(5, 10, 15, 30)
-            val i = opts.indexOf(Prefs.seekSeconds).let { if (it < 0) 1 else it }
-            Prefs.seekSeconds = opts[(i + 1) % opts.size]
-            replayNum.text = Prefs.seekSeconds.toString()
-            forwardNum.text = Prefs.seekSeconds.toString()
-            refreshMenuLabels(); pokeControls() }, LinearLayout.LayoutParams(-1, -2))
+            showPicker(PlayerSetting.SEEK, Prefs.seekSeconds) { value ->
+                Prefs.seekSeconds = value
+                replayNum.text = value.toString()
+                forwardNum.text = value.toString()
+                refreshMenuLabels()
+                showHud("Thời gian tua: $value giây")
+            }
+        }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(menuRow("download", R.drawable.ic_menu_download, "Tải phim về máy") {
             closeMenu()
             val cb = onDownload
@@ -460,18 +488,18 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     private fun refreshMenuLabels() {
         menuLabels["timer"]?.text = when {
-            sleepMinutes <= 0 -> "Hẹn giờ tắt"
+            sleepMinutes <= 0 -> "Hẹn giờ tắt · Tắt"
             sleepRemainingMs > 0 -> "Hẹn giờ tắt · còn ${fmtTime(sleepRemainingMs / 1000.0)}"
             else -> "Hẹn giờ tắt · ${sleepMinutes} phút"
         }
-        menuLabels["rate"]?.text = "Tốc độ phát · ${fmtRate(rates[rateIndex])}"
+        menuLabels["rate"]?.text = "Tốc độ phát · ${fmtRate(selectedRate)}"
         menuLabels["gesture"]?.text = "Cử chỉ vuốt · ${if (Prefs.swipeGestures) "Bật" else "Tắt"}"
         menuLabels["hold"]?.text = "Tốc độ nhấn giữ (${fmtRate(Prefs.holdSpeed)})"
         menuLabels["seek"]?.text = "Thời gian tua (${Prefs.seekSeconds}s)"
     }
 
     private fun toggleMenu() {
-        if (menuScroll.visibility == View.VISIBLE) closeMenu()
+        if (menuScroll.visibility == View.VISIBLE || pickerPanel != null) closeMenu()
         else {
             refreshMenuLabels()
             menuScrim.visibility = View.VISIBLE
@@ -480,20 +508,62 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         }
     }
     private fun closeMenu() {
+        pickerPanel?.let { removeView(it) }
+        pickerPanel = null
+        pickerReturnToMenu = false
         menuScroll.visibility = View.GONE
         menuScrim.visibility = View.GONE
         onControlsHidden()
     }
 
-    private fun cycleRate() {
-        rateIndex = (rateIndex + 1) % rates.size
-        applyRate()
-        showHud("Tốc độ ${fmtRate(rates[rateIndex])}")
+    private fun pickerWidth(w: Int) = minOf(dp(336), (w - dp(24)).coerceAtLeast(1))
+    private fun pickerHeight(h: Int) = minOf(dp(438), (h - dp(24)).coerceAtLeast(1))
+
+    private fun showPicker(setting: PlayerSetting, initial: Int, apply: (Int) -> Unit) {
+        if (pickerPanel != null || locked || webMode) return
+        pickerReturnToMenu = menuScroll.visibility == View.VISIBLE
+        menuScroll.visibility = View.GONE
+        menuScrim.visibility = View.VISIBLE
+        handler.removeCallbacks(hideRunnable)
+        val panel = PlayerSettingPicker(context, setting, initial,
+            onCancel = { dismissPicker() },
+            onApply = { value -> apply(value); dismissPicker() })
+        pickerPanel = panel
+        addView(panel, LayoutParams(pickerWidth(width), pickerHeight(height),
+            Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(12) })
+        panel.requestFocus()
     }
-    private fun applyRate() {
-        speedTopLabel.text = fmtRate(rates[rateIndex])
-        refreshMenuLabels()
-        onRate(rates[rateIndex])
+
+    private fun dismissPicker() {
+        val panel = pickerPanel ?: return
+        removeView(panel)
+        pickerPanel = null
+        if (pickerReturnToMenu) {
+            pickerReturnToMenu = false
+            refreshMenuLabels()
+            menuScroll.visibility = View.VISIBLE
+            menuScrim.visibility = View.VISIBLE
+        } else closeMenu()
+        pokeControls()
+    }
+
+    /** Hardware Back closes the chooser/menu first instead of exiting video. */
+    fun dismissMenuIfOpen(): Boolean {
+        if (pickerPanel != null) { dismissPicker(); return true }
+        if (menuScroll.visibility != View.VISIBLE) return false
+        closeMenu(); pokeControls()
+        return true
+    }
+
+    private fun showRatePicker() {
+        showPicker(PlayerSetting.RATE, PlayerSetting.rateUnits(selectedRate)) { value ->
+            selectedRate = value / 100f
+            speedTopLabel.text = fmtRate(selectedRate)
+            speedTopLabel.contentDescription = "Tốc độ phát: ${fmtRate(selectedRate)}"
+            refreshMenuLabels()
+            onRate(selectedRate)
+            showHud("Tốc độ ${fmtRate(selectedRate)}")
+        }
     }
     private fun toggleAspect() {
         fillMode = !fillMode
@@ -509,10 +579,8 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         showHud(if (repeating) "Lặp lại: Bật" else "Lặp lại: Tắt")
     }
 
-    private fun cycleSleepTimer() {
-        val opts = intArrayOf(0, 15, 30, 45, 60)
-        val i = opts.indexOf(sleepMinutes).let { if (it < 0) 0 else it }
-        sleepMinutes = opts[(i + 1) % opts.size]
+    private fun setSleepTimer(minutes: Int) {
+        sleepMinutes = PlayerSetting.TIMER.normalized(minutes)
         sleepTimer?.cancel(); sleepTimer = null; sleepRemainingMs = 0
         if (sleepMinutes > 0) {
             val total = sleepMinutes * 60_000L
@@ -532,6 +600,14 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             showHud("Hẹn giờ tắt: $sleepMinutes phút")
         } else showHud("Hẹn giờ tắt: Tắt")
         refreshMenuLabels(); pokeControls()
+    }
+
+    override fun onDetachedFromWindow() {
+        // Never dispatch a pending timer to an already released player.
+        handler.removeCallbacksAndMessages(null)
+        sleepTimer?.cancel(); sleepTimer = null
+        sleepMinutes = 0; sleepRemainingMs = 0
+        super.onDetachedFromWindow()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -564,7 +640,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
                 pokeControls(); return true
             }
             override fun onLongPress(e: MotionEvent) {
-                if (locked || webMode) return
+                if (locked || webMode || pickerPanel != null) return
                 longPressing = true
                 boostPill.text = fmtRate(Prefs.holdSpeed)
                 boostPill.visibility = View.VISIBLE
@@ -590,7 +666,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
                 if (longPressing) {
                     longPressing = false; boostPill.visibility = View.GONE
-                    onRate(rates[rateIndex])
+                    onRate(selectedRate)
                 }
                 scrollAccum = 0f; scrollSide = -1
             }
@@ -611,7 +687,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         if (locked || webMode) return
         setControlsVisible(true)
         handler.removeCallbacks(hideRunnable)
-        if (menuScroll.visibility != View.VISIBLE)
+        if (menuScroll.visibility != View.VISIBLE && pickerPanel == null)
             handler.postDelayed(hideRunnable, 3500)
     }
     fun showHud(text: String) {
@@ -661,7 +737,9 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         repeatBtn.background = glassTouch(context)
         repeatBtn.setColorFilter(Color.WHITE)
         webBtn.background = glassTouch(context)
-        rateIndex = 1; speedTopLabel.text = "1x"
+        selectedRate = 1f
+        speedTopLabel.text = fmtRate(selectedRate)
+        speedTopLabel.contentDescription = "Tốc độ phát: ${fmtRate(selectedRate)}"
         replayNum.text = Prefs.seekSeconds.toString()
         forwardNum.text = Prefs.seekSeconds.toString()
         unlockBtn.visibility = View.GONE; returnBtn.visibility = View.GONE
@@ -674,7 +752,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     fun hide() {
         handler.removeCallbacks(hideRunnable); handler.removeCallbacks(hudRunnable)
         sleepTimer?.cancel(); sleepTimer = null; sleepMinutes = 0; sleepRemainingMs = 0
-        if (longPressing) { longPressing = false; onRate(rates[rateIndex]) }
+        if (longPressing) { longPressing = false; onRate(selectedRate) }
         closeMenu()
         visibility = View.GONE
     }

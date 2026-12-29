@@ -47,6 +47,9 @@ final class BrowserViewController: UIViewController {
     private let tabCountView = UIView()
     private let tabCountLabel = UILabel()
     private let menuButton = UIButton(type: .system)
+    private var utilityMenuItems: [BrowserUtilityMenuItem] = []
+    private var glassUtilityMenu: BrowserGlassMenuView?
+    private var autoHideBeforeMenu = false
     private let bypassDot = UIView()
     private var pinWidthConstraint: NSLayoutConstraint?
     private var reloadWidthConstraint: NSLayoutConstraint?
@@ -227,6 +230,7 @@ final class BrowserViewController: UIViewController {
     }
 
     @objc private func appWillResignActive() {
+        dismissGlassUtilityMenu()
         saveHistoryNow()
         TabManager.shared.saveSession(
             activeScrollY: Double(webView.scrollView.contentOffset.y))
@@ -615,6 +619,7 @@ final class BrowserViewController: UIViewController {
         navToolbar.clipsToBounds = false
         navToolbar.layer.shadowColor = UIColor.black.cgColor
         navToolbar.layer.shadowOpacity = 0.28
+        if #available(iOS 26.0, *) { navToolbar.layer.shadowOpacity = 0 }
         navToolbar.layer.shadowRadius = 14
         navToolbar.layer.shadowOffset = CGSize(width: 0, height: 6)
         navToolbar.translatesAutoresizingMaskIntoConstraints = false
@@ -629,6 +634,7 @@ final class BrowserViewController: UIViewController {
         urlPill.layer.cornerRadius = 22
         urlPill.layer.shadowColor = UIColor.black.cgColor
         urlPill.layer.shadowOpacity = 0.24
+        if #available(iOS 26.0, *) { urlPill.layer.shadowOpacity = 0 }
         urlPill.layer.shadowRadius = 12
         urlPill.layer.shadowOffset = CGSize(width: 0, height: 5)
         urlPill.translatesAutoresizingMaskIntoConstraints = false
@@ -650,6 +656,9 @@ final class BrowserViewController: UIViewController {
             pin: { [weak self] in self?.pinTapped() },
             reload: { [weak self] in self?.reloadTapped() }
         )
+        controller.onGlassModeChanged = { [weak self] mode in
+            self?.glassUtilityMenu?.setMode(mode)
+        }
         barsController = controller
         controller.setVideoPlayingMode(isVideoPlaying)
 
@@ -735,13 +744,18 @@ final class BrowserViewController: UIViewController {
             for: .normal
         )
         menuButton.tintColor = .white
-        menuButton.showsMenuAsPrimaryAction = true
+        if #available(iOS 26.0, *) {
+            menuButton.addTarget(self, action: #selector(showGlassUtilityMenu), for: .touchUpInside)
+        } else {
+            menuButton.showsMenuAsPrimaryAction = true
+        }
         updateTabsButton()
         refreshUtilityMenu()
 
         navigationStack.axis = .horizontal
         navigationStack.distribution = .fillEqually
-        navigationStack.alignment = .center
+        // Give all five toolbar controls the full 54-point bar height.
+        navigationStack.alignment = .fill
         navigationStack.translatesAutoresizingMaskIntoConstraints = false
         navigationStack.addArrangedSubview(backButton)
         navigationStack.addArrangedSubview(forwardButton)
@@ -1460,50 +1474,50 @@ final class BrowserViewController: UIViewController {
             forKey: "pref_low_power_glass"
         )
         let forceDarkOn = UserDefaults.standard.bool(forKey: "pref_force_dark_web")
-        menuButton.menu = UIMenu(children: [
-            UIAction(title: "Lịch sử xem", image: UIImage(systemName: "clock")) { [weak self] _ in
+        utilityMenuItems = [
+            BrowserUtilityMenuItem(title: "Lịch sử xem", image: UIImage(systemName: "clock")) { [weak self] in
                 self?.historyTapped()
             },
-            UIAction(title: "Phim đã tải", image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
+            BrowserUtilityMenuItem(title: "Phim đã tải", image: UIImage(systemName: "arrow.down.circle")) { [weak self] in
                 self?.downloadsTapped()
             },
-            UIAction(
+            BrowserUtilityMenuItem(
                 title: "Vượt chặn mạng", subtitle: bypassSubtitle,
                 image: UIImage(systemName: "shield.lefthalf.filled")
-            ) { [weak self] _ in self?.toggleBypassQuick() },
-            UIAction(
+            ) { [weak self] in self?.toggleBypassQuick() },
+            BrowserUtilityMenuItem(
                 title: "Chế độ Máy tính",
                 image: UIImage(systemName: "desktopcomputer"),
                 state: desktopOn ? .on : .off
-            ) { [weak self] _ in
+            ) { [weak self] in
                 guard let self else { return }
                 let enabled = !UserDefaults.standard.bool(forKey: "pref_desktop_site")
                 UserDefaults.standard.set(enabled, forKey: "pref_desktop_site")
                 applyDesktopSite(enabled)
                 refreshUtilityMenu()
             },
-            UIAction(
+            BrowserUtilityMenuItem(
                 title: "Ép nền tối web",
                 image: UIImage(systemName: "moon.stars"),
                 state: forceDarkOn ? .on : .off
-            ) { [weak self] _ in
+            ) { [weak self] in
                 guard let self else { return }
                 let enabled = !UserDefaults.standard.bool(forKey: "pref_force_dark_web")
                 UserDefaults.standard.set(enabled, forKey: "pref_force_dark_web")
                 applyForceDark()
                 refreshUtilityMenu()
             },
-            UIMenu(
+            BrowserUtilityMenuItem(
                 title: "Chặn QC trang này",
                 subtitle: AdBlockManager.shared.effectiveLevel(
                     host: webView?.url?.host).label,
                 image: UIImage(systemName: "shield.slash"),
                 children: AdBlockLevel.allCases.map { level in
-                    UIAction(
+                    BrowserUtilityMenuItem(
                         title: level.label,
                         state: AdBlockManager.shared.effectiveLevel(
                             host: webView?.url?.host) == level ? .on : .off
-                    ) { [weak self] _ in
+                    ) { [weak self] in
                         guard let self, let host = webView?.url?.host
                         else { return }
                         AdBlockManager.shared.setHostLevel(level, host: host)
@@ -1512,21 +1526,21 @@ final class BrowserViewController: UIViewController {
                         refreshUtilityMenu()
                         webView.reload()
                     }
-                } + [UIAction(title: "Theo cài đặt chung") { [weak self] _ in
+                } + [BrowserUtilityMenuItem(title: "Theo cài đặt chung") { [weak self] in
                     guard let self, let host = webView?.url?.host else { return }
                     AdBlockManager.shared.setHostLevel(nil, host: host)
                     refreshUtilityMenu()
                     webView.reload()
                 }]
             ),
-            UIAction(
+            BrowserUtilityMenuItem(
                 title: "Lưu vượt chặn cho trang này",
                 subtitle: BypassManager.shared.profileMode(
                     host: webView?.url?.host) == nil ? "Chưa lưu" : "Đã lưu",
                 image: UIImage(systemName: "bookmark"),
                 state: BypassManager.shared.profileMode(
                     host: webView?.url?.host) == nil ? .off : .on
-            ) { [weak self] _ in
+            ) { [weak self] in
                 guard let self, let host = webView?.url?.host else { return }
                 if BypassManager.shared.profileMode(host: host) == nil {
                     BypassManager.shared.setProfile(
@@ -1538,12 +1552,12 @@ final class BrowserViewController: UIViewController {
                 }
                 refreshUtilityMenu()
             },
-            UIAction(
+            BrowserUtilityMenuItem(
                 title: "Chế độ máy yếu",
                 subtitle: "Tắt blur kính nổi",
                 image: UIImage(systemName: "leaf"),
                 state: lowPowerGlassOn ? .on : .off
-            ) { [weak self] _ in
+            ) { [weak self] in
                 guard let self else { return }
                 let enabled = !UserDefaults.standard.bool(
                     forKey: "pref_low_power_glass"
@@ -1556,10 +1570,47 @@ final class BrowserViewController: UIViewController {
                 )
                 refreshUtilityMenu()
             },
-            UIAction(title: "Cài đặt", image: UIImage(systemName: "gearshape")) { [weak self] _ in
+            BrowserUtilityMenuItem(title: "Cài đặt", image: UIImage(systemName: "gearshape")) { [weak self] in
                 self?.settingsTapped()
             }
+        ]
+        if #available(iOS 26.0, *) {
+            // Keep the currently open overlay’s power mode current.
+            glassUtilityMenu?.setMode(navGlassBackdrop.mode)
+        } else {
+            menuButton.menu = UIMenu(children: utilityMenuItems.map { $0.systemElement() })
+        }
+    }
+
+    @objc private func showGlassUtilityMenu() {
+        guard !isTheaterActive, glassUtilityMenu == nil else { return }
+        view.endEditing(true)
+        refreshUtilityMenu()
+        autoHideBeforeMenu = barsController?.isAutoHideEnabled ?? false
+        barsController?.isAutoHideEnabled = false
+        barsController?.setBarsHidden(false, animated: false)
+        view.layoutIfNeeded()
+
+        let menu = BrowserGlassMenuView(items: utilityMenuItems, mode: navGlassBackdrop.mode)
+        menu.onDismiss = { [weak self] in self?.dismissGlassUtilityMenu() }
+        menu.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(menu)
+        NSLayoutConstraint.activate([
+            menu.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            menu.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            menu.topAnchor.constraint(equalTo: view.topAnchor),
+            menu.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
+        menu.anchor(above: navToolbar)
+        glassUtilityMenu = menu
+    }
+
+    private func dismissGlassUtilityMenu() {
+        guard let menu = glassUtilityMenu else { return }
+        menu.removeFromSuperview()
+        glassUtilityMenu = nil
+        barsController?.isAutoHideEnabled = autoHideBeforeMenu && !isTheaterActive
+        UIAccessibility.post(notification: .screenChanged, argument: menuButton)
     }
 
     @objc private func settingsTapped() {
@@ -2477,6 +2528,7 @@ final class BrowserViewController: UIViewController {
             if let message { showToast(message, seconds: 2.5) }
             return
         }
+        dismissGlassUtilityMenu()
         isTheaterActive = true
         // Floating-bar insets must not push the video down and cut
         // subtitles in landscape Theater.
@@ -2563,7 +2615,12 @@ extension BrowserViewController: UITextFieldDelegate {
         updatePillButtons()
         updateSuggestions()
         if AddressBarPosition.current == .bottom {
-            UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 0 }
+            if #available(iOS 26.0, *) {
+                // Do not animate the ancestor alpha of native glass.
+                navToolbar.isHidden = true
+            } else {
+                UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 0 }
+            }
         }
     }
 
@@ -2576,7 +2633,11 @@ extension BrowserViewController: UITextFieldDelegate {
         }
         suggestionPanel.isHidden = true
         updatePillButtons()
-        UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 1 }
+        if #available(iOS 26.0, *) {
+            navToolbar.isHidden = isTheaterActive
+        } else {
+            UIView.animate(withDuration: 0.2) { self.navToolbar.alpha = 1 }
+        }
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {

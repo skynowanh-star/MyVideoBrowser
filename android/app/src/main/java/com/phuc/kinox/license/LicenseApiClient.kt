@@ -133,16 +133,16 @@ class LicenseApiClient(
 
         val response = try {
             transport.postJson(url, payload)
-        } catch (_: Throwable) {
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             return LicenseApiResult.NetworkError("Không thể kết nối máy chủ bản quyền. Kiểm tra mạng và thử lại.")
         }
 
-        if (response.code >= 500) {
+        if (response.code >= 500 || response.code in setOf(408, 425, 429)) {
             return LicenseApiResult.NetworkError("Máy chủ bản quyền tạm thời bận (HTTP ${response.code}).")
         }
-        if (response.code !in 200..299) {
-            return LicenseApiResult.Rejected("HTTP_${response.code}", "Máy chủ từ chối yêu cầu (HTTP ${response.code}).")
-        }
+        val successHttp = response.code in 200..299
 
         val json = try {
             JSONObject(response.body.trim())
@@ -168,7 +168,7 @@ class LicenseApiClient(
             )
         }
 
-        if (status == "ACTIVE" || status == "OK" || status == "VALID") {
+        if (successHttp && (status == "ACTIVE" || status == "OK" || status == "VALID")) {
             val token = json.optString("canonical_token", "")
                 .ifBlank { json.optString("rs256_token", "") }
                 .ifBlank { json.optString("token", "") }
@@ -238,13 +238,17 @@ class LicenseApiClient(
             )
         }
 
-        val finalCode = when (val raw = code.ifBlank { status.ifBlank { "INVALID_KEY" } }) {
+        // Only explicit application-level denials are key errors. Empty,
+        // unknown, HTTP-only and rate-limit responses cannot invalidate an
+        // existing signed cache or turn a transient outage into INVALID_KEY.
+        val finalCode = when (val raw = code.ifBlank { status }) {
             "KEY_EXPIRED" -> "EXPIRED"
             "DEVICE_LIMIT_EXCEEDED", "MAX_RESETS_EXCEEDED", "USED" -> "DEVICE_MISMATCH"
-            "SERVER_ERROR", "INTERNAL_ERROR", "ERROR" -> return LicenseApiResult.NetworkError(
+            "EXPIRED", "LOCKED", "BANNED", "REVOKED", "SUSPENDED", "DISABLED",
+            "BOUND_OTHER_DEVICE", "DEVICE_MISMATCH", "NOT_FOUND", "INVALID_KEY", "INVALID" -> raw
+            else -> return LicenseApiResult.NetworkError(
                 "Máy chủ bản quyền tạm thời gặp lỗi. Vui lòng thử lại."
             )
-            else -> raw
         }
         val friendlyMsg = message.ifBlank {
             when (finalCode) {

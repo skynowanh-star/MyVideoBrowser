@@ -101,6 +101,7 @@ class MainActivity : AppCompatActivity() {
     private var touchVideoX = 0f
     private var touchVideoY = 0f
     private var touchStartedInVideo = false
+    private var touchStartedInWeb = false
     private var suggestionTask: Runnable? = null
     private var videoRect: FloatArray? = null // l,t,r,b,innerW,innerH
     private var videoRectPlaying = false
@@ -295,7 +296,7 @@ class MainActivity : AppCompatActivity() {
         lastOnlineReverifyMs = now
         licenseRecoveryJob = lifecycleScope.launch {
             try {
-                withContext(Dispatchers.IO) { licenseManager.reverifyOnline() }
+                withContext(Dispatchers.IO) { licenseManager.recoverOnlineIfNeeded(force = true) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1239,6 +1240,26 @@ class MainActivity : AppCompatActivity() {
         if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
         if (wasPlaying && ::addressBar.isInitialized) refreshBlurState()
     }
+    private fun touchInWeb(rawX: Float, rawY: Float): Boolean {
+        if (!buttonAllowed()) return false
+        val pos = IntArray(2); webView.getLocationOnScreen(pos)
+        if (rawX < pos[0] || rawX > pos[0]+webView.width ||
+            rawY < pos[1]+webView.paddingTop || rawY > pos[1]+webView.height-webView.paddingBottom) return false
+        val origin = IntArray(2); root.getLocationOnScreen(origin)
+        val x = rawX-origin[0]; val y = rawY-origin[1]
+        if (addressBar.visibility == View.VISIBLE && x >= addressBar.left && x <= addressBar.right &&
+            y >= addressBar.top && y <= addressBar.bottom) return false
+        return !(toolbarWrap.visibility == View.VISIBLE && !toolbarHidden && y >= toolbarWrap.top)
+    }
+    private fun requestVideoRectForTap(rawX: Float, rawY: Float) {
+        if (!touchInWeb(rawX,rawY) || webView.width <= 0) return
+        val pos=IntArray(2); webView.getLocationOnScreen(pos)
+        val x=(rawX-pos[0])/webView.width; val y=(rawY-pos[1]-webView.paddingTop)/webView.width
+        if (!x.isFinite() || !y.isFinite()) return
+        // Ask only on a genuine tap. The script checks the rendered video
+        // bounds before reopening the cycle; taps on other page UI do nothing.
+        webView.evaluateJavascript("if(window.__kinoxRectAt)window.__kinoxRectAt($x*innerWidth,$y*innerWidth);",null)
+    }
     private fun touchInVideo(rawX: Float, rawY: Float): Boolean {
         if (!buttonAllowed()) return false
         val b = videoBounds() ?: return false
@@ -1254,22 +1275,26 @@ class MainActivity : AppCompatActivity() {
             MotionEvent.ACTION_DOWN -> {
                 touchVideoX = ev.rawX; touchVideoY = ev.rawY
                 touchStartedInVideo = touchInVideo(ev.rawX, ev.rawY)
+                touchStartedInWeb = touchInWeb(ev.rawX, ev.rawY)
             }
             MotionEvent.ACTION_UP -> {
                 val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
-                if (touchStartedInVideo && kotlin.math.abs(ev.rawX-touchVideoX) <= slop &&
-                    kotlin.math.abs(ev.rawY-touchVideoY) <= slop && touchInVideo(ev.rawX, ev.rawY)) {
-                    videoButtonCycle.touch(android.os.SystemClock.uptimeMillis()); renderVideoButton()
-                    requestVideoRect()
+                if (kotlin.math.abs(ev.rawX-touchVideoX) <= slop &&
+                    kotlin.math.abs(ev.rawY-touchVideoY) <= slop) {
+                    if (touchStartedInVideo && touchInVideo(ev.rawX, ev.rawY)) {
+                        videoButtonCycle.touch(android.os.SystemClock.uptimeMillis()); renderVideoButton()
+                        requestVideoRect()
+                    } else if (touchStartedInWeb) requestVideoRectForTap(ev.rawX,ev.rawY)
                 }
-                touchStartedInVideo = false
+                touchStartedInVideo = false; touchStartedInWeb = false
             }
             MotionEvent.ACTION_MOVE -> {
                 val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
-                if (kotlin.math.abs(ev.rawX-touchVideoX) > slop || kotlin.math.abs(ev.rawY-touchVideoY) > slop)
-                    touchStartedInVideo = false
+                if (kotlin.math.abs(ev.rawX-touchVideoX) > slop || kotlin.math.abs(ev.rawY-touchVideoY) > slop) {
+                    touchStartedInVideo = false; touchStartedInWeb = false
+                }
             }
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> touchStartedInVideo = false
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> { touchStartedInVideo = false; touchStartedInWeb = false }
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -1913,18 +1938,17 @@ class MainActivity : AppCompatActivity() {
             && saved.currentTime > videoTime + 5) saved.currentTime else videoTime
         if (theater || nativePlayerOpening || nativePlayerWebView != null) return
         val streamUrl = (selected?.url ?: detectedVideoUrl)?.takeIf { mediaCandidate(it) }
-        if (streamUrl == null && blobOnlySource &&
-            !page.contains("youtube.com") && !page.contains("facebook.com")) {
-            enterTheater(startAt); return
-        }
-        if (streamUrl == null && videoDuration <= 0) { enterTheater(startAt); return }
-        val session = ++playbackSessionId
-        // If the default button belongs to a fresh embedded-player rectangle,
-        // try its existing frame first rather than cold-starting Native then
-        // reloading the same iframe. Manual source picker remains Native.
+        // If the dedicated button belongs to a fresh embedded player,
+        // use its existing frame even when no direct stream URL is visible.
         val preferExistingFrame = preferInPlacePlayback(
             selected != null, frameAgentViews.contains(webView), videoRectIsFrame,
             android.os.SystemClock.uptimeMillis() - videoRectAt)
+        if (streamUrl == null && blobOnlySource &&
+            !page.contains("youtube.com") && !page.contains("facebook.com")) {
+            enterTheater(startAt, preferExistingFrame); return
+        }
+        if (streamUrl == null && videoDuration <= 0) { enterTheater(startAt, preferExistingFrame); return }
+        val session = ++playbackSessionId
         // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
         val useTheater = preferExistingFrame || streamUrl == null ||
             page.contains("youtube.com") || page.contains("facebook.com") ||
@@ -2048,7 +2072,9 @@ class MainActivity : AppCompatActivity() {
           function visible(f){var r=f.getBoundingClientRect();return f.src&&/^https?:/.test(f.src)&&r.width>=120&&r.height>=68&&r.bottom>0&&r.top<innerHeight&&!/(google|facebook|chat|doubleclick|advert)/i.test(f.src);}
           var preferred=Array.from(document.querySelectorAll('iframe[src*="/embed/"],[class*="player" i] iframe,[id*="player" i] iframe')).filter(visible);
           var iframes=preferred.length?preferred:Array.from(document.querySelectorAll('iframe')).filter(visible);
-          var best = iframes.sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
+          var proven=typeof window.__kinoxVerifiedFrame==='function'?window.__kinoxVerifiedFrame():null;
+          var best = proven&&proven.frame&&visible(proven.frame)?proven.frame:
+            iframes.sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
           if (best) {try{if(new URL(best.src,location.href).origin===location.origin && best.contentDocument)return JSON.stringify({type:'direct'});}catch(e){} return JSON.stringify({type: 'iframe', src: best.src});}
           return JSON.stringify({type: direct?'direct':'none'});
         })();"""
@@ -2544,10 +2570,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         @JavascriptInterface fun videoRect(l: Double, t: Double, r: Double, b: Double,
-                                           iw: Double, ih: Double, playing: Boolean, identity: String, frame: Boolean, touched: Boolean) {
+                                           iw: Double, ih: Double, playing: Boolean, identity: String, frame: Boolean, touched: Boolean, verifiedFrame: Boolean) {
             runOnUiThread {
                 if (!active()) return@runOnUiThread
-                if (frame && detectedVideos.isEmpty()) return@runOnUiThread
+                if (frame && !verifiedFrame && detectedVideos.isEmpty()) return@runOnUiThread
                 if (!listOf(l,t,r,b,iw,ih).all { it.isFinite() } || iw <= 0 || ih <= 0 ||
                     r-l < 120 || b-t < 68 || isYouTubeNonWatchPage()) {
                     clearVideoButton(); return@runOnUiThread
@@ -2792,11 +2818,26 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             valid.forEach(function(v){var r=fbWatchPage()?fbContentRect(v):v.getBoundingClientRect();
               var sc=scoreVideo(v)+Math.min(r.width*r.height/10000,120);
               if(sc>bs){bs=sc;best=v;}});
-            var frame=false;
+            var frame=false,frameProof=false,framePlaying=false;
+            if(!best&&!IS_YT&&!COMPAT){
+              var proof=typeof window.__kinoxVerifiedFrame==='function'?window.__kinoxVerifiedFrame():null;
+              if(proof&&proof.frame&&proof.frame.isConnected){
+                var pr=proof.frame.getBoundingClientRect();
+                if(pr.width>=220&&pr.height>=130&&pr.bottom>0&&pr.top<innerHeight){
+                  best=proof.frame;frame=true;frameProof=true;framePlaying=!!proof.playing;
+                }
+              }
+            }
             if(!best&&!IS_YT&&!COMPAT){
               var frames=document.querySelectorAll('iframe[src*="/embed/"],[class*="player" i] iframe,[id*="player" i] iframe');
               for(var j=0;j<frames.length;j++){var fr=frames[j].getBoundingClientRect();
-                if(fr.width>=220&&fr.height>=130){best=frames[j];frame=true;break;}}
+                if(fr.width>=220&&fr.height>=130&&fr.bottom>0&&fr.top<innerHeight){
+                  best=frames[j];frame=true;
+                  // Same-origin fallback works without document-start support.
+                  try{var fv=best.contentDocument&&best.contentDocument.querySelector('video');
+                    if(fv&&fv.readyState>=2&&fv.videoWidth>0){frameProof=true;framePlaying=!fv.paused&&!fv.ended;}}catch(e){}
+                  break;
+                }}
             }
             if(!best||!ytWatchPage()){if(force===true||lastRectKey!=='gone'){lastRectKey='gone';
               try{KinoXBridge.videoRectGone();}catch(e){}}return;}
@@ -2807,13 +2848,14 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             if(!old||(fbWatchPage()&&src&&old.src!==src))videoIds.set(best,{id:++seq,src:src});
             var identity=location.pathname+location.search+'#'+videoIds.get(best).id;
             var key=[identity,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),
-              best.paused?0:1].join(',');
+              frame?(framePlaying?1:0):(best.paused?0:1),frameProof?1:0].join(',');
             if(force!==true&&key===lastRectKey&&Date.now()-rectSent<3500)return;lastRectKey=key;rectSent=Date.now();
             KinoXBridge.videoRect(r.left,r.top,r.right,r.bottom,
-              window.innerWidth,window.innerHeight,!frame&&!best.paused&&best.readyState>=2,identity,frame,!!tap);
+              window.innerWidth,window.innerHeight,frame?framePlaying:!best.paused&&best.readyState>=2,identity,frame,!!tap,frameProof);
           }catch(e){}
         }
         window.__kinoxRect=function(){reportRect(true);};
+        window.__kinoxRectAt=function(x,y){if(Number.isFinite(x)&&Number.isFinite(y))reportRect(true,{clientX:x,clientY:y});};
         // Re-open the same 3s + 3s cycle from a genuine tap even after a late MSE mount.
         if(IS_FB)document.addEventListener('click',function(e){if(e.isTrusted&&fbWatchPage())reportRect(true,e);},true);
         var lastRectAt=0;
@@ -3306,14 +3348,15 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             enterFullscreen()
             if (!theater) {
-                theater = true; theaterReady = true
+                // Web's own fullscreen button is a separate route. Allow
+                // native website controls and preserve paused/playing state;
+                // only the dedicated KinoX button enters KinoX Theater.
                 NetworkWorkState.theaterStreaming = true
-                beginTheaterWatchingProfile()
+                theaterOverlay.hide()
                 theaterLoading.hideLoading()
-                theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
-                webView.evaluateJavascript(theaterJs(0.0), null)
+            } else {
+                theaterOverlay.bringToFront()
             }
-            theaterOverlay.bringToFront()
             restoreVideoImmersive()
         }
         override fun onHideCustomView() {
@@ -3321,12 +3364,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             (v.parent as? ViewGroup)?.removeView(v); customView = null
             customCallback?.onCustomViewHidden(); customCallback = null
             if (!theater) {
+                NetworkWorkState.theaterStreaming = false
                 theaterContainer.visibility = View.GONE
                 addressBar.visibility = View.VISIBLE; toolbarWrap.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 exitFullscreen(); layoutBars()
-                if (home.visibility != View.VISIBLE && (detectedVideoUrl != null || videoDuration > 0))
-                    showFloatingBtn()
+                if (home.visibility != View.VISIBLE) requestVideoRect()
             }
         }
     }

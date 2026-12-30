@@ -6,6 +6,42 @@
   window.__kinoxFrameAgent=true;
   const TYPE='KINOX_INPLACE_THEATER_V1';
   let session=null;
+  const PRESENCE='KINOX_FRAME_MEDIA_V1';
+  const mediaFrames=new WeakMap();
+  let presenceTimer=0,hadPresence=false,reportedAt=0;
+  function verifiedFrames(){
+    const now=Date.now();
+    return frames().filter(f=>{
+      const info=mediaFrames.get(f);
+      return info&&now-info.at<7000&&info.src===f.src;
+    }).sort((a,b)=>Number(mediaFrames.get(b).playing)-Number(mediaFrames.get(a).playing)||
+      b.getBoundingClientRect().width*b.getBoundingClientRect().height-a.getBoundingClientRect().width*a.getBoundingClientRect().height);
+  }
+  function verifiedFrame(){
+    const f=verifiedFrames()[0];
+    return f?{frame:f,playing:mediaFrames.get(f).playing}:null;
+  }
+  // Inert presence proof only, no media URL/key or content. Event driven,
+  // with a sparse heartbeat only in a frame with an eligible decoded video.
+  function presence(){
+    if(window===window.top)return;
+    const v=candidates().find(v=>v.readyState>=2&&v.videoWidth>0);
+    const f=verifiedFrame(),present=!!(v||f);
+    const playing=!!((v&&!v.paused&&!v.ended)||(f&&f.playing));
+    if(present||hadPresence){
+      try{window.parent.postMessage({type:PRESENCE,present,playing},'*');}catch(e){}
+      reportedAt=Date.now();
+    }
+    hadPresence=present;
+    if(presenceTimer)clearTimeout(presenceTimer);
+    presenceTimer=present?setTimeout(presence,2500):0;
+  }
+  function presenceSoon(){
+    if(Date.now()-reportedAt<120){
+      if(presenceTimer)clearTimeout(presenceTimer);
+      presenceTimer=setTimeout(presence,150);
+    }else presence();
+  }
   function origin(frame){try{return new URL(frame.src,location.href).origin;}catch(e){return '';}}
   function send(target,where,msg){try{target.postMessage(Object.assign({type:TYPE},msg),where);}catch(e){}}
   function parentSend(s,msg){send(window.parent,s.parentOrigin,msg);}
@@ -111,7 +147,19 @@
     if(Number.isFinite(volume)&&volume>=0)v.volume=Math.min(1,volume/100);else v.volume=s.watch.volume;
   }
   window.addEventListener('message',e=>{
-    const m=e.data;if(!m||m.type!==TYPE||typeof m.token!=='string'||m.token.length>80)return;
+    const m=e.data;
+    if(m&&m.type===PRESENCE&&typeof m.present==='boolean'&&typeof m.playing==='boolean'){
+      // Only a current actual iframe at its expected origin can supply
+      // decoded-video evidence, never a random window or ad frame.
+      const f=frames().find(q=>q.contentWindow===e.source&&origin(q)===e.origin);
+      if(!f)return;
+      if(m.present)mediaFrames.set(f,{at:Date.now(),src:f.src,playing:m.playing});
+      else mediaFrames.delete(f);
+      if(window!==window.top)presenceSoon();
+      else if(typeof window.__kinoxRect==='function')window.__kinoxRect();
+      return;
+    }
+    if(!m||m.type!==TYPE||typeof m.token!=='string'||m.token.length>80)return;
     if(window!==window.top&&e.source===window.parent){
       if(m.op==='enter'&&Number.isSafeInteger(m.attempt)&&Number.isInteger(m.depth)&&m.depth>=0&&m.depth<=3&&/^https?:\/\//.test(e.origin)){
         cleanup(session);session=create(m.token,e.origin,m.attempt,Number(m.start)||0);select(session,m.depth);
@@ -132,7 +180,14 @@
       else parentSend(s,{op:'state',token:s.token,time:m.time,duration:m.duration,paused:m.paused,ready:m.ready});
     }
   });
+  if(window!==window.top){
+    ['loadedmetadata','loadeddata','canplay','playing','pause','emptied','ended'].forEach(ev=>document.addEventListener(ev,presenceSoon,true));
+    document.addEventListener('DOMContentLoaded',presenceSoon,{once:true});
+    window.addEventListener('resize',presenceSoon,{passive:true});
+    presence();
+  }
   if(window===window.top){
+    window.__kinoxVerifiedFrame=verifiedFrame;
     window.__kinoxEnterFrameTheater=function(attempt,token,start,src){
       cleanup(session);
       const f=frames().find(q=>q.src===src);if(!f)return false;

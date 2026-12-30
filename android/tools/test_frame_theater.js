@@ -15,16 +15,27 @@ function env(origin,top){
  const video=elem('VIDEO',{src:childOrigin+'/movie.mp4',currentSrc:childOrigin+'/movie.mp4',duration:120,currentTime:8,paused:false,ended:false,readyState:4,videoWidth:640,controls:true,volume:1,play(){this.paused=false;return Promise.resolve()},pause(){this.paused=true}});
  const frame=elem('IFRAME',{src:childOrigin+'/embed',contentWindow:null});
  let now=1000;
- const ctx={window:win,location:{href:origin+'/'},URL,document:{documentElement:root,head:root,querySelectorAll(s){return s==='video'&&!top?[video]:s==='iframe'&&top?[frame]:[]},createElement(){return {textContent:'',remove(){}}}},getComputedStyle(){return{filter:'none'}},Date:{now:()=>now},setInterval(f){intervals.push(f);return intervals.length},clearInterval(){},setTimeout(f){timeouts.push(f);return timeouts.length},clearTimeout(){},KinoXTheaterBridge:{frameAttached(a,t){bridge.push(['ack',a,t])},frameState(...a){bridge.push(['state',...a])}}};
+ const ctx={window:win,location:{href:origin+'/'},URL,document:{documentElement:root,head:root,addEventListener(n,f){events[n]=f},querySelectorAll(s){return s==='video'&&!top?[video]:s==='iframe'&&top?[frame]:[]},createElement(){return {textContent:'',remove(){}}}},getComputedStyle(){return{filter:'none'}},Date:{now:()=>now},setInterval(f){intervals.push(f);return intervals.length},clearInterval(){},setTimeout(f){timeouts.push(f);return timeouts.length},clearTimeout(){},KinoXTheaterBridge:{frameAttached(a,t){bridge.push(['ack',a,t])},frameState(...a){bridge.push(['state',...a])}}};
  win.top=top?win:{};
- return{win,frame,video,bridge,ctx,run(){vm.runInNewContext(code,ctx)},fire(e){events.message(e)},tick(){now+=250;intervals.forEach(f=>f())}};
+ return{win,frame,video,bridge,ctx,run(){vm.runInNewContext(code,ctx)},fire(e){events.message(e)},event(name){events[name]?.({target:video})},tick(){now+=250;intervals.forEach(f=>f())}};
 }
 (async()=>{
  const t=env(topOrigin,true),c=env(childOrigin,false);
  const childProxy={postMessage(data,where){assert.equal(where,childOrigin);c.fire({data,origin:topOrigin,source:parentProxy})}};
- const parentProxy={postMessage(data,where){assert.equal(where,topOrigin);t.fire({data,origin:childOrigin,source:childProxy})}};
+ const parentProxy={postMessage(data,where){assert.ok(where===topOrigin||where==='*');t.fire({data,origin:childOrigin,source:childProxy})}};
  t.frame.contentWindow=childProxy;c.win.parent=parentProxy;
- t.run();c.run();
+ t.run();
+ assert.equal(t.win.__kinoxVerifiedFrame(),null,'iframe without decoded-media proof cannot expose button');
+ c.run();
+ assert.equal(t.win.__kinoxVerifiedFrame().frame,t.frame,'actual iframe from a valid decoded video');
+ assert.equal(t.win.__kinoxVerifiedFrame().playing,true);
+ t.fire({data:{type:'KINOX_FRAME_MEDIA_V1',present:true,playing:false},origin:'https://ad.test',source:childProxy});
+ assert.equal(t.win.__kinoxVerifiedFrame().playing,true,'wrong origin ignored');
+ t.fire({data:{type:'KINOX_FRAME_MEDIA_V1',present:false,playing:false},origin:childOrigin,source:{postMessage(){}}});
+ assert.equal(t.win.__kinoxVerifiedFrame().frame,t.frame,'unrelated window ignored');
+ const prior=t.frame.src;t.frame.src=childOrigin+'/next';
+ assert.equal(t.win.__kinoxVerifiedFrame(),null,'stale frame navigation proof rejected');
+ t.frame.src=prior;
  assert.equal(t.win.__kinoxEnterFrameTheater(7,token,2,t.frame.src),true);
  assert.equal(c.video.currentTime,8,'existing playback position preserved; no destructive seek');
  assert.equal(c.video.src,childOrigin+'/movie.mp4','source not replaced');

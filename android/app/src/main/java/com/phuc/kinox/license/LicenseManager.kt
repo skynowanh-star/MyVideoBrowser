@@ -3,6 +3,11 @@ package com.phuc.kinox.license
 import com.phuc.kinox.BuildConfig
 import android.content.Context
 import android.os.SystemClock
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.provider.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -71,7 +76,7 @@ data class LicenseUiState(
 
 interface LicenseStorage {
     // A cache is entitled only after this build has verified the server's
-    // real expiry, and only on the boot on which it was verified.
+    // real expiry. The clock independently checks the current boot.
     fun isVerifiedCacheCurrent(): Boolean
     fun invalidateVerifiedCache()
     fun markVerifiedCacheCurrent() {}
@@ -87,6 +92,9 @@ interface LicenseStorage {
      *  after a reboot instead of re-adding the whole boot elapsed on
      *  every sample (which compounded and revoked VIP early). */
     fun getHighWaterElapsedMs(): Long = 0L
+    fun getCurrentBootCount(): Int = -1
+    fun getVerifiedBootCount(): Int = -1
+    fun getHighWaterBootCount(): Int = getVerifiedBootCount()
     fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long = 0L) {}
     /** Real server entitlement expiry (epoch sec), separate from the
      *  signed token exp which may be capped at the 3-day offline window. */
@@ -149,16 +157,21 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         }.getOrDefault(-1)
     }
 
-    override fun isVerifiedCacheCurrent(): Boolean {
-        val boot = bootCount
-        return prefs.getInt(KEY_CACHE_VERSION, 0) == CACHE_VERSION &&
-            (boot < 0 || boot == prefs.getInt(KEY_BOOT_COUNT, -1)) &&
-            SystemClock.elapsedRealtime() >= getLastVerifiedElapsedMs()
-    }
+    private var verifiedInProcess = false
+    override fun getCurrentBootCount(): Int = bootCount
+    override fun getVerifiedBootCount(): Int = prefs.getInt(KEY_BOOT_COUNT, -1)
+    // Old builds only advanced this pair on the verification boot.
+    override fun getHighWaterBootCount(): Int =
+        prefs.getInt(KEY_HIGH_WATER_BOOT_COUNT, getVerifiedBootCount())
+
+    override fun isVerifiedCacheCurrent(): Boolean =
+        prefs.getInt(KEY_CACHE_VERSION, 0) == CACHE_VERSION &&
+            ((bootCount >= 0 && getVerifiedBootCount() >= 0) || verifiedInProcess)
 
     override fun invalidateVerifiedCache() {
         // Retain the entered key for manual online reverify, never the
         // authority of the cached token. This also fixes legacy 23hxx.
+        verifiedInProcess = false
         prefs.edit().remove(KEY_CACHE_VERSION).commit()
     }
 
@@ -167,7 +180,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         recheckBySec: Long, wallSec: Long, realExpirySec: Long, trustedServerAnchor: Boolean
     ): Boolean {
         val nextHighWater = if (trustedServerAnchor) serverSec else maxOf(getHighWaterEpochSec(), serverSec)
-        return prefs.edit()
+        val committed = prefs.edit()
             .putString(KEY_TOKEN, token)
             .putString(KEY_LICENSE, key)
             .putLong(KEY_LAST_VERIFIED_EPOCH, serverSec)
@@ -182,7 +195,10 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
             .remove(KEY_REVOKED_LOCKED)
             .putInt(KEY_CACHE_VERSION, CACHE_VERSION)
             .putInt(KEY_BOOT_COUNT, bootCount)
+            .putInt(KEY_HIGH_WATER_BOOT_COUNT, bootCount)
             .commit()
+        verifiedInProcess = committed
+        return committed
     }
 
     override fun getToken(): String? = prefs.getString(KEY_TOKEN, null)
@@ -252,11 +268,18 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
 
     override fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long) {
         val normalized = LicenseConstants.normalizeEpochSec(epochSec)
-        if (normalized >= getHighWaterEpochSec()) {
-            prefs.edit()
+        val old = getHighWaterEpochSec()
+        val bootChanged = getHighWaterBootCount() != bootCount
+        // Never reset the monotonic subsecond remainder on redundant samples.
+        if (normalized > old || (bootChanged && normalized == old)) {
+            val editor = prefs.edit()
                 .putLong(KEY_HIGH_WATER_EPOCH, normalized)
                 .putLong(KEY_HIGH_WATER_ELAPSED, elapsedMs)
-                .apply()
+                .putInt(KEY_HIGH_WATER_BOOT_COUNT, bootCount)
+            // Rebase the persisted pair atomically at startup. Within the
+            // same boot, normal asynchronous prefs checkpoints avoid disk
+            // fsync on every ticker/sample.
+            if (bootChanged) editor.commit() else editor.apply()
         }
     }
 
@@ -285,6 +308,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
             .putLong(KEY_RECHECK_BY_EPOCH, LicenseConstants.normalizeEpochSec(recheckByEpochSec))
             .putLong(KEY_HIGH_WATER_EPOCH, nextHighWater)
             .putLong(KEY_HIGH_WATER_ELAPSED, verifiedElapsedMs)
+            .putInt(KEY_HIGH_WATER_BOOT_COUNT, bootCount)
             .apply()
     }
 
@@ -309,6 +333,7 @@ class SharedPrefsLicenseStorage(context: Context) : LicenseStorage {
         private const val CACHE_VERSION = 3
         private const val KEY_CACHE_VERSION = "verified_cache_version"
         private const val KEY_BOOT_COUNT = "verified_boot_count"
+        private const val KEY_HIGH_WATER_BOOT_COUNT = "high_water_boot_count"
         private const val PREFS_NAME = "p2m_license_cache"
         private const val KEY_TOKEN = "rs256_token"
         private const val KEY_LICENSE = "license_key"
@@ -410,6 +435,7 @@ class LicenseManager(
      * always evaluated against this trustedNow, never the raw wall
      * clock.
      */
+    @Synchronized
     private fun sampleMonotonicClock(persistHighWater: Boolean = true): MonotonicClockSample {
         val anchorServerSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedEpochSec())
         val anchorWallSec = LicenseConstants.normalizeEpochSec(storage.getLastVerifiedWallEpochSec())
@@ -438,22 +464,29 @@ class LicenseManager(
         }
 
         val wallMappedSec = anchorServerSec + (nowWallSec - refWallSec)
-        val monotonicSec = when {
-            anchorElapsedMs > 0L && nowElapsedMs >= anchorElapsedMs ->
-                anchorServerSec + (nowElapsedMs - anchorElapsedMs) / 1000L
-            anchorElapsedMs > 0L ->
-                // Rebooted since verify: boot elapsed is a lower bound.
-                anchorServerSec + nowElapsedMs / 1000L
-            else -> anchorServerSec
+        val currentBoot = storage.getCurrentBootCount()
+        val verifiedBoot = storage.getVerifiedBootCount()
+        val highWaterBoot = storage.getHighWaterBootCount()
+        val explicitBoot = currentBoot >= 0 && verifiedBoot >= 0 && highWaterBoot >= 0
+        val verifyRebooted = if (explicitBoot) currentBoot != verifiedBoot else nowElapsedMs < anchorElapsedMs
+        val highWaterRebooted = if (explicitBoot) currentBoot != highWaterBoot else nowElapsedMs < highWaterElapsedMs
+
+        if (explicitBoot && (currentBoot < verifiedBoot || currentBoot < highWaterBoot ||
+                (!verifyRebooted && nowElapsedMs < anchorElapsedMs) ||
+                (!highWaterRebooted && nowElapsedMs < highWaterElapsedMs))) {
+            return MonotonicClockSample(anchorServerSec - LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC - 60L,
+                anchorServerSec, -1L)
         }
-        val highWaterCandidateSec = when {
-            highWaterSec <= 0L -> anchorServerSec
-            highWaterElapsedMs > 0L && nowElapsedMs >= highWaterElapsedMs ->
-                highWaterSec + (nowElapsedMs - highWaterElapsedMs) / 1000L
-            highWaterElapsedMs > 0L ->
-                // Rebooted since the high-water sample.
-                highWaterSec + nowElapsedMs / 1000L
-            else -> highWaterSec
+        val monotonicSec = anchorServerSec +
+            (if (verifyRebooted) nowElapsedMs else (nowElapsedMs - anchorElapsedMs).coerceAtLeast(0L)) / 1000L
+        val highWaterCandidateSec = if (highWaterSec <= 0L) anchorServerSec else highWaterSec +
+            (if (highWaterRebooted) nowElapsedMs else (nowElapsedMs - highWaterElapsedMs).coerceAtLeast(0L)) / 1000L
+        // After a boot, a wall clock well behind the persisted floor plus this
+        // boot's uptime is suspect. Keep the key, require online recovery.
+        if (explicitBoot && highWaterRebooted &&
+            wallMappedSec + LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC < highWaterCandidateSec) {
+            return MonotonicClockSample(anchorServerSec - LicenseConstants.CLOCK_ROLLBACK_TOLERANCE_SEC - 60L,
+                anchorServerSec, -1L)
         }
         val trustedNowSec = maxOf(
             wallMappedSec,
@@ -553,7 +586,7 @@ class LicenseManager(
         if (!storage.isVerifiedCacheCurrent()) {
             verifier.resetState()
             return updateState(needRealExpirySyncState(deviceId, maskKey(savedKey)).copy(
-                statusMessage = "Cần đồng bộ VIP online sau khi cập nhật hoặc khởi động lại máy."
+                statusMessage = "Cần đồng bộ VIP online để xác nhận thời hạn đã lưu."
             ))
         }
         // Legacy install with no known REAL expiry: fail closed.
@@ -663,7 +696,12 @@ class LicenseManager(
         }
     }
 
-    suspend fun activateKey(rawKey: String): LicenseUiState {
+    suspend fun activateKey(rawKey: String): LicenseUiState = onlineRecoveryMutex.withLock {
+        try { activateKeyLocked(rawKey) }
+        finally { _state.update { it.copy(isBusy = false) } }
+    }
+
+    private suspend fun activateKeyLocked(rawKey: String): LicenseUiState {
         val key = rawKey.trim()
         val deviceId = deviceIdProvider()
         if (key.isBlank()) {
@@ -689,7 +727,33 @@ class LicenseManager(
         return handleApiResult(apiResult, key, deviceId)
     }
 
-    suspend fun reverifyOnline(): LicenseUiState {
+    private val onlineRecoveryMutex = Mutex()
+    private var lastRecoveryMs: Long? = null
+
+    /** One request at a time across startup, connectivity changes and periodic recovery. */
+    suspend fun recoverOnlineIfNeeded(force: Boolean = false): LicenseUiState = onlineRecoveryMutex.withLock {
+        if (!hasSavedKey() || !verifier.isSignatureTrusted()) return@withLock _state.value
+        val current = _state.value
+        if (current.isBusy || (!force && current.isVip && current.offlineRemainingSec > 15 * 60L))
+            return@withLock current
+        val cm = context?.getSystemService(ConnectivityManager::class.java)
+        if (context != null && cm?.getNetworkCapabilities(cm.activeNetwork)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true)
+            return@withLock current
+        val now = elapsedMsProvider()
+        val last = lastRecoveryMs
+        if (last != null && now >= last && now - last < 60_000L) return@withLock current
+        lastRecoveryMs = now
+        try { reverifyOnlineLocked() }
+        finally { _state.update { it.copy(isBusy = false) } }
+    }
+
+    suspend fun reverifyOnline(): LicenseUiState = onlineRecoveryMutex.withLock {
+        try { reverifyOnlineLocked() }
+        finally { _state.update { it.copy(isBusy = false) } }
+    }
+
+    private suspend fun reverifyOnlineLocked(): LicenseUiState {
         val savedKey = storage.getKey().orEmpty().trim()
         val deviceId = deviceIdProvider()
         if (savedKey.isBlank()) {
@@ -700,6 +764,7 @@ class LicenseManager(
         }
         _state.update { it.copy(isBusy = true, statusMessage = "Đang đồng bộ bản quyền online...") }
         val apiResult = apiClient.verify(savedKey, deviceId)
+        if (storage.getKey().orEmpty().trim() != savedKey) return refreshOfflineState()
         return when (apiResult) {
             is LicenseApiResult.NetworkError -> {
                 // Keep offline grace if still within 3-day monotonic ceiling; downgrade smoothly if exceeded
@@ -996,7 +1061,8 @@ class LicenseManager(
                     "EXPIRED" -> LicenseStatus.EXPIRED
                     "LOCKED", "BANNED", "REVOKED", "SUSPENDED", "DISABLED" -> LicenseStatus.LOCKED
                     "BOUND_OTHER_DEVICE", "DEVICE_MISMATCH" -> LicenseStatus.DEVICE_MISMATCH
-                    else -> LicenseStatus.INVALID_KEY
+                    "INVALID_KEY", "INVALID", "NOT_FOUND", "NONCE_MISMATCH" -> LicenseStatus.INVALID_KEY
+                    else -> LicenseStatus.NETWORK_ERROR
                 }
                 val mustDrop = mappedStatus in setOf(LicenseStatus.EXPIRED, LicenseStatus.LOCKED)
                 if (mustDrop && key.trim() == storage.getKey().orEmpty().trim()) {
@@ -1299,10 +1365,22 @@ class LicenseManager(
                         instance = it
                         // Process lifetime, not the browser Activity lifecycle: the Player
                         // or background playback must not suspend local expiry checks.
-                        CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+                        CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
                             while (isActive) {
                                 if (it.state.value.isVip) it.tickRemaining()
                                 delay(1000L)
+                            }
+                        }
+                        CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+                            while (isActive) {
+                                try {
+                                    it.recoverOnlineIfNeeded()
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    it.refreshOfflineState()
+                                }
+                                delay(60_000L)
                             }
                         }
                     }

@@ -71,11 +71,10 @@ class MainActivity : AppCompatActivity() {
     private var settingsSheets = 0
     private var scrollStopRunnable: Runnable? = null
     private val glassBackdrops = java.util.Collections.newSetFromMap(java.util.WeakHashMap<GlassBackdropView, Boolean>())
-    private var browserTopGlass: GlassBackdropView? = null
-    private var browserBottomGlass: GlassBackdropView? = null
-    private var opticalGeneration = 0
     private var opticalPending: Runnable? = null
-    private var lastOpticalAt = 0L
+    private val webChromeScript: String by lazy {
+        runCatching { assets.open("kinox_chrome_overlay.js").bufferedReader().use { it.readText() } }.getOrDefault("")
+    }
     private var cutoutInset = 0
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarWrap: FrameLayout
@@ -94,7 +93,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabCountLabel: TextView
     private lateinit var tabSquare: FrameLayout
     private lateinit var webContainer: FrameLayout
-    private lateinit var addressBackdrop: View
     private var nextEpisodeUrl: String? = null
     private var theaterPlaying = false
     private val videoButtonCycle = VideoButtonCycle()
@@ -347,7 +345,7 @@ class MainActivity : AppCompatActivity() {
                 runCatching { RemoteBlocklist.refresh() }
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            // Keep the browser viewport below stable chrome even during system bar transitions.
+            // Keep OS insets stable while the browser overlays its floating chrome.
             val bars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             statusInset = bars.top; navInset = bars.bottom; cutoutInset = maxOf(bars.left, bars.right)
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
@@ -456,67 +454,56 @@ class MainActivity : AppCompatActivity() {
         if (calm) scheduleOpticalBands() else clearOpticalBands()
     }
 
-    private fun clearOpticalBands() {
-        opticalGeneration++
-        opticalPending?.let { handler.removeCallbacks(it) }
-        opticalPending = null
-        browserTopGlass?.setOpticalBand(null)
-        browserBottomGlass?.setOpticalBand(null)
-    }
+    // The normal web viewport extends behind the chrome; CSS inside that
+    // same WebView supplies bounded scroll room, edge controls and optional
+    // displacement of the real backdrop. Never capture or re-render video.
+    private fun clearOpticalBands() = scheduleWebChrome(false)
+    private fun scheduleOpticalBands() = scheduleWebChrome(true)
 
-    private fun canSampleOptics(): Boolean {
+    private fun canUseWebRefraction(): Boolean {
         if (Build.VERSION.SDK_INT < 31 || isMaliDimensity || !hasWindowFocus() ||
             isFinishing || isDestroyed || !::webView.isInitialized || !::home.isInitialized ||
             Prefs.appLock || isIncognitoActive() || keyboardVisible ||
-            (::progress.isInitialized && progress.visibility == View.VISIBLE) || theater || customView != null || nativePlayerOpening || nativePlayerWebView != null ||
-            videoRectPlaying || isScrolling || menuOpenFreeze || settingsSheets > 0 ||
-            home.visibility == View.VISIBLE ||
+            (::progress.isInitialized && progress.visibility == View.VISIBLE) || theater || customView != null ||
+            nativePlayerOpening || nativePlayerWebView != null || videoRectPlaying || isScrolling ||
+            menuOpenFreeze || settingsSheets > 0 || home.visibility == View.VISIBLE ||
             !::licenseManager.isInitialized || !licenseManager.hasGlassTransparency()) return false
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         return !am.isLowRamDevice && am.memoryClass >= 192 &&
             !NetworkWorkState.snapshot(this).constrained && webView.isShown
     }
 
-    // Chrome has reserved space (fixed web controls must never be covered).
-    // Sample only the adjacent content edges at idle, never the glass itself.
-    // 72 x 6 pixels, RAM only; no sampling in private tabs, during video or scroll.
-    private fun scheduleOpticalBands() {
-        if (!canSampleOptics()) { clearOpticalBands(); return }
+    private fun scheduleWebChrome(allowOptics: Boolean = true) {
+        if (!::webView.isInitialized || !::home.isInitialized || !::addressBar.isInitialized ||
+            !::toolbarWrap.isInitialized || isDestroyed) return
         opticalPending?.let { handler.removeCallbacks(it) }
         val source = webView
-        val generation = ++opticalGeneration
+        // Disable optical work immediately on video, scroll, tab change or
+        // focus loss; use one delayed reconciliation when the page settles.
         val r = Runnable {
             opticalPending = null
-            if (generation != opticalGeneration || source !== webView || !canSampleOptics()) return@Runnable
-            val now = android.os.SystemClock.uptimeMillis()
-            if (now - lastOpticalAt < 700L) return@Runnable
-            lastOpticalAt = now
-            val location = IntArray(2)
-            source.getLocationInWindow(location)
-            val x = location[0].coerceAtLeast(0)
-            val y = location[1].coerceAtLeast(0)
-            val endX = minOf(location[0] + source.width, window.decorView.width)
-            val endY = minOf(location[1] + source.height, window.decorView.height)
-            val strip = minOf(dp(12), (endY - y) / 2)
-            if (endX <= x || strip <= 0) return@Runnable
-            fun copy(glass: GlassBackdropView?, top: Boolean) {
-                if (glass == null || !glass.isShown || glass.fastScrim) return
-                val area = if (top) android.graphics.Rect(x, y, endX, y + strip)
-                    else android.graphics.Rect(x, endY - strip, endX, endY)
-                val sample = android.graphics.Bitmap.createBitmap(72, 6, android.graphics.Bitmap.Config.ARGB_8888)
-                runCatching {
-                    PixelCopy.request(window, area, sample, { result ->
-                        if (result == PixelCopy.SUCCESS && generation == opticalGeneration &&
-                            source === webView && canSampleOptics()) glass.setOpticalBand(sample)
-                        else sample.recycle()
-                    }, handler)
-                }.onFailure { sample.recycle() }
+            if (source !== webView || isDestroyed || isFinishing || webChromeScript.isBlank()) return@Runnable
+            val full = theater || customView != null || home.visibility == View.VISIBLE
+            if (full) {
+                source.evaluateJavascript("if(window.__kinoxChromeOverlay)window.__kinoxChromeOverlay({enabled:false});", null)
+                return@Runnable
             }
-            copy(browserTopGlass, true)
-            copy(browserBottomGlass, false)
+            if (source.width <= 0 || source.height <= 0) return@Runnable
+            val topPad = dp(4 + 48 + 2 + 4)
+            val bottomPad = if (!toolbarHidden && !keyboardVisible) dp(54 + 8 + 8) else 0
+            val topX = maxOf(dp(12), cutoutInset)
+            val bottomX = maxOf(dp(16), cutoutInset)
+            val topWidth = (source.width - 2 * topX).coerceAtLeast(0)
+            val bottomWidth = (source.width - 2 * bottomX).coerceAtLeast(0)
+            val bottomY = (source.height - dp(54 + 8)).coerceAtLeast(0)
+            val optics = allowOptics && canUseWebRefraction()
+            val cfg = "{enabled:true,width:${source.width},top:$topPad,bottom:$bottomPad," +
+                "optical:$optics,busy:${isScrolling || videoRectPlaying},topRect:[$topX,${dp(4)},$topWidth,${dp(48)}]," +
+                "bottomRect:[$bottomX,$bottomY,${if (bottomPad > 0) bottomWidth else 0},${dp(54)}]}"
+            source.evaluateJavascript(webChromeScript + "\nwindow.__kinoxChromeOverlay($cfg);", null)
         }
         opticalPending = r
-        handler.postDelayed(r, 400L)
+        handler.postDelayed(r, if (allowOptics) 120L else 0L)
     }
     private fun markScrolling() {
         if (!isScrolling) {
@@ -708,8 +695,6 @@ class MainActivity : AppCompatActivity() {
         // chạm ô Home để nhập (urlField focus) hoặc đã vào web (hideHome).
         if (::addressBar.isInitialized && onHome && !(::urlField.isInitialized && urlField.hasFocus()))
             addressBar.visibility = View.GONE
-        if (::addressBackdrop.isInitialized) addressBackdrop.visibility =
-            if (onHome || theater || customView != null) View.GONE else View.VISIBLE
         if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         if (::toolbar.isInitialized && toolbar.childCount >= 2) {
@@ -730,7 +715,8 @@ class MainActivity : AppCompatActivity() {
         toast(if (incognito) "Tab ẩn danh mới" else "Tab mới")
     }
     private fun switchTab(tab: BrowserTab) {
-        clearOpticalBands()
+        if (::webView.isInitialized)
+            webView.evaluateJavascript("if(window.__kinoxChromeOverlay)window.__kinoxChromeOverlay({enabled:false});",null)
         activeTab()?.let { if (it.id != tab.id) { it.capture(); it.homeVisible = home.visibility == View.VISIBLE; it.scrollY = it.webView.scrollY } }
         antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         TabManager.activeId = tab.id
@@ -845,11 +831,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildAddressBar() {
-        addressBackdrop = View(this).apply {
-            setBackgroundColor(Theme.bgTop(this@MainActivity)); isClickable = false
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        root.addView(addressBackdrop, FrameLayout.LayoutParams(-1, 0, Gravity.TOP))
         addressBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false; clipToPadding = false; translationZ = dp(10).toFloat() }
         val pill = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             elevation = dp(4).toFloat(); translationZ = dp(4).toFloat()
@@ -899,7 +880,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { urlField.clearFocus(); webView.reload() } }
         pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
         val pillWrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        pillWrap.addView(glassBackdrop(24).also { browserTopGlass = it }, FrameLayout.LayoutParams(-1, -1))
+        pillWrap.addView(glassBackdrop(24), FrameLayout.LayoutParams(-1, -1))
         pillWrap.addView(pill, FrameLayout.LayoutParams(-1, -1))
         addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(48)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -924,7 +905,7 @@ class MainActivity : AppCompatActivity() {
             elevation = dp(2).toFloat(); translationZ = dp(2).toFloat() }
         val wrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false; translationZ = dp(12).toFloat() }
         toolbarWrap = wrap
-        wrap.addView(glassBackdrop(27).also { browserBottomGlass = it }, FrameLayout.LayoutParams(-1, -1))
+        wrap.addView(glassBackdrop(27), FrameLayout.LayoutParams(-1, -1))
         toolbar.addView(navIconBtn(R.drawable.ic_nav_back, "Lùi") {
             if (webView.canGoBack()) { hideHome(); webView.goBack() } })
         toolbar.addView(navIconBtn(R.drawable.ic_nav_forward, "Tiến") {
@@ -1489,31 +1470,30 @@ class MainActivity : AppCompatActivity() {
             leftMargin = maxOf(dp(12), cutoutInset); rightMargin = leftMargin
         }
         addressBar.requestLayout()
-        (toolbarWrap.layoutParams as FrameLayout.LayoutParams).bottomMargin = navSafe + dp(8)
+        (toolbarWrap.layoutParams as FrameLayout.LayoutParams).apply {
+            bottomMargin = navSafe + dp(8)
+            leftMargin = maxOf(dp(16), cutoutInset); rightMargin = leftMargin
+        }
         toolbarWrap.requestLayout()
-        // Separate the browser viewport from the address chrome; no overlay/padding trick.
-        val margin = if (fullscreen) 0 else topPad
-        val bottom = if (fullscreen || keyboardVisible) 0 else botPad
+        // Only reserve OS status/navigation insets in the native viewport.
+        // Real web content now renders beneath both floating capsules.
+        val margin = if (fullscreen) 0 else topSafe
+        val bottom = if (fullscreen || keyboardVisible) 0 else navSafe
         val lp = webContainer.layoutParams as FrameLayout.LayoutParams
         if (lp.topMargin != margin || lp.bottomMargin != bottom) {
             chromeResizeUntil = android.os.SystemClock.uptimeMillis() + 220L
             lp.topMargin = margin; lp.bottomMargin = bottom; webContainer.layoutParams = lp
         }
-        if (::addressBackdrop.isInitialized) {
-            val chromeLp = addressBackdrop.layoutParams as FrameLayout.LayoutParams
-            if (chromeLp.height != topPad) { chromeLp.height = topPad; addressBackdrop.layoutParams = chromeLp }
-            addressBackdrop.visibility = if (fullscreen || home.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
         webContainer.setPadding(0, 0, 0, 0)
         TabManager.tabs.forEach { if (it.webView.paddingTop != 0) it.webView.setPadding(0, 0, 0, 0) }
         home.setPadding(0, topPad, 0, if (keyboardVisible) 0 else botPad)
+        scheduleWebChrome(!isScrolling)
         if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE) renderVideoButton()
     }
     private fun applyTheme() {
         val grad = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(Theme.bgTop(this), Theme.bgBottom(this)))
         root.background = grad; home.background = grad
-        if (::addressBackdrop.isInitialized) addressBackdrop.setBackgroundColor(Theme.bgTop(this))
         window.statusBarColor = Theme.bgTop(this); window.navigationBarColor = Theme.bg(this)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = !Theme.dark(this@MainActivity)
@@ -3035,6 +3015,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             antiAdblockRunnable?.let { handler.removeCallbacks(it) }
             resetDetectedVideos(); nextEpisodeUrl = null
             progress.visibility = View.VISIBLE
+            scheduleWebChrome(false)
             if (url != null && home.visibility != View.VISIBLE) {
                 if (barsHidden) { islandSavedUrl = url; urlField.setText(shortDomain(url)); urlField.textAlignment = View.TEXT_ALIGNMENT_CENTER }
                 else urlField.setText(url)
@@ -3809,7 +3790,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
     }
     override fun onDestroy() {
-        clearOpticalBands()
+        opticalPending?.let { handler.removeCallbacks(it) }; opticalPending = null
         handler.removeCallbacksAndMessages(null)
         NetworkWorkState.browserStreaming = false
         NetworkWorkState.theaterStreaming = false

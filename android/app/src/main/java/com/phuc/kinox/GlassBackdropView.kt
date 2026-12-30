@@ -1,9 +1,6 @@
 package com.phuc.kinox
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapShader
-import android.graphics.Matrix
 import android.graphics.RadialGradient
 import android.graphics.Canvas
 import android.graphics.Color
@@ -15,9 +12,9 @@ import android.view.View
 
 /**
  * Neutral, shallow optical glass for browser chrome. The foreground never
- * belongs to this layer. Cached gradients plus an optional tiny adjacent
- * page-edge colour sample on capable devices. No per-frame rendering or
- * WebView draw-to-bitmap. The sample is not native optical refraction.
+ * belongs to this layer. Cached neutral tint and highlights over the real
+ * WebView underneath; the optional optical filter is in the web compositor.
+ * No pixel copies or drawn screenshots.
  */
 class GlassBackdropView(context: Context, private var dark: Boolean) : View(context) {
     private val density = resources.displayMetrics.density
@@ -26,26 +23,6 @@ class GlassBackdropView(context: Context, private var dark: Boolean) : View(cont
     private var reflection: Shader? = null
     private var edge: Shader? = null
     private var depth: Shader? = null
-    private var opticalBand: BitmapShader? = null
-    private var opticalWidth = 0
-    private var opticalHeight = 0
-
-    fun setOpticalBand(bitmap: Bitmap?) {
-        opticalBand = bitmap?.let { BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.MIRROR) }
-        opticalWidth = bitmap?.width ?: 0
-        opticalHeight = bitmap?.height ?: 0
-        updateBandMatrix()
-        invalidate()
-    }
-
-    private fun updateBandMatrix() {
-        if (opticalWidth <= 0 || opticalHeight <= 0 || width <= 0 || height <= 0) return
-        opticalBand?.setLocalMatrix(Matrix().apply {
-            setScale(width.toFloat() / opticalWidth, height.toFloat() * .38f / opticalHeight)
-            postTranslate(0f, height * .12f)
-        })
-    }
-
     var scrollingFreeze = false
         set(v) { if (field != v) { field = v; invalidate() } }
     var fastScrim = false
@@ -71,7 +48,6 @@ class GlassBackdropView(context: Context, private var dark: Boolean) : View(cont
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         updateGeometry(w, h)
-        updateBandMatrix()
     }
 
     private fun updateGeometry(w: Int, h: Int) {
@@ -87,8 +63,8 @@ class GlassBackdropView(context: Context, private var dark: Boolean) : View(cont
                 if (dark) 0x2C000000 else 0x229CA7B6),
             floatArrayOf(0f, .70f, 1f), Shader.TileMode.CLAMP)
         edge = LinearGradient(0f, 0f, w * .28f, h.toFloat(),
-            if (dark) intArrayOf(0x80FFFFFF.toInt(), 0x13FFFFFF, 0x3DFFFFFF)
-            else intArrayOf(0xC0FFFFFF.toInt(), 0x15929CA8, 0x40929CA8),
+            if (dark) intArrayOf(0x54FFFFFF, 0x0DFFFFFF, 0x26FFFFFF)
+            else intArrayOf(0x8CFFFFFF.toInt(), 0x12929CA8, 0x24929CA8),
             floatArrayOf(0f, .55f, 1f), Shader.TileMode.CLAMP)
     }
 
@@ -97,20 +73,14 @@ class GlassBackdropView(context: Context, private var dark: Boolean) : View(cont
         if (rect.isEmpty) return
         val r = rect.height() / 2f
         val densityFactor = (1f - transparency) / .9f
-        // A stronger neutral base preserves white/dark text on both themes.
-        val alpha = ((if (dark) 86f else 108f) + densityFactor * 118f).toInt()
+        // See the real web content even on the lightweight path, with a
+        // neutral tint for readable foreground. At 68%, alpha is ~41%.
+        val alpha = ((if (dark) 64f else 76f) + densityFactor * 136f).toInt().coerceIn(0,255)
         paint.shader = null
         paint.style = Paint.Style.FILL
         paint.color = if (dark) Color.argb(alpha, 34, 35, 40) else Color.argb(alpha, 247, 248, 250)
         canvas.drawRoundRect(rect, r, r, paint)
         if (!fastScrim && !scrollingFreeze) {
-            opticalBand?.let {
-                paint.shader = it
-                paint.alpha = (transparency * 76).toInt()
-                paint.isFilterBitmap = true
-                canvas.drawRoundRect(rect, r, r, paint)
-                paint.isFilterBitmap = false
-            }
             paint.shader = depth
             paint.alpha = 255
             canvas.drawRoundRect(rect, r, r, paint)
@@ -119,7 +89,7 @@ class GlassBackdropView(context: Context, private var dark: Boolean) : View(cont
         paint.shader = reflection
         canvas.drawRoundRect(rect, r, r, paint)
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = .65f * density
+        paint.strokeWidth = .55f * density
         paint.alpha = 255
         paint.shader = edge
         canvas.drawRoundRect(rect, r, r, paint)

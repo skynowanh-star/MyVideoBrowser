@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 OUT = pathlib.Path("verify-out")
 OUT.mkdir(exist_ok=True)
-PREFIX = "kinox-v1.3.18"
+PREFIX = "kinox-v1.3.19"
 PORT = 8765
 
 
@@ -203,23 +203,8 @@ def go_page(path, already_focused=False):
 
 
 def main():
-    w, h = dimensions()
-    if not tap_ui("Menu tiện ích"):
-        tap(int(w * .9), h - 160)
-    time.sleep(1)
-    capture("menu", "Cài đặt")
-    assert tap_ui("Cài đặt"), "settings row missing"
-    time.sleep(1.5)
-    capture("settings", "Đóng cài đặt")
-    assert tap_ui("Sáng"), "light theme segment missing"
-    time.sleep(1.4)
-    capture("settings-light", "Đóng cài đặt")
-    assert tap_ui("Tối"), "dark theme segment missing"
-    time.sleep(1.4)
-    close_settings()
-    # Return to the normal start page using its own navigation button.
-    assert tap_ui("Trang chủ"), "home navigation missing"
-    time.sleep(.5)
+    # Start with the web chrome; previous emulators died on the first
+    # WebView render after spending time on static settings screenshots.
     assert tap_ui("Tìm kiếm hoặc nhập URL"), "home search missing"
     time.sleep(.6)
     with tempfile.TemporaryDirectory(prefix="kinox-ui-fixture-") as tmp:

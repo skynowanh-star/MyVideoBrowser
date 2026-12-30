@@ -255,7 +255,7 @@ class MainActivity : AppCompatActivity() {
         lastOnlineReverifyMs = now
         licenseRecoveryJob = lifecycleScope.launch {
             try {
-                withContext(Dispatchers.IO) { licenseManager.reverifyOnline() }
+                withContext(Dispatchers.IO) { licenseManager.recoverOnlineIfNeeded(force = true) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

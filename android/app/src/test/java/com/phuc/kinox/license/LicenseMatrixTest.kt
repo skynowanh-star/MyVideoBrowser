@@ -33,6 +33,12 @@ class LicenseMatrixTest {
         private var recheckBySec: Long = 0L
         private var highWaterSec: Long = 0L
         private var highWaterElapsedMs: Long = 0L
+        var bootCount = -1
+        private var verifiedBoot = -1
+        private var highWaterBoot = -1
+        override fun getCurrentBootCount() = bootCount
+        override fun getVerifiedBootCount() = verifiedBoot
+        override fun getHighWaterBootCount() = highWaterBoot
         private var realExpiresAtSec: Long = 0L
         private var revokedRealExpiresAtSec: Long = 0L
         private var revokedAtSec: Long = 0L
@@ -74,9 +80,10 @@ class LicenseMatrixTest {
         }
 
         override fun updateHighWaterEpochSec(epochSec: Long, elapsedMs: Long) {
-            if (epochSec >= highWaterSec) {
+            if (epochSec > highWaterSec || (epochSec == highWaterSec && highWaterBoot != bootCount)) {
                 highWaterSec = epochSec
                 highWaterElapsedMs = elapsedMs
+                highWaterBoot = bootCount
             }
         }
 
@@ -99,6 +106,8 @@ class LicenseMatrixTest {
             highWaterSec = if (trustedServerAnchor) verifiedEpochSec
             else maxOf(highWaterSec, verifiedEpochSec)
             highWaterElapsedMs = verifiedElapsedMs
+            highWaterBoot = bootCount
+            verifiedBoot = bootCount
         }
 
         override fun clear() {
@@ -1155,6 +1164,165 @@ class LicenseMatrixTest {
         val rolledBack = mgr.refreshOfflineState()
         assertFalse(rolledBack.isVip)
         assertEquals(LicenseStatus.OFFLINE_GRACE_EXCEEDED, rolledBack.status)
+    }
+
+    @Test
+    fun knownBootReboot_longUptimeAndRepeatedReboot_preserveDeadlineRejectRollback() = runBlocking {
+        val kp = generateMockKeyPair()
+        val did = "00112233445566778899AABB"
+        val serverStart = 1_800_000_000L
+        var wall = serverStart
+        var elapsed = 1_000L
+        val realExp = serverStart + 30L * 24L * 3600L
+        val tokenExp = serverStart + LicenseConstants.OFFLINE_GRACE_MAX_SEC
+        val storage = InMemoryStorage().apply { bootCount = 100 }
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, 262143, serverStart - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", serverStart)
+                    put("expires_at", realExp)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp)
+                }
+                return HttpResponse(200, resp.toString(), serverStart)
+            }
+        }
+        fun newManager() = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = JvmCanonicalRs256Verifier(kp),
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { wall },
+            elapsedMsProvider = { elapsed }
+        )
+        val mgr = newManager()
+        mgr.initialize()
+        assertTrue(mgr.activateKey("MOCK-TRUSTEDNOW-REBOOT").isVip)
+
+
+        // Actual reboot, but new uptime exceeds the verification uptime
+        // and the last sampled uptime. Boot count, not uptime comparison,
+        // distinguishes it. The wall clock reflects powered-off time.
+        storage.bootCount++
+        elapsed = 5_000L
+        wall = serverStart + 86400L
+        val restarted = newManager().also { it.initialize() }
+        assertTrue(restarted.state.value.isVip)
+        assertEquals(realExp - wall, restarted.state.value.vipRemainingSec)
+        assertEquals(tokenExp - wall, restarted.state.value.offlineRemainingSec)
+        val remaining = restarted.state.value.vipRemainingSec
+        repeat(20) { restarted.refreshOfflineState() }
+        assertEquals(remaining, restarted.state.value.vipRemainingSec)
+        // Another reboot with rolled-back wall must fail closed, key retained.
+        storage.bootCount++
+        elapsed = 10_000L
+        wall -= 3600L
+        val rollback = newManager().also { it.initialize() }
+        assertFalse(rollback.state.value.isVip)
+        assertTrue(rollback.hasSavedKey())
+        // Correct clock restores legitimately, but never beyond the original signed deadline.
+        wall = tokenExp + 1
+        assertFalse(rollback.refreshOfflineState().isVip)
+    }
+
+    @Test
+    fun transientHttpAndAmbiguousResponsesNotInvalidKey_explicitDenialStillAuthoritative() = runBlocking {
+        var code = 429
+        var responseBody = ""
+        val api = LicenseApiClient(
+            endpointProvider = { "https://mock/exec" },
+            transport = object : LicenseHttpTransport {
+                override suspend fun postJson(url: String, jsonBody: String) =
+                    HttpResponse(code, responseBody, null)
+            }
+        )
+        for ((http, body) in listOf(429 to "", 503 to "", 403 to "{}",
+                200 to "{}", 200 to "{\"status\":\"UNAVAILABLE\"}")) {
+            code = http
+            responseBody = body
+            assertTrue(api.verify("SAVED", "DEVICE") is LicenseApiResult.NetworkError)
+        }
+        code = 403
+        responseBody = "{\"status\":\"LOCKED\"}"
+        assertEquals("LOCKED", (api.verify("SAVED", "DEVICE") as LicenseApiResult.Rejected).code)
+        code = 200
+        responseBody = "{\"status\":\"EXPIRED\"}"
+        assertEquals("EXPIRED", (api.verify("SAVED", "DEVICE") as LicenseApiResult.Rejected).code)
+        responseBody = "{\"status\":\"INVALID_KEY\"}"
+        assertEquals("INVALID_KEY", (api.verify("SAVED", "DEVICE") as LicenseApiResult.Rejected).code)
+    }
+
+    @Test
+    fun automaticRecovery_savedKeyRetriesAfterTransientFailureAndDailyTokenExpiry() = runBlocking {
+        val kp = generateMockKeyPair()
+        val did = "00112233445566778899AABB"
+        val serverStart = 1_800_000_000L
+        var wall = serverStart
+        var elapsed = 1_000L
+        val realExp = serverStart + 30L * 24L * 3600L
+        var tokenExp = serverStart + 86400L
+        var fail = false
+        var requests = 0
+        val storage = InMemoryStorage().apply { bootCount = 100 }
+        val transport = object : LicenseHttpTransport {
+            override suspend fun postJson(url: String, jsonBody: String): HttpResponse {
+                requests++
+                if (fail) throw java.io.IOException("offline")
+                val req = JSONObject(jsonBody)
+                val token = signCanonicalToken(kp, did, 262143, wall - 60L, tokenExp)
+                val resp = JSONObject().apply {
+                    put("status", "ACTIVE")
+                    put("nonce", req.getString("nonce"))
+                    put("features_mask", 262143)
+                    put("canonical_token", token)
+                    put("server_time", wall)
+                    put("expires_at", realExp)
+                    put("rs256_exp", tokenExp)
+                    put("recheck_by", tokenExp)
+                }
+                return HttpResponse(200, resp.toString(), wall)
+            }
+        }
+        fun newManager() = LicenseManager(
+            context = null,
+            storage = storage,
+            verifier = JvmCanonicalRs256Verifier(kp),
+            apiClient = LicenseApiClient(transport = transport, endpointProvider = { "https://mock/exec" }),
+            deviceIdProvider = { did },
+            nowEpochSecProvider = { wall },
+            elapsedMsProvider = { elapsed }
+        )
+        val mgr = newManager()
+        mgr.initialize()
+        assertTrue(mgr.activateKey("MOCK-TRUSTEDNOW-REBOOT").isVip)
+
+
+
+        assertEquals(1, requests)
+        // Daily token ends while real entitlement remains and network stays online.
+        wall = tokenExp + 1
+        elapsed += 86401_000L
+        assertFalse(mgr.tickRemaining().isVip)
+        fail = true
+        assertFalse(mgr.recoverOnlineIfNeeded().isVip)
+        assertTrue(mgr.hasSavedKey())
+        assertEquals(2, requests)
+        mgr.recoverOnlineIfNeeded(force = true)
+        assertEquals(2, requests)
+        fail = false
+        elapsed += 60_000L
+        wall += 60L
+        tokenExp = wall + 86400L
+        assertTrue(mgr.recoverOnlineIfNeeded().isVip)
+        assertEquals(3, requests)
+        assertEquals(realExp - wall, mgr.state.value.vipRemainingSec)
     }
 
     @Test

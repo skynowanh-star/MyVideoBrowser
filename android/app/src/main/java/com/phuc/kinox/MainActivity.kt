@@ -71,6 +71,11 @@ class MainActivity : AppCompatActivity() {
     private var settingsSheets = 0
     private var scrollStopRunnable: Runnable? = null
     private val glassBackdrops = java.util.Collections.newSetFromMap(java.util.WeakHashMap<GlassBackdropView, Boolean>())
+    private var browserTopGlass: GlassBackdropView? = null
+    private var browserBottomGlass: GlassBackdropView? = null
+    private var opticalGeneration = 0
+    private var opticalPending: Runnable? = null
+    private var lastOpticalAt = 0L
     private var cutoutInset = 0
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarWrap: FrameLayout
@@ -150,7 +155,7 @@ class MainActivity : AppCompatActivity() {
             // loading surface is reused by enterTheater below.
             theaterContainer.setBackgroundColor(Color.BLACK)
             theaterContainer.visibility = View.VISIBLE
-            theaterLoading.visibility = View.VISIBLE
+            theaterLoading.showBlocking(true)
             theaterLoading.bringToFront()
             addressBar.visibility = View.GONE
             toolbarWrap.visibility = View.GONE
@@ -448,6 +453,70 @@ class MainActivity : AppCompatActivity() {
         if (blurEnabledState == calm) return
         blurEnabledState = calm
         glassBackdrops.forEach { it.scrollingFreeze = !calm }
+        if (calm) scheduleOpticalBands() else clearOpticalBands()
+    }
+
+    private fun clearOpticalBands() {
+        opticalGeneration++
+        opticalPending?.let { handler.removeCallbacks(it) }
+        opticalPending = null
+        browserTopGlass?.setOpticalBand(null)
+        browserBottomGlass?.setOpticalBand(null)
+    }
+
+    private fun canSampleOptics(): Boolean {
+        if (Build.VERSION.SDK_INT < 31 || isMaliDimensity || !hasWindowFocus() ||
+            isFinishing || isDestroyed || !::webView.isInitialized || !::home.isInitialized ||
+            Prefs.appLock || isIncognitoActive() || keyboardVisible ||
+            (::progress.isInitialized && progress.visibility == View.VISIBLE) || theater || customView != null || nativePlayerOpening || nativePlayerWebView != null ||
+            videoRectPlaying || isScrolling || menuOpenFreeze || settingsSheets > 0 ||
+            home.visibility == View.VISIBLE ||
+            !::licenseManager.isInitialized || !licenseManager.hasGlassTransparency()) return false
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return !am.isLowRamDevice && am.memoryClass >= 192 &&
+            !NetworkWorkState.snapshot(this).constrained && webView.isShown
+    }
+
+    // Chrome has reserved space (fixed web controls must never be covered).
+    // Sample only the adjacent content edges at idle, never the glass itself.
+    // 72 x 6 pixels, RAM only; no sampling in private tabs, during video or scroll.
+    private fun scheduleOpticalBands() {
+        if (!canSampleOptics()) { clearOpticalBands(); return }
+        opticalPending?.let { handler.removeCallbacks(it) }
+        val source = webView
+        val generation = ++opticalGeneration
+        val r = Runnable {
+            opticalPending = null
+            if (generation != opticalGeneration || source !== webView || !canSampleOptics()) return@Runnable
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastOpticalAt < 700L) return@Runnable
+            lastOpticalAt = now
+            val location = IntArray(2)
+            source.getLocationInWindow(location)
+            val x = location[0].coerceAtLeast(0)
+            val y = location[1].coerceAtLeast(0)
+            val endX = minOf(location[0] + source.width, window.decorView.width)
+            val endY = minOf(location[1] + source.height, window.decorView.height)
+            val strip = minOf(dp(12), (endY - y) / 2)
+            if (endX <= x || strip <= 0) return@Runnable
+            fun copy(glass: GlassBackdropView?, top: Boolean) {
+                if (glass == null || !glass.isShown || glass.fastScrim) return
+                val area = if (top) android.graphics.Rect(x, y, endX, y + strip)
+                    else android.graphics.Rect(x, endY - strip, endX, endY)
+                val sample = android.graphics.Bitmap.createBitmap(72, 6, android.graphics.Bitmap.Config.ARGB_8888)
+                runCatching {
+                    PixelCopy.request(window, area, sample, { result ->
+                        if (result == PixelCopy.SUCCESS && generation == opticalGeneration &&
+                            source === webView && canSampleOptics()) glass.setOpticalBand(sample)
+                        else sample.recycle()
+                    }, handler)
+                }.onFailure { sample.recycle() }
+            }
+            copy(browserTopGlass, true)
+            copy(browserBottomGlass, false)
+        }
+        opticalPending = r
+        handler.postDelayed(r, 400L)
     }
     private fun markScrolling() {
         if (!isScrolling) {
@@ -661,6 +730,7 @@ class MainActivity : AppCompatActivity() {
         toast(if (incognito) "Tab ẩn danh mới" else "Tab mới")
     }
     private fun switchTab(tab: BrowserTab) {
+        clearOpticalBands()
         activeTab()?.let { if (it.id != tab.id) { it.capture(); it.homeVisible = home.visibility == View.VISIBLE; it.scrollY = it.webView.scrollY } }
         antiAdblockRunnable?.let { handler.removeCallbacks(it) }
         TabManager.activeId = tab.id
@@ -677,7 +747,9 @@ class MainActivity : AppCompatActivity() {
         if (!tab.homeVisible && tab.url.startsWith("http") && tab.webView.url.isNullOrBlank())
             tab.webView.loadUrl(tab.url)
         layoutBars(); syncAddressChrome(); saveSession()
-        if (!tab.homeVisible && tab.url.isNotBlank()) { scanNextEpisode(); requestVideoRect() }
+        if (!tab.homeVisible && tab.url.isNotBlank()) {
+            scanNextEpisode(); requestVideoRect(); scheduleOpticalBands()
+        }
     }
     private fun closeTab(tab: BrowserTab) {
         val wasActive = tab.id == TabManager.activeId
@@ -827,7 +899,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { urlField.clearFocus(); webView.reload() } }
         pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
         val pillWrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        pillWrap.addView(glassBackdrop(24), FrameLayout.LayoutParams(-1, -1))
+        pillWrap.addView(glassBackdrop(24).also { browserTopGlass = it }, FrameLayout.LayoutParams(-1, -1))
         pillWrap.addView(pill, FrameLayout.LayoutParams(-1, -1))
         addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(48)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -842,7 +914,7 @@ class MainActivity : AppCompatActivity() {
         val pad = dp(12); setPadding(pad, pad, pad, pad)
         background = glassTouch(this@MainActivity, 27, Theme.dark(this@MainActivity))
         contentDescription = desc
-        elevation = dp(4).toFloat()
+        elevation = 0f
         isFocusable = true
         setOnClickListener { click() }
         layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
@@ -852,7 +924,7 @@ class MainActivity : AppCompatActivity() {
             elevation = dp(2).toFloat(); translationZ = dp(2).toFloat() }
         val wrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false; translationZ = dp(12).toFloat() }
         toolbarWrap = wrap
-        wrap.addView(glassBackdrop(27), FrameLayout.LayoutParams(-1, -1))
+        wrap.addView(glassBackdrop(27).also { browserBottomGlass = it }, FrameLayout.LayoutParams(-1, -1))
         toolbar.addView(navIconBtn(R.drawable.ic_nav_back, "Lùi") {
             if (webView.canGoBack()) { hideHome(); webView.goBack() } })
         toolbar.addView(navIconBtn(R.drawable.ic_nav_forward, "Tiến") {
@@ -875,7 +947,7 @@ class MainActivity : AppCompatActivity() {
             text = TabManager.tabs.size.toString(); textSize = 12f
             setTextColor(Theme.text(this@MainActivity)); gravity = Gravity.CENTER
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
+            setShadowLayer(1.5f, 0f, 1f, Color.argb(90, 0, 0, 0))
         }
         tabSquare.addView(tabCountLabel, FrameLayout.LayoutParams(-1, -1))
         tabBtn.addView(tabSquare, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
@@ -1353,7 +1425,8 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) restoreVideoImmersive()
+        if (hasFocus) { restoreVideoImmersive(); scheduleOpticalBands() }
+        else clearOpticalBands()
     }
     private fun enterFullscreen() {
         if (::theaterContainer.isInitialized) theaterContainer.setPadding(0, 0, 0, 0)
@@ -1454,7 +1527,7 @@ class MainActivity : AppCompatActivity() {
                 child.background = glassTouch(this, 27, dark)
             }
             tabCountLabel.setTextColor(Theme.text(this))
-            tabCountLabel.setShadowLayer(if (dark) 4f else 0f, 0f, 1f, Color.argb(115, 0, 0, 0))
+            tabCountLabel.setShadowLayer(if (dark) 1.5f else 0f, 0f, 1f, Color.argb(90, 0, 0, 0))
             tabSquare.background = GradientDrawable().apply {
                 cornerRadius = dp(6).toFloat(); setColor(Color.TRANSPARENT)
                 setStroke((1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Theme.text(this@MainActivity))
@@ -1531,6 +1604,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Home ----------
     private fun showHome() {
+        clearOpticalBands()
         clearVideoButton()
         barsHidden = false; scrollAccum = 0
         // Start Page: ẩn addressBar, chỉ hiện khi chạm search giả / hideHome.
@@ -1955,7 +2029,7 @@ class MainActivity : AppCompatActivity() {
         theaterOverlay.setNextEpisodeAvailable(nextEpisodeUrl != null)
         theaterOverlay.update(videoTime, videoDuration, true)
         theaterOverlay.visibility = View.GONE
-        theaterLoading.visibility = View.VISIBLE; theaterLoading.bringToFront()
+        theaterLoading.showBlocking(true); theaterLoading.bringToFront()
         val timeout = Runnable { if (theater && theaterAttempt == attempt && !theaterReady) failTheater() }
         theaterTimeout = timeout; handler.postDelayed(timeout, 20000)
         registerTheaterPlayback()
@@ -2072,7 +2146,7 @@ class MainActivity : AppCompatActivity() {
           if(window.__kinoxTheaterTimer)clearInterval(window.__kinoxTheaterTimer);
           if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();
           window.__kinoxTheaterToken=$theaterAttempt;
-          var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0, frameReady=false, lastTime=-1, frameAsked=false;
+          var token=$theaterAttempt, v=null, sought=false, armed=false, wantPlay=true, lastTry=0, frameReady=false, lastTime=-1, frameAsked=false, armedAt=0;
           var restore=[], cssDocs=[], watchRecord=null;
           var watchVivid=false,watchVolume=-1,watchSet=false;
           function restoreWatch(){
@@ -2148,7 +2222,7 @@ class MainActivity : AppCompatActivity() {
                 return score(b)-score(a);
               });
               if(!list.length)return;
-              v=list[0].v;window.__kinoxVideo=v;window.__kinoxFrameChain=list[0].frames;sought=false;armed=false;frameReady=false;frameAsked=false;lastTime=-1;
+              v=list[0].v;window.__kinoxVideo=v;window.__kinoxFrameChain=list[0].frames;sought=false;armed=false;frameReady=false;frameAsked=false;lastTime=-1;armedAt=0;
             }
             if(!sought&&v.readyState>=1&&Number.isFinite(v.duration)){
               sought=true;if($startAt>0&&$startAt<v.duration-1&&Math.abs(v.currentTime-$startAt)>3){try{v.currentTime=$startAt;}catch(e){}}
@@ -2159,12 +2233,12 @@ class MainActivity : AppCompatActivity() {
               var d=v.ownerDocument,st=d.createElement('style');st.id='kinox-theater-style';
               st.textContent='.ytp-chrome-top,.ytp-chrome-bottom,.ytp-bezel,.jw-controls,.vjs-control-bar,.vjs-big-play-button,.jw-display,.plyr__controls,.plyr__control--overlaid,.art-controls,.dplayer-controller,video::-webkit-media-controls{display:none!important;pointer-events:none!important}';
               (d.head||d.documentElement).appendChild(st);cssDocs.push(st);
-              v.style.setProperty('object-fit','contain','important');armed=true;lastTime=v.currentTime;
+              v.style.setProperty('object-fit','contain','important');armed=true;lastTime=v.currentTime;armedAt=Date.now();
               applyWatch();
                if(v.requestVideoFrameCallback&&!frameAsked){frameAsked=true;var target=v;
                  target.requestVideoFrameCallback(function(){if(v===target&&window.__kinoxTheaterToken===token){frameReady=true;report();}});}
              }
-             if(armed&&!frameAsked&&!v.paused&&!v.seeking&&v.readyState>=2&&lastTime>=0&&v.currentTime>lastTime+0.04){
+             if(armed&&!frameReady&&(!frameAsked||Date.now()-armedAt>=700)&&!v.paused&&!v.seeking&&v.readyState>=2&&lastTime>=0&&v.currentTime>lastTime+0.12){
                frameReady=true;
 
             }
@@ -2263,7 +2337,7 @@ class MainActivity : AppCompatActivity() {
         theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
         playbackRoute.cancelPending()
         theaterAttempt++; theaterReady = false
-        theaterLoading.visibility = View.GONE
+        theaterLoading.hideLoading()
         val hadTheaterWebView = theaterWebView != null
         theater = false
         endTheaterWatchingProfile()
@@ -2501,7 +2575,7 @@ class MainActivity : AppCompatActivity() {
                     theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
                     playbackRoute.theaterReady(activeTab()?.id, webView.url, isIncognitoActive())
                     if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
-                    theaterLoading.visibility = View.GONE
+                    theaterLoading.hideLoading()
                     if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
                     applyTheaterWatchingProfile()
                     theaterOverlay.visibility = View.VISIBLE; theaterOverlay.bringToFront(); restoreVideoImmersive()
@@ -3006,6 +3080,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 }
             }
             syncAddressChrome(); saveSession()
+            scheduleOpticalBands()
         }
         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
             super.doUpdateVisitedHistory(view, url, isReload)
@@ -3177,7 +3252,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 theater = true; theaterReady = true
                 NetworkWorkState.theaterStreaming = true
                 beginTheaterWatchingProfile()
-                theaterLoading.visibility = View.GONE
+                theaterLoading.hideLoading()
                 theaterOverlay.show(webView.title ?: currentPageUrl, effectiveIntroSkip())
                 webView.evaluateJavascript(theaterJs(0.0), null)
             }
@@ -3659,6 +3734,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }.setNegativeButton("Hủy", null).show()
     }
     override fun onPause() {
+        clearOpticalBands()
         super.onPause(); saveSession()
         scrollStopRunnable?.let { handler.removeCallbacks(it) }
         antiAdblockRunnable?.let { handler.removeCallbacks(it) }
@@ -3733,6 +3809,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
     }
     override fun onDestroy() {
+        clearOpticalBands()
         handler.removeCallbacksAndMessages(null)
         NetworkWorkState.browserStreaming = false
         NetworkWorkState.theaterStreaming = false

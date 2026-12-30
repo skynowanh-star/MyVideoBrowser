@@ -28,6 +28,11 @@ internal class PlaybackLoadingView(context: Context, onClose: () -> Unit) : Fram
         background = liquidGlass(context, 24, GlassStyle.CLEAR, clickable = true)
         setOnClickListener { onClose() }
     }
+    // Short decoder/seek transitions should not flash a loading spinner.
+    private val revealRebuffer = Runnable {
+        applyLoading(false)
+    }
+
     init {
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
@@ -45,6 +50,23 @@ internal class PlaybackLoadingView(context: Context, onClose: () -> Unit) : Fram
     }
 
     fun showBlocking(blocking: Boolean) {
+        removeCallbacks(revealRebuffer)
+        if (blocking) applyLoading(true)
+        else if (visibility != View.VISIBLE) postDelayed(revealRebuffer, 420L)
+        else applyLoading(false)
+    }
+
+    fun hideLoading() {
+        removeCallbacks(revealRebuffer)
+        visibility = View.GONE
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(revealRebuffer)
+        super.onDetachedFromWindow()
+    }
+
+    private fun applyLoading(blocking: Boolean) {
         setBackgroundColor(if (blocking) Color.BLACK else Color.TRANSPARENT)
         isClickable = blocking
         message.visibility = if (blocking) View.VISIBLE else View.GONE

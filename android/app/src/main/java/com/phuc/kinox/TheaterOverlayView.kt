@@ -145,7 +145,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         ellipsize = android.text.TextUtils.TruncateAt.END
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         visibility = View.GONE
-        setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), 0xB0000000.toInt())
+        setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), 0x90000000.toInt())
     }
     private lateinit var speedTopLabel: TextView
     private lateinit var replayNum: TextView

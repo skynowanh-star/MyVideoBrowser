@@ -113,11 +113,11 @@ private class LiquidGlassSurface(
                 intArrayOf(0xE638BDF8.toInt(), 0x5438BDF8, 0xD938BDF8.toInt()),
                 floatArrayOf(0f, .56f, 1f), Shader.TileMode.CLAMP)
             lens -> SweepGradient(x + w / 2f, y + h / 2f,
-                intArrayOf(0x22FFFFFF, 0x65FFFFFF, 0x24FFFFFF, 0x0BFFFFFF,
-                    0x52FFFFFF, 0x30FFFFFF, 0x22FFFFFF),
+                intArrayOf(0x25FFFFFF, 0x80FFFFFF.toInt(), 0x23FFFFFF, 0x09FFFFFF,
+                    0x60FFFFFF, 0x2AFFFFFF, 0x25FFFFFF),
                 floatArrayOf(0f, .13f, .34f, .47f, .66f, .82f, 1f))
             dark -> LinearGradient(x, y, x + w * .18f, y + h,
-                intArrayOf(0x63FFFFFF, 0x1AFFFFFF, 0x0AFFFFFF, 0x35FFFFFF),
+                intArrayOf(0x78FFFFFF, 0x15FFFFFF, 0x0AFFFFFF, 0x40FFFFFF),
                 floatArrayOf(0f, .27f, .62f, 1f), Shader.TileMode.CLAMP)
             else -> LinearGradient(x, y, x + w * .18f, y + h,
                 intArrayOf(0xA8FFFFFF.toInt(), 0x2096A6BA, 0x0D96A6BA, 0x3896A6BA),

@@ -21,6 +21,10 @@ internal fun playerBufferProfile(offline: Boolean, profile: NetworkProfile): Pla
         else -> PlayerBufferProfile(15_000, 45_000, 700, 2500, -1, true)
     }
 
+// Buffering is not a user pause: keep the pause button stable during a short stall.
+internal fun playbackControlsPaused(playWhenReady: Boolean, ended: Boolean, failed: Boolean): Boolean =
+    !playWhenReady || ended || failed
+
 internal fun downloadWorkers(profile: NetworkProfile, streaming: Boolean): Int =
     if (profile.strong && !streaming) 3 else 1
 

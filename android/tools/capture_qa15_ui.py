@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 OUT = pathlib.Path("verify-out")
 OUT.mkdir(exist_ok=True)
-PREFIX = "kinox-v1.3.17"
+PREFIX = "kinox-v1.3.18"
 PORT = 8765
 
 
@@ -61,12 +61,14 @@ def tap_ui(value, attempts=2):
 
 
 def capture(name, value=None, snapshot=None):
-    tree, raw = snapshot if snapshot is not None else dump()
-    if value and not node(tree, value):
-        raise AssertionError(f"{name} UI marker not found: {value}")
+    # Screenshot first; accessibility dumps of complex WebViews can be costly
+    # and previously killed the emulator before a screenshot was saved.
     png = adb("exec-out", "screencap", "-p")
     assert png.startswith(b"\x89PNG\r\n\x1a\n"), "invalid screenshot"
     (OUT / f"{PREFIX}-{name}.png").write_bytes(png)
+    tree, raw = snapshot if snapshot is not None else (dump() if value else (None, b""))
+    if value and not node(tree, value):
+        raise AssertionError(f"{name} UI marker not found: {value}")
     if raw:
         (OUT / f"{PREFIX}-{name}-ui.xml").write_bytes(raw)
     print(f"SCREENSHOT {name}=PASS", flush=True)
@@ -163,8 +165,8 @@ footer{{position:fixed;bottom:0;left:0;right:0;padding:13px;background:{footer};
 
     # Original motion/color only: no external media, no audio.
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24",
-                    "-t", "40", "-an", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24",
+                    "-t", "40", "-an", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast",
                     "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                     str(path / "kinox-fixture.mp4")], check=True, timeout=60)
     (path / "index.html").write_text("""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -182,20 +184,12 @@ footer{position:fixed;bottom:0;left:0;right:0;padding:12px;background:#224b59;co
 
 def go_page(path, already_focused=False):
     if not already_focused:
-        tree, _ = dump()
-        addr = None
-        if tree is not None:
-            for n in tree.iter("node"):
-                if n.get("class") == "android.widget.EditText" and "127.0.0.1" in n.get("text", ""):
-                    addr = node(tree, n.get("text"))
-                    if addr:
-                        break
-        if addr:
-            tap(*addr)
-        else:
-            w, h = dimensions()
-            tap(w // 3, int(h * .073))
+        # Chrome occupies a stable narrow top band while browsing. Avoid
+        # walking the entire loaded webpage accessibility tree just to focus it.
+        w, h = dimensions()
+        tap(w // 2, int(h * .065))
         time.sleep(.5)
+        adb("shell", "input", "keycombination", "113", "29", check=False)
     FixtureHandler.visited.discard(path)
     adb("shell", "input", "text", f"http://127.0.0.1:{PORT}{path}")
     adb("shell", "input", "keyevent", "66")
@@ -283,6 +277,9 @@ def main():
                     tree, raw = dump()
                 if node(tree, "Phát/Tạm dừng"):
                     capture("player", "Phát/Tạm dừng", (tree, raw))
+                    for i in range(3):
+                        time.sleep(.35)
+                        capture(f"player-frame-{i+1}")
                     menu_point = node(tree, "Menu")
                     if not menu_point:
                         raise AssertionError("player menu missing")

@@ -93,7 +93,9 @@ class PlayerActivity : AppCompatActivity() {
             if (::player.isInitialized && !playerReleased) {
                 val pos = player.currentPosition.coerceAtLeast(0); val dur = player.duration.coerceAtLeast(0)
                 if (::overlay.isInitialized)
-                    overlay.update(pos / 1000.0, dur / 1000.0, !player.isPlaying)
+                    overlay.update(pos / 1000.0, dur / 1000.0,
+                        playbackControlsPaused(player.playWhenReady, player.playbackState == Player.STATE_ENDED,
+                            player.playerError != null))
                 val now = System.currentTimeMillis()
                 if (player.isPlaying && now - lastSave >= 5000) { lastSave = now; saveHistory() }
                 maybePrefetch()
@@ -125,7 +127,13 @@ class PlayerActivity : AppCompatActivity() {
         val startAt = intent.getDoubleExtra("startAt", 0.0); startAtSec = startAt
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        playerView = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
+        playerView = PlayerView(this).apply {
+            useController = false
+            // Preserve the decoded frame across an in-place retry/seek, rather than
+            // showing the PlayerView shutter between buffering transitions.
+            setKeepContentOnPlayerReset(true)
+            setBackgroundColor(Color.BLACK)
+        }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
         watchingTint = View(this).apply {
             isClickable = false; isFocusable = false
@@ -194,14 +202,14 @@ class PlayerActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (BuildConfig.DEBUG && !firstFrame) android.util.Log.d("KinoX", "first frame session=$sessionId startupMs=${SystemClock.elapsedRealtime() - playbackStartedAt} proxy=$usingProxy")
                 firstFrame = true; renderedInSession = true; playerReady = true; fallbackJob?.cancel()
-                loading.visibility = View.GONE
+                loading.hideLoading()
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     playerReady = true; if (firstFrame) fallbackJob?.cancel()
-                    if (rebufferStartedAt != 0L) {
+                    if (renderedInSession && rebufferStartedAt != 0L) {
                         if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "rebufferMs=${SystemClock.elapsedRealtime() - rebufferStartedAt}")
-                        rebufferStartedAt = 0L; loading.visibility = View.GONE
+                        rebufferStartedAt = 0L; loading.hideLoading()
                     }
                     if (startAt >= 10 && seekApplied && !bannerShown) {
                         bannerShown = true; showBanner(startAt)
@@ -216,7 +224,11 @@ class PlayerActivity : AppCompatActivity() {
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isPlaying) prefetchJob?.cancel()
+                if (!player.playWhenReady && renderedInSession) loading.hideLoading()
                 syncPlaybackControl()
+            }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady && renderedInSession) loading.hideLoading()
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) prefetchJob?.cancel()
@@ -247,7 +259,7 @@ class PlayerActivity : AppCompatActivity() {
                     } else {
                         recoveryJob?.cancel(); recoveryJob = null
                         fallbackJob?.cancel(); prefetchJob?.cancel()
-                        loading.visibility = View.GONE; rebufferStartedAt = 0L
+                        loading.hideLoading(); rebufferStartedAt = 0L
                         playerReady = false
                         if (::overlay.isInitialized) overlay.update(player.currentPosition / 1000.0,
                             player.duration.coerceAtLeast(0) / 1000.0, true)
@@ -295,7 +307,9 @@ class PlayerActivity : AppCompatActivity() {
                 if (player.playerError != null) {
                     recoveryJob?.cancel(); transientRecoveryAttempts = 0
                     retryCurrentSource(delayMs = 0L, forcePlay = true)
-                } else if (player.isPlaying) { player.pause(); saveHistory() } else player.play()
+                } else if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) {
+                    player.pause(); saveHistory()
+                } else player.play()
             }
             onSeekTo = { player.seekTo((it * 1000).toLong()); syncPlaybackControl() }
             onSeekBy = { seekBy(it) }
@@ -540,10 +554,15 @@ class PlayerActivity : AppCompatActivity() {
             InlineMediaDataSource(http.createDataSource(), stream)
         }
         if (incognito && !offline) return upstream
-        val cached = CacheDataSource.Factory()
-            .setCache(DownloadCache.get(this))
-            .setUpstreamDataSourceFactory(upstream)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        // SimpleCache's first initialization can touch disk. Defer it to the
+        // media source/loader rather than blocking the Activity's onCreate.
+        val cached = DataSource.Factory {
+            CacheDataSource.Factory()
+                .setCache(DownloadCache.get(applicationContext))
+                .setUpstreamDataSourceFactory(upstream)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                .createDataSource()
+        }
         prefetchJob?.cancel()
         lookahead = if (prefetchAllowed) HlsLookahead() else null
         prefetchFactory = if (prefetchAllowed) cached else null
@@ -743,6 +762,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (isFallbackTriggered || isFinishing) return
         isFallbackTriggered = true; fallbackJob?.cancel()
+        loading.showBlocking(true)
         if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Native -> Theater")
         val at = if (::player.isInitialized && !playerReleased) maxOf(player.currentPosition / 1000.0, startAtSec) else startAtSec
         setResult(RESULT_FALLBACK_THEATER, android.content.Intent().putExtra("startAt", at))

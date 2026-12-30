@@ -32,6 +32,13 @@ class NetworkWorkPolicyTest {
         assertEquals(offline, offline.copy())
     }
 
+    @Test fun bufferingDoesNotFlipPlayPauseIcon() {
+        assertFalse(playbackControlsPaused(true, false, false))
+        assertTrue(playbackControlsPaused(false, false, false))
+        assertTrue(playbackControlsPaused(true, true, false))
+        assertTrue(playbackControlsPaused(true, false, true))
+    }
+
     @Test fun noPostFrameFallbackForBoundedTransientRetry() {
         assertTrue(isTransientPlaybackError(true, null))
         assertTrue(isTransientPlaybackError(false, 503))

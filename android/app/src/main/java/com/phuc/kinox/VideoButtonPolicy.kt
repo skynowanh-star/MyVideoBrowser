@@ -59,4 +59,8 @@ internal object WebCompatibility {
 internal object BrowserChromeGeometry {
     fun contentTop(status: Int, gapBefore: Int, pillHeight: Int, progressHeight: Int, gapAfter: Int): Int =
         status.coerceAtLeast(0) + gapBefore + pillHeight + progressHeight + gapAfter
+
+    /** Fixed/sticky page actions stay above the navigation pill. */
+    fun contentBottom(nav: Int, pillHeight: Int, gapBefore: Int, gapAfter: Int, visible: Boolean): Int =
+        nav.coerceAtLeast(0) + if (visible) pillHeight + gapBefore + gapAfter else 0
 }

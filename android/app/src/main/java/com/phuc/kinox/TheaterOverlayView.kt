@@ -104,12 +104,12 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private val pillRow: LinearLayout
     private val seekBar: SeekBar
     private val currentLabel = TextView(context).apply {
-        setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.MONOSPACE
-        fontFeatureSettings = "tnum"; text = "0:00"
+        setTextColor(Color.WHITE); textSize = 14f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        includeFontPadding = false; fontFeatureSettings = "tnum"; text = "0:00"
     }
     private val totalLabel = TextView(context).apply {
-        setTextColor(Color.parseColor("#B3FFFFFF")); textSize = 13f
-        typeface = Typeface.MONOSPACE; fontFeatureSettings = "tnum"; text = "0:00"
+        setTextColor(Color.parseColor("#D9FFFFFF")); textSize = 14f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); includeFontPadding = false; fontFeatureSettings = "tnum"; text = "0:00"
     }
     private val hud = TextView(context).apply {
         setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER; maxLines = 3
@@ -141,7 +141,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
     private val menuPanel: LinearLayout
     private lateinit var menuScroll: ScrollView
     private val titleLabel = TextView(context).apply {
-        setTextColor(Color.WHITE); textSize = 15f; maxLines = 1
+        setTextColor(Color.WHITE); textSize = 16f; maxLines = 1; includeFontPadding = false
         ellipsize = android.text.TextUtils.TruncateAt.END
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         visibility = View.GONE
@@ -218,14 +218,14 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             val s = Prefs.seekSeconds; onSeekBy(-s.toDouble()); showHud("-${s}s") }
         replayNum = replay.second
         centerControls.addView(replay.first,
-            LinearLayout.LayoutParams(dp(54), dp(54)).apply { rightMargin = dp(22) })
-        playBtn = circleBtn(R.drawable.ic_player_pause, 72, 36, "Phát/Tạm dừng") { onTogglePlay() }
+            LinearLayout.LayoutParams(dp(58), dp(58)).apply { rightMargin = dp(20) })
+        playBtn = circleBtn(R.drawable.ic_player_pause, 80, 36, "Phát/Tạm dừng") { onTogglePlay() }
         centerControls.addView(playBtn,
-            LinearLayout.LayoutParams(dp(72), dp(72)).apply { rightMargin = dp(22) })
+            LinearLayout.LayoutParams(dp(80), dp(80)).apply { rightMargin = dp(20) })
         val forward = seekCircle(R.drawable.ic_player_forward_10, "Tua tới") {
             val s = Prefs.seekSeconds; onSeekBy(s.toDouble()); showHud("+${s}s") }
         forwardNum = forward.second
-        centerControls.addView(forward.first, LinearLayout.LayoutParams(dp(54), dp(54)))
+        centerControls.addView(forward.first, LinearLayout.LayoutParams(dp(58), dp(58)))
         addView(centerControls, LayoutParams(-2, -2, Gravity.CENTER))
 
         // Separate seek and playback actions. On narrow screens the actions
@@ -248,7 +248,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             max = 1000
             progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             progressBackgroundTintList =
-                android.content.res.ColorStateList.valueOf(Color.parseColor("#4DFFFFFF"))
+                android.content.res.ColorStateList.valueOf(Color.parseColor("#58FFFFFF"))
             thumb = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(Color.WHITE)
                 setSize(dp(14), dp(14))
@@ -274,7 +274,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         seekPill.addView(seekBar, LinearLayout.LayoutParams(0, dp(44), 1f))
         seekPill.addView(totalLabel, LinearLayout.LayoutParams(-2, -2))
         speedTopLabel = TextView(context).apply {
-            text = fmtRate(1f); textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            text = fmtRate(1f); textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; includeFontPadding = false
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             background = glassTouch(context)
             isClickable = true; isFocusable = true; contentDescription = "Tốc độ phát"
@@ -293,10 +293,10 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
         // ---- Pill Nhảy Intro nổi trên phải thanh đáy ----
         introPill = TextView(context).apply {
-            text = "+90s"; textSize = 13f; setTextColor(Color.WHITE)
+            text = "+90s"; textSize = 14f; setTextColor(Color.WHITE); includeFontPadding = false
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
-            background = liquidGlass(context, 24, clickable = true)
+            background = glassTouch(context, 22)
             setPadding(dp(14), 0, dp(14), 0)
             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_skip_intro, 0, 0, 0)
             compoundDrawablePadding = dp(5)
@@ -305,10 +305,10 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
                 updateIntroSkip(); onSeekBy(introSkip.toDouble()); showHud("Nhảy Intro +${introSkip}s"); pokeControls() }
         }
         nextPill = TextView(context).apply {
-            text = "Tập sau"; textSize = 13f; setTextColor(Color.WHITE)
+            text = "Tập sau"; textSize = 14f; setTextColor(Color.WHITE); includeFontPadding = false
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
-            background = liquidGlass(context, 24, clickable = true)
+            background = glassTouch(context, 22)
             setPadding(dp(14), 0, dp(14), 0)
             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_player_next, 0, 0, 0)
             compoundDrawablePadding = dp(5)
@@ -317,8 +317,10 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         }
         pillRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = liquidGlass(context, 22)
+            setPadding(dp(3), 0, dp(3), 0)
         }
-        pillRow.addView(nextPill, LinearLayout.LayoutParams(-2, dp(44)).apply { rightMargin = dp(10) })
+        pillRow.addView(nextPill, LinearLayout.LayoutParams(-2, dp(44)))
         pillRow.addView(introPill, LinearLayout.LayoutParams(-2, dp(44)))
         addView(pillRow, LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(16); bottomMargin = dp(12 + 48 + 12) })
@@ -344,7 +346,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             addView(menuPanel, LayoutParams(-1, -2))
         }
         // The measured bottom inset is updated for narrow/wide controls.
-        addView(menuScroll, LayoutParams(dp(240), -2, Gravity.TOP or Gravity.END).apply {
+        addView(menuScroll, LayoutParams(dp(272), -2, Gravity.TOP or Gravity.END).apply {
             topMargin = dp(68); rightMargin = dp(16); bottomMargin = dp(124) })
 
         unlockBtn = circleBtn(R.drawable.ic_player_unlock, 48, 22, "Mở khóa") {}.apply {
@@ -376,7 +378,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
         (bottomBar.layoutParams as LayoutParams).apply {
             leftMargin = edgeMargin; rightMargin = edgeMargin
         }
-        val centerGap = dp(if (w < dp(300)) 12 else 22)
+        val centerGap = dp(if (w < dp(300)) 10 else 20)
         for (i in 0..1) {
             (centerControls.getChildAt(i).layoutParams as LinearLayout.LayoutParams).rightMargin = centerGap
         }
@@ -396,6 +398,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             // Keep the menu above seek and Intro/Next even on short screens.
             (menuScroll.layoutParams as LayoutParams).bottomMargin = dp(12 + bottomHeight + 12 + 44 + 8)
         }
+        (menuScroll.layoutParams as LayoutParams).width = minOf(dp(272), (w - 2 * edgeMargin).coerceAtLeast(1))
         titleLabel.visibility = if (w >= dp(420) && titleLabel.text.isNotBlank()) View.VISIBLE else View.GONE
         pickerPanel?.let { panel ->
             val lp = panel.layoutParams as LayoutParams
@@ -407,13 +410,13 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
 
     private fun seekCircle(iconRes: Int, desc: String, click: () -> Unit): Pair<FrameLayout, TextView> {
         val box = FrameLayout(context).apply {
-            background = liquidGlass(context, 27, GlassStyle.LENS, clickable = true)
+            background = liquidGlass(context, 29, GlassStyle.LENS, clickable = true)
             isClickable = true; isFocusable = true; contentDescription = desc
             setOnClickListener { click(); pokeControls() }
         }
         box.addView(ImageView(context).apply {
             setImageResource(iconRes); scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LayoutParams(-1, -1))
         val num = TextView(context).apply {
@@ -437,7 +440,7 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             setImageResource(iconRes); scaleType = ImageView.ScaleType.CENTER_INSIDE
         }, LinearLayout.LayoutParams(dp(21), dp(21)).apply { rightMargin = dp(13) })
         val tv = TextView(context).apply {
-            text = label; textSize = 14f; setTextColor(Color.WHITE); maxLines = 2
+            text = label; textSize = 15f; setTextColor(Color.WHITE); maxLines = 2; includeFontPadding = false
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
         menuLabels[key] = tv
@@ -457,6 +460,11 @@ class TheaterOverlayView(context: Context) : FrameLayout(context) {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(6), dp(4), dp(6))
             isClickable = true
+            addView(TextView(context).apply {
+                text = "Cài đặt trình phát"; textSize = 17f; setTextColor(Color.WHITE)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(16), dp(10), dp(16), dp(8))
+            })
         }
         panel.addView(menuRow("lock", R.drawable.ic_player_lock, "Khóa cảm ứng") {
             closeMenu(); setLocked(true) }, LinearLayout.LayoutParams(-1, -2))

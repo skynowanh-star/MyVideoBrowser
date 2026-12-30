@@ -50,7 +50,7 @@ class PlayerActivity : AppCompatActivity() {
     private var playerReleased = false
     private var fallbackJob: Job? = null
     private lateinit var playerView: PlayerView
-    private lateinit var loading: ProgressBar
+    private lateinit var loading: PlaybackLoadingView
     private lateinit var watchingTint: View
     private var watchingSite: String? = null
     private var watchingProfile = WatchingProfile()
@@ -135,7 +135,7 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(watchingTint, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         immersiveVideo(window)
-        loading = ProgressBar(this).apply { isIndeterminate = true }
+        loading = PlaybackLoadingView(this) { closePlayer() }
 
         val headers = mutableMapOf<String, String>()
         if (ua.isNotBlank()) headers["User-Agent"] = ua
@@ -209,7 +209,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (state == Player.STATE_BUFFERING && firstFrame && player.playWhenReady) {
                     if (rebufferStartedAt == 0L) rebufferStartedAt = SystemClock.elapsedRealtime()
-                    loading.visibility = View.VISIBLE
+                    loading.showBlocking(false)
                 }
                 if (state == Player.STATE_ENDED && looping) { player.seekTo(0); player.play() }
                 syncPlaybackControl()
@@ -260,7 +260,7 @@ class PlayerActivity : AppCompatActivity() {
                     routeHeaders.keys.any { it.equals("Origin", true) }) {
                     retriedHeaders = true
                     retryStream(streamUrl, routeHeaders.filterKeys { !it.equals("Origin", true) }, usingProxy)
-                } else if (!tryAlternateRoute()) {
+                } else if (error.errorCode in 4000..4999 || !tryAlternateRoute()) {
                     triggerTheaterFallback()
                 }
             }
@@ -394,8 +394,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         overlay.setNextEpisodeAvailable(!intent.getStringExtra("nextEpisodeUrl").isNullOrBlank())
         overlay.update(startAt, 0.0, false)
-        val loadingSize = (44 * resources.displayMetrics.density).toInt()
-        root.addView(loading, FrameLayout.LayoutParams(loadingSize, loadingSize, Gravity.CENTER))
+        root.addView(loading, FrameLayout.LayoutParams(-1, -1))
         preparePlayback()
         handler.post(ticker)
     }
@@ -597,7 +596,7 @@ class PlayerActivity : AppCompatActivity() {
         recoveryJob?.cancel(); fallbackJob?.cancel(); prefetchJob?.cancel()
         playerReady = false
         rebufferStartedAt = SystemClock.elapsedRealtime()
-        loading.visibility = View.VISIBLE
+        loading.showBlocking(!renderedInSession)
         recoveryJob = lifecycleScope.launch {
             if (delayMs > 0L) delay(delayMs)
             if (isFinishing || playerReleased || isFallbackTriggered) return@launch
@@ -638,7 +637,7 @@ class PlayerActivity : AppCompatActivity() {
         if (isFallbackTriggered || playerReleased || isFinishing) return
         recoveryJob?.cancel(); fallbackJob?.cancel(); prefetchJob?.cancel()
         routeHeaders = headers
-        firstFrame = false; playerReady = false; rebufferStartedAt = 0L; loading.visibility = View.VISIBLE
+        firstFrame = false; playerReady = false; rebufferStartedAt = 0L; loading.showBlocking(!renderedInSession)
         val item = MediaItem.Builder().setUri(Uri.parse(stream)).apply {
             if (mediaManifest(stream)) setMimeType(MimeTypes.APPLICATION_M3U8)
             setMediaMetadata(MediaMetadata.Builder().setTitle(pageTitle).build())
@@ -749,6 +748,7 @@ class PlayerActivity : AppCompatActivity() {
         setResult(RESULT_FALLBACK_THEATER, android.content.Intent().putExtra("startAt", at))
         if (::player.isInitialized && !playerReleased) { player.release(); playerReleased = true }
         finish()
+        overridePendingTransition(0, 0)
     }
     private fun enterPipSafely() {
         if (!playerReady || !::player.isInitialized || player.duration <= 0) {

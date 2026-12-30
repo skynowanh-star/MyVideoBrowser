@@ -31,10 +31,10 @@ internal class PlayerGlassButton(context: Context) : View(context) {
         val size = min(w, h).toFloat()
         if (size <= 0f) return
         fill = LinearGradient(0f, 0f, size, size,
-            intArrayOf(0x65FFFFFF, 0x281D2630, 0x18141B23, 0x55E9F0FF),
+            intArrayOf(0x60383A42, 0x7A202126, 0x7A18191D, 0x502D3036),
             floatArrayOf(0f, .35f, .7f, 1f), Shader.TileMode.CLAMP)
         rim = LinearGradient(0f, 0f, size, size,
-            intArrayOf(0xF2FFFFFF.toInt(), 0x80C3D0DF.toInt(), 0x35FFFFFF, 0xD0FFFFFF.toInt()),
+            intArrayOf(0x64FFFFFF, 0x30FFFFFF, 0x18FFFFFF, 0x42FFFFFF),
             null, Shader.TileMode.CLAMP)
     }
 
@@ -58,11 +58,9 @@ internal class PlayerGlassButton(context: Context) : View(context) {
         paint.style = Paint.Style.FILL
         paint.shader = fill; paint.alpha = if (compact) 190 else 255
         canvas.drawRoundRect(rect, radius, radius, paint)
-        paint.shader = rim; paint.style = Paint.Style.STROKE; paint.strokeWidth = d
+        paint.shader = rim; paint.style = Paint.Style.STROKE; paint.strokeWidth = .7f*d
         canvas.drawRoundRect(rect, radius, radius, paint)
-        paint.shader = null; paint.color = 0x50FFFFFF; paint.strokeWidth = .6f*d
-        rect.inset(1.8f*d, 1.8f*d)
-        canvas.drawRoundRect(rect, radius-1.8f*d, radius-1.8f*d, paint)
+        paint.shader = null
         // A subtle dark under-stroke preserves recognition on bright footage.
         val l=w*.22f; val r=w*.78f; val t=h*.23f; val b=h*.77f
         rect.set(l,t,r,b)

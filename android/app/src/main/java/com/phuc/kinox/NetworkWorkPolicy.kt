@@ -30,3 +30,32 @@ internal fun isTransientPlaybackError(networkErrorCode: Boolean, httpStatus: Int
 internal fun recoverInPlace(firstFrameEver: Boolean, offline: Boolean, transient: Boolean, attempts: Int): Boolean =
     firstFrameEver && !offline && transient && attempts < 2
 
+
+/** A single normal-tab, exact-source compatibility hint; never persisted. */
+internal class PlaybackRouteMemory {
+    private class Key(val tab: String, val page: String, val stream: String) {
+        fun matches(tabId: String?, pageUrl: String?, streamUrl: String?) =
+            tab == tabId && page == pageUrl && stream == streamUrl
+    }
+    private var native: Key? = null
+    private var pending: Key? = null
+    private var preferred: Key? = null
+
+    fun beginNative(tab: String?, page: String, stream: String?, privateTab: Boolean) {
+        pending = null
+        native = if (privateTab || tab == null || stream == null) null else Key(tab, page, stream)
+    }
+    fun nativeFinished(fallback: Boolean) {
+        pending = if (fallback) native else null
+        native = null
+    }
+    fun theaterReady(tab: String?, page: String?, privateTab: Boolean) {
+        val key = pending
+        pending = null
+        if (!privateTab && key != null && key.tab == tab && key.page == page) preferred = key
+    }
+    fun prefersTheater(tab: String?, page: String, stream: String?, privateTab: Boolean) =
+        !privateTab && preferred?.matches(tab, page, stream) == true
+    fun cancelPending() { pending = null; native = null }
+    fun reset() { cancelPending(); preferred = null }
+}

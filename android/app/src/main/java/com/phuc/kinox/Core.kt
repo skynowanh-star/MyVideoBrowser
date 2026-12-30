@@ -85,7 +85,7 @@ object Theme {
         else -> (c.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
     }
     fun bg(c: Context) = if (dark(c)) Color.parseColor("#090C12") else Color.parseColor("#F2F4F8")
-    fun bgTop(c: Context) = if (dark(c)) Color.parseColor("#131B2E") else Color.parseColor("#F8FAFC")
+    fun bgTop(c: Context) = if (dark(c)) Color.parseColor("#14161C") else Color.parseColor("#F8FAFC")
     fun bgBottom(c: Context) = if (dark(c)) Color.parseColor("#090C12") else Color.parseColor("#EEF2F7")
     fun text(c: Context) = if (dark(c)) Color.WHITE else Color.parseColor("#0F172A")
     fun sub(c: Context) = if (dark(c)) Color.argb(140, 255, 255, 255) else Color.parseColor("#64748B")

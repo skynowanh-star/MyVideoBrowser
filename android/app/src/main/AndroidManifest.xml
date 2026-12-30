@@ -28,6 +28,7 @@
         </activity>
         <activity
             android:name=".PlayerActivity"
+            android:theme="@style/Theme.KinoX.Player"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|density"
             android:exported="false"
             android:screenOrientation="sensorLandscape"

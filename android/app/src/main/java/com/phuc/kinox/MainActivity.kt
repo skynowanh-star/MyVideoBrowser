@@ -46,9 +46,6 @@ import java.io.ByteArrayInputStream
 import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
-import eightbitlab.com.blurview.BlurView
-import eightbitlab.com.blurview.RenderEffectBlur
-import eightbitlab.com.blurview.RenderScriptBlur
 
 data class DetectedVideo(
     val url: String, var title: String = "", var duration: Double = 0.0,
@@ -65,8 +62,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var home: ScrollView
     private var homeGlow: View? = null
     private lateinit var addressBar: LinearLayout
-    private var addressBlur: BlurView? = null
-    private var toolbarBlur: BlurView? = null
+    private lateinit var addressSearchIcon: ImageView
     private var blurEnabledState: Boolean? = null
     // v1.2.2: đang cuộn thì đóng băng BlurView realtime (gốc bóng ma/trùng khung),
     // dừng cuộn ~300ms mới bật lại; overlay tĩnh giữ thanh đọc được lúc cuộn.
@@ -74,7 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var menuOpenFreeze = false
     private var settingsSheets = 0
     private var scrollStopRunnable: Runnable? = null
-    private val glassBackdrops = mutableListOf<GlassBackdropView>()
+    private val glassBackdrops = java.util.Collections.newSetFromMap(java.util.WeakHashMap<GlassBackdropView, Boolean>())
     private var cutoutInset = 0
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarWrap: FrameLayout
@@ -83,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var floatingBtn: PlayerGlassButton
     private var nativePlayerWebView: WebView? = null
     private var nativePlayerOpening = false
+    private val playbackRoute = PlaybackRouteMemory()
     private lateinit var pinBtn: ImageButton
     private lateinit var reloadBtn: ImageButton
     private lateinit var addressPill: LinearLayout
@@ -120,6 +117,8 @@ class MainActivity : AppCompatActivity() {
     private var islandSavedUrl: String? = null // v1.2.7 Dynamic Island: giữ URL đầy đủ khi thu gọn
     private var lastIslandToggleAt = 0L
     private var toolbarHidden = false // v1.3.3: thanh đáy ẩn/hiện riêng theo cuộn
+    private var keyboardVisible = false
+    private var chromeResizeUntil = 0L
     private var toolbarScrollAccum = 0
     private var scrollAccum = 0
     private var statusInset = 0
@@ -133,7 +132,7 @@ class MainActivity : AppCompatActivity() {
     private var theaterStartAt = 0.0
     private var theaterAttempt = 0L
     private var theaterTimeout: Runnable? = null
-    private lateinit var theaterLoading: ProgressBar
+    private lateinit var theaterLoading: PlaybackLoadingView
     private lateinit var theaterWatchingTint: View
     private var theaterWatchingSite: String? = null
     private var theaterWatchingProfile = WatchingProfile()
@@ -156,12 +155,12 @@ class MainActivity : AppCompatActivity() {
             addressBar.visibility = View.GONE
             toolbarWrap.visibility = View.GONE
         }
+        playbackRoute.nativeFinished(handoff)
         resumeBrowserAfterNative(handoff)
         playbackSessionId++ // đóng player: callback phiên cũ hết hiệu lực
         if (handoff) {
             if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Native fallback received")
             val at = result.data?.getDoubleExtra("startAt", videoTime) ?: videoTime
-            toast("Đang chuyển sang chế độ tương thích")
             enterTheater(at)
         } else if (result.resultCode == PlayerActivity.RESULT_NEXT_EPISODE) {
             result.data?.getStringExtra("nextUrl")?.let { openNextEpisode(it) }
@@ -184,7 +183,6 @@ class MainActivity : AppCompatActivity() {
     private val navigationStates = java.util.WeakHashMap<WebView, NavigationState>()
     private fun navigationState(view: WebView) = navigationStates.getOrPut(view) { NavigationState() }
     private var lastSave = 0L
-    private val rimOverlays = mutableListOf<RimOverlayView>()
     private val antiAdblockHintedHosts = mutableSetOf<String>()
     private var antiAdblockRunnable: Runnable? = null
     private var lastProxyProfileHost = ""
@@ -348,6 +346,7 @@ class MainActivity : AppCompatActivity() {
             val bars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             statusInset = bars.top; navInset = bars.bottom; cutoutInset = maxOf(bars.left, bars.right)
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            keyboardVisible = ime > 0
             layoutBars()
             if (!theater && customView == null) toolbarWrap.visibility =
                 if (ime > 0 || toolbarHidden) View.INVISIBLE else View.VISIBLE
@@ -403,64 +402,25 @@ class MainActivity : AppCompatActivity() {
         v.contains("dimensity") || v.contains("mediatek") || v.contains("mt6") ||
             v.contains("mt8") || v.contains("mt9") || v.contains("mali")
     }
-    /** Kính lỏng xuyên thấu theo mẫu: nền trong suốt + sheen chéo + viền
-     *  gradient 1.2dp/viền mảnh 0.5dp + bóng (GlassBackdropView).
-     *  Không RenderEffect blur tự thân (cắt/mờ mép pill, không blur được nền sau). */
+    /** One cached optical surface per chrome capsule; no live WebView capture. */
     private fun glassBackdrop(radiusDp: Int): GlassBackdropView = GlassBackdropView(this, Theme.dark(this)).apply {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         fastScrim = isMaliDimensity || Build.VERSION.SDK_INT < 31 || am.isLowRamDevice ||
             !(::licenseManager.isInitialized && licenseManager.hasGlassTransparency())
         transparency = effectiveGlassTransparency() / 100f
-        agslEnabled = false // AGSL mỗi lần vẽ kính, lợi ích hình ảnh nhỏ, tắt cho mượt
         glassBackdrops.add(this)
     }
-    /** Real-time backdrop blur thật (BlurView): blur pixel WebView phía sau pill,
-     *  RenderEffectBlur API 31+, RenderScriptBlur cho Android < 12.
-     *  Overlay/radius theo slider xuyên thấu: càng trong overlay càng nhẹ, blur càng sâu. */
-    private fun blurOverlayColor(): Int {
-        val t = effectiveGlassTransparency() / 100f
-        return if (Theme.dark(this))
-            Color.argb((40f - t * 34f).toInt().coerceIn(6, 40), 18, 24, 38)
-        else Color.argb((52f - t * 42f).toInt().coerceIn(10, 52), 255, 255, 255)
-    }
-    private fun blurRadiusFor(): Float = 4f + effectiveGlassTransparency() / 100f * 8f // cap thấp: blur realtime là tốn GPU nhất
-    /** Áp slider kính ngay cho thanh URL + thanh tab đáy (BlurView + viền khúc xạ). */
+
     private fun applyGlassTransparency() {
         val t = effectiveGlassTransparency() / 100f
-        listOfNotNull(addressBlur, toolbarBlur).forEach { blur ->
-            blur.setOverlayColor(blurOverlayColor())
-            blur.setBlurRadius(blurRadiusFor())
-        }
-        // The existing VIP-only, idle backdrop blur gets a softer optical tint.
-        // When blur is disabled, refreshBlurState still uses a denser static fill
-        // to keep the foreground readable over video/scrolling content.
-        toolbarBlur?.setOverlayColor(if (Theme.dark(this))
-            Color.argb((176 - t * 40).toInt(), 15, 20, 30)
-            else Color.argb((200 - t * 32).toInt(), 255, 255, 255))
-        rimOverlays.forEach { it.transparency = t }
         val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
-        val am2 = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         glassBackdrops.forEach {
-            it.agslEnabled = false
-            it.fastScrim = isMaliDimensity || !glassVip || Build.VERSION.SDK_INT < 31 || am2.isLowRamDevice
+            it.setPalette(Theme.dark(this))
+            it.transparency = t
+            it.fastScrim = isMaliDimensity || !glassVip || Build.VERSION.SDK_INT < 31 || am.isLowRamDevice
         }
         blurEnabledState = null; refreshBlurState()
-    }
-    private fun realBlur(radiusDp: Int): BlurView = BlurView(this).apply {
-        outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, dp(radiusDp).toFloat())
-            }
-        }
-        clipToOutline = true
-        // Lớp nền kính: elevation 0, LUÔN dưới foreground icon/chữ.
-        // (Trước đây elevation 12dp khiến BlurView vẽ đè lên icon/chữ,
-        // thanh chỉ còn vệt mờ dù nút vẫn bấm được.)
-        elevation = 0f; translationZ = 0f
-        setupWith(webContainer,
-            if (Build.VERSION.SDK_INT >= 31) RenderEffectBlur() else RenderScriptBlur(this@MainActivity))
-        setBlurRadius(blurRadiusFor())
-        setOverlayColor(blurOverlayColor())
     }
     /** Hai vầng sáng radial dịu sau Home (trên sau logo + sát đáy), không chặn chạm. */
     private inner class AmbientGlowView : View(this@MainActivity) {
@@ -481,46 +441,13 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bottomPaint)
         }
     }
-    /** Static optical rim on top of the existing toolbar blur (below icons). */
-    private inner class RimOverlayView(private val radiusDp: Int) : View(this@MainActivity) {
-        var transparency: Float = effectiveGlassTransparency() / 100f
-            set(v) {
-                field = v.coerceIn(0.10f, 1.0f)
-                background?.alpha = (255f * (1.15f - field * 0.28f)).toInt().coerceIn(160, 255)
-            }
-        init {
-            isClickable = false; isFocusable = false
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            elevation = 0f; translationZ = dp(1).toFloat(); rimOverlays.add(this)
-            refreshPalette()
-        }
-        fun refreshPalette() {
-            background = liquidGlass(this@MainActivity, radiusDp, GlassStyle.RIM_ONLY, Theme.dark(this@MainActivity))
-            background.alpha = (255f * (1.15f - transparency * 0.28f)).toInt().coerceIn(160, 255)
-        }
-    }
-    /** Tắt blur khi video đang phát/máy yếu để tránh rớt FPS/đen video; overlay giữ nguyên. */
+    /** Lower the already-cheap sheen during active scroll or playback. */
     private fun refreshBlurState() {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        // videoRectPlaying giữ trạng thái phát kể cả khi pill đã tự ẩn;
-        // trước đây pill ẩn -> blur realtime bật lại giữa video, ăn frame.
-        val videoActive = videoRectPlaying || (videoDuration > 0 && (detectedVideos.isNotEmpty() || blobOnlySource))
-        // v1.2.4 nhiệt/lag: BlurView realtime chỉ VIP kính (bit13); Free scrim tĩnh hoàn toàn.
-        val glassVip = ::licenseManager.isInitialized && licenseManager.hasGlassTransparency()
-        val enabled = !nativePlayerOpening && nativePlayerWebView == null && glassVip && !isMaliDimensity && !am.isLowRamDevice && !videoActive && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
-        if (blurEnabledState == enabled) return
-        blurEnabledState = enabled
-        listOfNotNull(toolbarBlur).forEach { blur ->
-            blur.setBlurEnabled(enabled)
-            val isToolbar = blur === toolbarBlur
-            blur.setBackgroundColor(when {
-                enabled -> Color.TRANSPARENT
-                isToolbar -> if (Theme.dark(this)) Color.argb(220, 15, 20, 30) else Color.argb(230, 255, 255, 255)
-                isScrolling -> if (Theme.dark(this)) Color.argb(165, 18, 24, 38)
-                    else Color.argb(175, 255, 255, 255)
-                else -> blurOverlayColor()
-            })
-        }
+        val calm = !nativePlayerOpening && nativePlayerWebView == null &&
+            !videoRectPlaying && !isScrolling && !menuOpenFreeze && settingsSheets == 0 && !theater
+        if (blurEnabledState == calm) return
+        blurEnabledState = calm
+        glassBackdrops.forEach { it.scrollingFreeze = !calm }
     }
     private fun markScrolling() {
         if (!isScrolling) {
@@ -549,6 +476,7 @@ class MainActivity : AppCompatActivity() {
         // KHÔNG tự bung khi cuộn/về đầu trang; chỉ chạm Island mới bung nhập.
         // URL is fixed; only the bottom toolbar responds to scrolling.
         // Thanh đáy hysteresis riêng: cuộn xuống sâu ẩn, cuộn lên hiện lại.
+        if (android.os.SystemClock.uptimeMillis() < chromeResizeUntil || keyboardVisible) return
         toolbarScrollAccum += dy
         if (toolbarScrollAccum > dp(64) && (scrollY < 0 || scrollY > 120)) { toolbarScrollAccum = 0; setToolbarHidden(true) }
         else if (toolbarScrollAccum < -dp(40)) { toolbarScrollAccum = 0; setToolbarHidden(false) }
@@ -568,10 +496,20 @@ class MainActivity : AppCompatActivity() {
     private fun setToolbarHidden(hidden: Boolean) {
         if (toolbarHidden == hidden || !::toolbarWrap.isInitialized) return
         toolbarHidden = hidden
+        toolbarWrap.animate().cancel()
         if (hidden) toolbarWrap.animate().translationY(dp(90).toFloat()).alpha(0f)
-            .setDuration(200).withEndAction { if (toolbarHidden) toolbarWrap.visibility = View.INVISIBLE }.start()
-        else { toolbarWrap.visibility = View.VISIBLE
-            toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(200).start() }
+            .setDuration(150).withEndAction {
+                if (toolbarHidden && !theater && customView == null) {
+                    toolbarWrap.visibility = View.INVISIBLE
+                    layoutBars()
+                }
+            }.start()
+        else {
+            layoutBars()
+            if (keyboardVisible || theater || customView != null) return
+            toolbarWrap.visibility = View.VISIBLE
+            toolbarWrap.animate().translationY(0f).alpha(1f).setDuration(150).start()
+        }
     }
     // Vào web: Island nhỏ cố định ngay giữa trên, không chờ cuộn.
     private fun collapseIslandFixed() = showFixedAddress()
@@ -705,6 +643,11 @@ class MainActivity : AppCompatActivity() {
             if (onHome || theater || customView != null) View.GONE else View.VISIBLE
         if (::pinBtn.isInitialized) pinBtn.visibility = if (onHome) View.GONE else View.VISIBLE
         if (::reloadBtn.isInitialized) reloadBtn.visibility = if (onHome) View.GONE else View.VISIBLE
+        if (::toolbar.isInitialized && toolbar.childCount >= 2) {
+            listOf(webView.canGoBack(), webView.canGoForward()).forEachIndexed { i, enabled ->
+                toolbar.getChildAt(i).apply { alpha = if (enabled) 1f else .38f; isEnabled = enabled }
+            }
+        }
         updateShield(); updateTabButton()
     }
     private fun newTab(incognito: Boolean, url: String? = null) {
@@ -850,11 +793,12 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE; contentDescription = "Ẩn danh"
         }
         pill.addView(incognitoIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(6) })
-        pill.addView(ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Color.LTGRAY); contentDescription = "Tìm kiếm" }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) })
+        addressSearchIcon = ImageView(this).apply { setImageResource(R.drawable.ic_nav_search); setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm" }
+        pill.addView(addressSearchIcon, LinearLayout.LayoutParams(dp(19), dp(19)).apply { rightMargin = dp(8) })
         urlField = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập URL"; setHintTextColor(Theme.sub(this@MainActivity))
-            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY); background = null; textSize = 15f
-            setShadowLayer(4f, 0f, 1f, Color.argb(115, 0, 0, 0))
+            setTextColor(Theme.text(this@MainActivity)); setHintTextColor(Theme.sub(this@MainActivity)); background = null; textSize = 15f
+            includeFontPadding = false; gravity = Gravity.CENTER_VERTICAL
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
@@ -878,16 +822,12 @@ class MainActivity : AppCompatActivity() {
         }
         pill.addView(urlField, LinearLayout.LayoutParams(0, dp(44), 1f))
         pinBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_pin); setColorFilter(Color.LTGRAY); background = null; visibility = View.GONE; contentDescription = "Ghim"; setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { togglePin() } }
-        pill.addView(pinBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
+        pill.addView(pinBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
         reloadBtn = ImageButton(this).apply { setImageResource(R.drawable.ic_nav_reload); setColorFilter(Color.LTGRAY); background = null; visibility = View.GONE; contentDescription = "Tải lại"; setPadding(dp(8), dp(8), dp(8), dp(8))
             setOnClickListener { urlField.clearFocus(); webView.reload() } }
-        pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(40), dp(44)))
+        pill.addView(reloadBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
         val pillWrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        pillWrap.background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.rgb(31, 32, 37), Color.rgb(15, 16, 20), Color.rgb(28, 28, 33))).apply {
-            cornerRadius = dp(24).toFloat(); setStroke(dp(1), Color.rgb(161, 163, 172))
-        }
-        pillWrap.clipToOutline = true
+        pillWrap.addView(glassBackdrop(24), FrameLayout.LayoutParams(-1, -1))
         pillWrap.addView(pill, FrameLayout.LayoutParams(-1, -1))
         addressBar.addView(pillWrap, LinearLayout.LayoutParams(-1, dp(48)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -899,7 +839,7 @@ class MainActivity : AppCompatActivity() {
     private fun navIconBtn(iconRes: Int, desc: String, click: () -> Unit) = ImageButton(this).apply {
         setImageResource(iconRes); setColorFilter(Theme.text(this@MainActivity))
         scaleType = ImageView.ScaleType.CENTER_INSIDE
-        val pad = dp(14); setPadding(pad, pad, pad, pad)
+        val pad = dp(12); setPadding(pad, pad, pad, pad)
         background = glassTouch(this@MainActivity, 27, Theme.dark(this@MainActivity))
         contentDescription = desc
         elevation = dp(4).toFloat()
@@ -912,8 +852,7 @@ class MainActivity : AppCompatActivity() {
             elevation = dp(2).toFloat(); translationZ = dp(2).toFloat() }
         val wrap = FrameLayout(this).apply { clipChildren = false; clipToPadding = false; translationZ = dp(12).toFloat() }
         toolbarWrap = wrap
-        toolbarBlur = realBlur(27); wrap.addView(toolbarBlur, FrameLayout.LayoutParams(-1, -1))
-        wrap.addView(RimOverlayView(27), FrameLayout.LayoutParams(-1, -1))
+        wrap.addView(glassBackdrop(27), FrameLayout.LayoutParams(-1, -1))
         toolbar.addView(navIconBtn(R.drawable.ic_nav_back, "Lùi") {
             if (webView.canGoBack()) { hideHome(); webView.goBack() } })
         toolbar.addView(navIconBtn(R.drawable.ic_nav_forward, "Tiến") {
@@ -959,13 +898,16 @@ class MainActivity : AppCompatActivity() {
         val subtitleColor = if (dark) 0xB8FFFFFF.toInt() else 0xFF475569.toInt()
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), dp(8), dp(6), dp(8))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            addView(label("Tiện ích", 17f, titleColor, true).apply {
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+            })
         }
         lateinit var popup: PopupWindow
         fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
             val r = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(14), dp(10))
                 minimumHeight = dp(48)
                 isClickable = true; isFocusable = true
                 background = glassTouch(this@MainActivity, 16, dark)
@@ -1318,8 +1260,8 @@ class MainActivity : AppCompatActivity() {
         }
         theaterContainer.addView(theaterWatchingTint, FrameLayout.LayoutParams(-1, -1))
         theaterContainer.addView(theaterOverlay, FrameLayout.LayoutParams(-1, -1))
-        theaterLoading = ProgressBar(this).apply { visibility = View.GONE }
-        theaterContainer.addView(theaterLoading, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+        theaterLoading = PlaybackLoadingView(this) { exitTheater() }.apply { visibility = View.GONE }
+        theaterContainer.addView(theaterLoading, FrameLayout.LayoutParams(-1, -1))
         root.addView(theaterContainer, FrameLayout.LayoutParams(-1, -1))
     }
     private fun beginTheaterWatchingProfile() {
@@ -1457,7 +1399,8 @@ class MainActivity : AppCompatActivity() {
         val navSafe = navInset.coerceAtLeast(0)
         // Reserve the entire 48dp pill + 2dp progress row + top/bottom gutters.
         val topPad = BrowserChromeGeometry.contentTop(topSafe, dp(4), dp(48), dp(2), dp(4))
-        val botPad = navSafe + dp(70)
+        val botPad = BrowserChromeGeometry.contentBottom(navSafe, dp(54), dp(8), dp(8),
+            !toolbarHidden && !keyboardVisible)
         (addressBar.layoutParams as FrameLayout.LayoutParams).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             topMargin = topSafe + dp(4); bottomMargin = 0
@@ -1468,8 +1411,12 @@ class MainActivity : AppCompatActivity() {
         toolbarWrap.requestLayout()
         // Separate the browser viewport from the address chrome; no overlay/padding trick.
         val margin = if (fullscreen) 0 else topPad
+        val bottom = if (fullscreen || keyboardVisible) 0 else botPad
         val lp = webContainer.layoutParams as FrameLayout.LayoutParams
-        if (lp.topMargin != margin) { lp.topMargin = margin; webContainer.layoutParams = lp }
+        if (lp.topMargin != margin || lp.bottomMargin != bottom) {
+            chromeResizeUntil = android.os.SystemClock.uptimeMillis() + 220L
+            lp.topMargin = margin; lp.bottomMargin = bottom; webContainer.layoutParams = lp
+        }
         if (::addressBackdrop.isInitialized) {
             val chromeLp = addressBackdrop.layoutParams as FrameLayout.LayoutParams
             if (chromeLp.height != topPad) { chromeLp.height = topPad; addressBackdrop.layoutParams = chromeLp }
@@ -1477,7 +1424,7 @@ class MainActivity : AppCompatActivity() {
         }
         webContainer.setPadding(0, 0, 0, 0)
         TabManager.tabs.forEach { if (it.webView.paddingTop != 0) it.webView.setPadding(0, 0, 0, 0) }
-        home.setPadding(0, topPad, 0, botPad)
+        home.setPadding(0, topPad, 0, if (keyboardVisible) 0 else botPad)
         if (::floatingBtn.isInitialized && floatingBtn.visibility == View.VISIBLE) renderVideoButton()
     }
     private fun applyTheme() {
@@ -1503,7 +1450,11 @@ class MainActivity : AppCompatActivity() {
                 cornerRadius = dp(6).toFloat(); setColor(Color.TRANSPARENT)
                 setStroke((1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Theme.text(this@MainActivity))
             }
-            rimOverlays.forEach { it.refreshPalette() }
+            urlField.setTextColor(Theme.text(this))
+            urlField.setHintTextColor(Theme.sub(this))
+            addressSearchIcon.setColorFilter(Theme.sub(this))
+            reloadBtn.setColorFilter(Theme.sub(this))
+            pinBtn.setColorFilter(if (SpeedDialManager.contains(webView.url ?: "")) Theme.accent(this) else Theme.sub(this))
             applyGlassTransparency()
         }
         updateShield()
@@ -1527,6 +1478,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- Smart sniffer state (thread-safe) ----------
     private fun resetDetectedVideos() {
         clearVideoButton()
+        playbackRoute.reset()
         playbackSessionId++; Prefs.sessionCounter = playbackSessionId
         blobOnlySource = false
         detectedVideos.clear(); detectedVideoUrl = null
@@ -1581,11 +1533,12 @@ class MainActivity : AppCompatActivity() {
         addressBar.animate().cancel(); addressBar.translationY = 0f; addressBar.alpha = 1f; addressBar.scaleX = 1f; addressBar.scaleY = 1f; (addressBar.layoutParams as FrameLayout.LayoutParams).width = FrameLayout.LayoutParams.MATCH_PARENT; islandSavedUrl?.let { urlField.setText(it); islandSavedUrl = null }
         addressBar.visibility = View.GONE
         toolbarWrap.animate().cancel(); toolbarWrap.translationY = 0f; toolbarWrap.alpha = 1f
-        toolbarWrap.visibility = View.VISIBLE
+        toolbarHidden = false; toolbarScrollAccum = 0
+        toolbarWrap.visibility = if (keyboardVisible) View.INVISIBLE else View.VISIBLE
         home.visibility = View.VISIBLE; homeGlow?.visibility = View.VISIBLE; floatingBtn.visibility = View.GONE
         activeTab()?.homeVisible = true
         if (webView.url.isNullOrBlank()) webView.visibility = View.GONE
-        buildHome(); syncAddressChrome()
+        buildHome(); layoutBars(); syncAddressChrome()
     }
     private fun hideHome() {
         home.visibility = View.GONE; homeGlow?.visibility = View.GONE; webView.visibility = View.VISIBLE
@@ -1631,9 +1584,7 @@ class MainActivity : AppCompatActivity() {
         val fakeSearch = FrameLayout(this).apply {
             isClickable = true; contentDescription = "Tìm kiếm hoặc nhập URL"
             elevation = dp(6).toFloat()
-            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat()
-                setColor(Color.argb(215, 18, 24, 38))
-                setStroke(1, Color.argb(90, 255, 255, 255)) }
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(Color.TRANSPARENT) }
             setOnClickListener {
                 homeHeaderGroup?.visibility = View.INVISIBLE
                 addressBar.visibility = View.VISIBLE
@@ -1651,9 +1602,9 @@ class MainActivity : AppCompatActivity() {
         }
         fakeRow.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_nav_search)
-            setColorFilter(Color.WHITE); contentDescription = "Tìm kiếm"
+            setColorFilter(Theme.sub(this@MainActivity)); contentDescription = "Tìm kiếm"
         }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
-        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Color.WHITE),
+        fakeRow.addView(label("Tìm kiếm hoặc nhập URL", 15f, Theme.text(this)),
             LinearLayout.LayoutParams(0, -2, 1f))
         fakeSearch.addView(fakeRow, FrameLayout.LayoutParams(-1, -1))
         header.addView(fakeSearch, LinearLayout.LayoutParams(-1, dp(48)).apply { bottomMargin = dp(28) })
@@ -1758,7 +1709,7 @@ class MainActivity : AppCompatActivity() {
     private fun togglePin() {
         val url = webView.url ?: return
         val pinned = SpeedDialManager.toggle(webView.title ?: "", url)
-        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Color.LTGRAY); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
+        pinBtn.setImageResource(if (pinned) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinned) Theme.accent(this) else Theme.sub(this@MainActivity)); toast(if (pinned) "Đã ghim ra Trang chủ" else "Đã bỏ ghim")
     }
 
     // ---------- Navigation ----------
@@ -1889,7 +1840,8 @@ class MainActivity : AppCompatActivity() {
         val session = ++playbackSessionId
         // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
         val useTheater = streamUrl == null ||
-            page.contains("youtube.com") || page.contains("facebook.com")
+            page.contains("youtube.com") || page.contains("facebook.com") ||
+            playbackRoute.prefersTheater(activeTab()?.id, page, streamUrl, isIncognitoActive())
         if (useTheater) enterTheater(startAt)
         else {
             val headers = HashMap(selected?.headers?.takeIf { it.isNotEmpty() } ?: detectedVideoHeaders)
@@ -1904,6 +1856,7 @@ class MainActivity : AppCompatActivity() {
             headers.keys.filter { it.equals("Cookie", true) || it.equals("Range", true) }.forEach { headers.remove(it) }
             val cookie = runCatching { CookieManager.getInstance().getCookie(streamUrl!!) }.getOrNull()
             if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
+            playbackRoute.beginNative(activeTab()?.id, page, streamUrl, isIncognitoActive())
             nativePlayerOpening = true
             nativePlayerWebView = webView
             refreshBlurState()
@@ -1922,14 +1875,16 @@ class MainActivity : AppCompatActivity() {
                         putExtra("nextEpisodeUrl", nextEpisodeUrl ?: "")
                         putExtra("startAt", startAt); putExtra("sessionId", session)
                     })
+                    overridePendingTransition(0, 0)
                 } catch (_: Exception) {
+                    playbackRoute.cancelPending()
                     resumeBrowserAfterNative()
                     toast("Không thể mở trình phát. Vui lòng thử lại.")
                 }
             }
             // Pause same-origin media and guard against page scripts immediately restarting it.
             val frameHost = selected?.frameHost ?: detectedVideos.firstOrNull { it.url == streamUrl }?.frameHost.orEmpty()
-            browser.evaluateJavascript(suspendBrowserMediaJs(frameHost = frameHost), null)
+            browser.evaluateJavascript(suspendBrowserMediaJs(frameHost = frameHost)) { launchPlayer.run() }
             handler.postDelayed(launchPlayer, 120)
         }
     }
@@ -1975,7 +1930,7 @@ class MainActivity : AppCompatActivity() {
         hideHome()
         blurEnabledState = null; refreshBlurState()
         webView.visibility = View.VISIBLE
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        webView.setLayerType(View.LAYER_TYPE_NONE, null)
         addressBar.visibility = View.GONE; toolbarWrap.visibility = View.GONE
         floatingBtn.visibility = View.GONE; suggestBox.visibility = View.GONE
         layoutBars()
@@ -2038,7 +1993,7 @@ class MainActivity : AppCompatActivity() {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.allowContentAccess = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setLayerType(View.LAYER_TYPE_NONE, null)
             addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -2290,12 +2245,14 @@ class MainActivity : AppCompatActivity() {
     }
     private fun failTheater() {
         if (!theater) return
+        playbackRoute.reset()
         if (BuildConfig.DEBUG) android.util.Log.w("KinoX", "Theater failed")
         exitTheater()
         toast("Không thể phát nguồn này, vui lòng đổi server khác")
     }
     private fun exitTheater() {
         theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+        playbackRoute.cancelPending()
         theaterAttempt++; theaterReady = false
         theaterLoading.visibility = View.GONE
         val hadTheaterWebView = theaterWebView != null
@@ -2533,6 +2490,7 @@ class MainActivity : AppCompatActivity() {
                 if (!theaterReady) {
                     if (!ready) return@runOnUiThread
                     theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
+                    playbackRoute.theaterReady(activeTab()?.id, webView.url, isIncognitoActive())
                     if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
                     theaterLoading.visibility = View.GONE
                     if (theaterWebView == null && customView == null) theaterContainer.setBackgroundColor(Color.TRANSPARENT)
@@ -3027,7 +2985,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 if (!isIncognitoActive()) {
                     Prefs.lastUrl = normalizeUrl(url); Prefs.lastTitle = webView.title ?: ""
                 }
-                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Color.LTGRAY)
+                val pinnedNow = SpeedDialManager.contains(url); pinBtn.setImageResource(if (pinnedNow) R.drawable.ic_nav_pin_filled else R.drawable.ic_nav_pin); pinBtn.setColorFilter(if (pinnedNow) Theme.accent(this@MainActivity) else Theme.sub(this@MainActivity))
                 scanNextEpisode()
                 scheduleAntiAdblockHint(url)
             }
@@ -3049,6 +3007,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                 // Đổi route SPA: reset timer anti-adblock theo trang mới.
                 if (!url.isNullOrBlank() && url.startsWith("http")) {
                     currentPageUrl = url
+                    syncAddressChrome()
                     scheduleAntiAdblockHint(url)
                     if (isYouTubeNonWatchPage()) cleanupAfterPlayerExit()
                 }
@@ -3241,43 +3200,109 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             .setNeutralButton("Xóa hết") { _, _ -> WatchHistoryManager.clearAll(); buildHome() }
             .setNegativeButton("Đóng", null).show()
     }
+    private fun settingsHeading(title: TextView): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        val value = title.text.toString()
+        val icon = when {
+            value.startsWith("Chế độ hiển thị") -> R.drawable.ic_menu_moon
+            value.startsWith("Ép nền tối") -> R.drawable.ic_menu_moon
+            value.startsWith("Chế độ Máy tính") -> R.drawable.ic_menu_desktop
+            value.startsWith("Độ xuyên") -> R.drawable.ic_player_aspect
+            value.startsWith("Nhảy Intro") -> R.drawable.ic_player_skip_intro
+            value.contains("quảng cáo", true) || value.contains("QC", true) -> R.drawable.ic_menu_shield
+            value.startsWith("Khóa") -> R.drawable.ic_player_lock
+            else -> R.drawable.ic_menu_settings
+        }
+        val tone = when (icon) {
+            R.drawable.ic_menu_shield -> 0xFFA78BFA.toInt()
+            R.drawable.ic_menu_moon -> 0xFF818CF8.toInt()
+            R.drawable.ic_player_skip_intro -> 0xFF34D399.toInt()
+            else -> Theme.accent(this@MainActivity)
+        }
+        addView(ImageView(this@MainActivity).apply {
+            setImageResource(icon); setColorFilter(tone)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat(); setColor((tone and 0x00FFFFFF) or 0x26000000)
+            }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(10) })
+        addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+    }
+
+    private fun segmentSurface(selected: Boolean) = GradientDrawable().apply {
+        cornerRadius = dp(17).toFloat()
+        setColor(if (Theme.dark(this@MainActivity)) {
+            if (selected) 0xFF62646A.toInt() else 0xFF33353A.toInt()
+        } else {
+            if (selected) Color.WHITE else 0xFFE2E4E8.toInt()
+        })
+    }
+
+    private fun segmentButton(textValue: String, selected: Boolean) = Button(this).apply {
+        text = textValue; textSize = 13f; isAllCaps = false
+        minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+        setPadding(dp(4), 0, dp(4), 0)
+        stateListAnimator = null
+        includeFontPadding = false
+        maxLines = 1
+        setTextColor(if (selected) Theme.text(this@MainActivity) else Theme.sub(this@MainActivity))
+        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        background = if (selected) segmentSurface(true) else null
+    }
+
+    private fun selectSegment(seg: LinearLayout, index: Int) {
+        for (j in 0 until seg.childCount) {
+            val child = seg.getChildAt(j) as? Button ?: continue
+            child.background = if (j == index) segmentSurface(true) else null
+            child.setTextColor(if (j == index) Theme.text(this) else Theme.sub(this))
+        }
+    }
+
     private fun segmentRow(title: String, options: List<String>, selected: Int, onPick: (Int) -> Unit): LinearLayout {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(10), dp(14), dp(10)) }
-        row.addView(label(title, 15f, Theme.text(this)))
-        val seg = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
-            background = glass(dp(10).toFloat(), Theme.pill(this@MainActivity)); setPadding(dp(3), dp(3), dp(3), dp(3)) }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(11), dp(14), dp(11)) }
+        row.addView(settingsHeading(label(title, 16f, Theme.text(this))))
+        val seg = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; background = segmentSurface(false)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
         options.forEachIndexed { i, opt ->
-            val b = Button(this).apply { text = opt; textSize = 13f; background = null
-                setTextColor(Theme.text(this@MainActivity))
-                if (i == selected) background = glass(dp(8).toFloat(), Theme.card(this@MainActivity))
+            val b = segmentButton(opt, i == selected).apply {
                 setOnClickListener {
                     onPick(i)
-                    if (!opt.contains("🔒")) {
-                        for (j in 0 until seg.childCount) {
-                            val child = seg.getChildAt(j)
-                            child.background = if (j == i) glass(dp(8).toFloat(), Theme.card(this@MainActivity)) else null
-                            child.animate().alpha(0.85f).setDuration(80).withEndAction { child.animate().alpha(1f).setDuration(100).start() }.start()
-                        }
-                    }
-                } }
+                    if (!opt.contains("🔒")) selectSegment(seg, i)
+                }
+            }
             seg.addView(b, LinearLayout.LayoutParams(0, dp(36), 1f))
         }
-        row.addView(seg, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        row.addView(seg, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(9) })
         return row
     }
+
     private fun switchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10)) }
-        row.addView(label(title, 15f, Theme.text(this)), LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(Switch(this).apply { isChecked = checked
-            setOnCheckedChangeListener { _, v -> onChange(v) } })
+            setPadding(dp(14), dp(12), dp(14), dp(12)); minimumHeight = dp(54) }
+        row.addView(settingsHeading(label(title, 16f, Theme.text(this))), LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(Switch(this).apply {
+            isChecked = checked; contentDescription = title
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            trackTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Theme.accent(this@MainActivity), if (Theme.dark(this@MainActivity)) 0xFF55575D.toInt() else 0xFFBCC0C8.toInt()))
+            setOnCheckedChangeListener { _, v -> onChange(v) }
+        })
         return row
     }
     private fun card(title: String, vararg rows: View): LinearLayout {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         wrap.addView(label(title, 12f, Theme.sub(this), true).apply { setPadding(dp(6), dp(18), 0, dp(8)) })
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
-            background = glass(dp(16).toFloat(), Theme.card(this@MainActivity)) }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(if (Theme.dark(this@MainActivity)) 0xFF1A1C21.toInt() else 0xFFFFFFFF.toInt())
+                setStroke(dp(1).coerceAtLeast(1), Theme.border(this@MainActivity))
+            }
+        }
         rows.forEachIndexed { i, r ->
             box.addView(r)
             if (i < rows.size - 1) box.addView(View(this).apply { setBackgroundColor(Theme.border(this@MainActivity)) },
@@ -3295,12 +3320,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             if (hasGlassVip) "Độ xuyên thấu kính: $effGlass%"
             else "Độ xuyên thấu kính: $effGlass% (Free cố định • VIP để tùy chỉnh)",
             15f, Theme.text(this))
-        box.addView(title)
+        box.addView(settingsHeading(title))
         // Preview: dải màu poster mẫu + viên thuốc GlassBackdropView thật + chữ mẫu.
         val preview = FrameLayout(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#DB2777"),
-                    Color.parseColor("#F59E0B"))).apply { cornerRadius = dp(14).toFloat() }
+                intArrayOf(Color.parseColor("#344984"), Color.parseColor("#B25C78"),
+                    Color.parseColor("#DFA860"))).apply { cornerRadius = dp(14).toFloat() }
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -3311,14 +3336,18 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         val previewGlass = glassBackdrop(22)
         preview.addView(previewGlass, FrameLayout.LayoutParams(-1, dp(44)).apply {
             leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10); bottomMargin = dp(10) })
-        preview.addView(label("KinoX  •  thanh kính mẫu", 14f, Color.WHITE, true).apply {
+        preview.addView(label("KinoX  •••", 15f, Theme.text(this), true).apply {
             gravity = Gravity.CENTER; elevation = dp(2).toFloat(); translationZ = dp(2).toFloat()
             setShadowLayer(4f, 0f, 1f, Color.argb(140, 0, 0, 0))
         }, FrameLayout.LayoutParams(-1, dp(44)).apply {
             leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(10) })
         box.addView(preview, LinearLayout.LayoutParams(-1, dp(64)).apply { topMargin = dp(10) })
+        var presetBar: LinearLayout? = null
         val seek = SeekBar(this).apply {
             max = 90; progress = effGlass - 10
+            contentDescription = "Độ xuyên thấu kính"
+            progressTintList = android.content.res.ColorStateList.valueOf(Theme.accent(this@MainActivity))
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
@@ -3331,6 +3360,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     Prefs.glassTransparency = v
                     title.text = "Độ xuyên thấu kính: $v%"
                     previewGlass.transparency = v / 100f
+                    presetBar?.let { selectSegment(it, listOf(90, 68, 35).indexOf(v)) }
                     applyGlassTransparency()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -3338,12 +3368,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             })
         }
         box.addView(seek, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
-        val presets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("Trong veo" to 90, "Cân bằng" to 68, "Đậm" to 35).forEach { (name, v) ->
-            presets.addView(Button(this).apply {
-                text = if (!hasGlassVip && v != 68) "$name 🔒" else name; textSize = 13f
-                background = glass(dp(8).toFloat(), Theme.pill(this@MainActivity))
-                setTextColor(Theme.text(this@MainActivity))
+        val presets = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; background = segmentSurface(false)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        listOf("Trong veo" to 90, "Cân bằng" to 68, "Đậm" to 35).forEachIndexed { index, (name, v) ->
+            presets.addView(segmentButton(if (!hasGlassVip && v != 68) "$name 🔒" else name, effGlass == v).apply {
                 setOnClickListener {
                     if (v != 68 && !licenseManager.hasGlassTransparency()) {
                         openVipSheet(KinoXFeature.GLASS_TRANSPARENCY)
@@ -3353,11 +3383,12 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
                     seek.progress = v - 10
                     title.text = "Độ xuyên thấu kính: $v%"
                     previewGlass.transparency = v / 100f
+                    selectSegment(presets, index)
                     applyGlassTransparency()
                 }
-            }, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
-                leftMargin = dp(3); rightMargin = dp(3) })
+            }, LinearLayout.LayoutParams(0, dp(36), 1f))
         }
+        presetBar = presets
         box.addView(presets, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return box
     }
@@ -3434,8 +3465,16 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
         // Tiêu đề Cài đặt + số hiệu phiên bản chữ nhỏ ở góc phải (chỉ UI)
         val settingsHeader = FrameLayout(this)
-        settingsHeader.addView(label("Cài đặt", 20f, Theme.text(this), true).apply { gravity = Gravity.CENTER },
-            FrameLayout.LayoutParams(-1, -2))
+        settingsHeader.addView(label("Cài đặt", 21f, Theme.text(this), true).apply { gravity = Gravity.CENTER },
+            FrameLayout.LayoutParams(-1, dp(48)))
+        settingsHeader.addView(ImageButton(this).apply {
+            setImageResource(R.drawable.ic_player_close); setColorFilter(Theme.text(this@MainActivity))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            contentDescription = "Đóng cài đặt"
+            background = liquidGlass(this@MainActivity, 23, GlassStyle.REGULAR, Theme.dark(this@MainActivity), true)
+            setOnClickListener { dialog.dismiss() }
+        }, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.START or Gravity.CENTER_VERTICAL))
         val cornerVer = try { val pi = packageManager.getPackageInfo(packageName, 0)
             "v${pi.versionName} (${pi.longVersionCode})" } catch (e: Exception) { "" }
         settingsHeader.addView(label(cornerVer, 10f, Theme.sub(this)).apply { gravity = Gravity.END },
@@ -3578,7 +3617,11 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             linkRow("Telegram: @p2mkeymapper","https://t.me/p2mkeymapper"),
             linkRow("Threads: @hoangphuct1999","https://www.threads.net/@hoangphuct1999")))
         addSheetFeedback(col)
-        scroll.addView(col); dialog.setContentView(scroll); dialog.show()
+        scroll.addView(col); dialog.setContentView(scroll)
+        dialog.setOnShowListener {
+            dialog.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+        }
+        dialog.show()
     }
     private fun showDeleteData() {
         val labels = arrayOf("30 phút qua", "1 ngày qua", "7 ngày qua", "30 ngày qua", "Toàn bộ")

@@ -49,4 +49,9 @@ class VideoButtonPolicyTest {
         assertFalse(WebCompatibility.firstParty("m.facebook.com", "fbcdn.net.evil.net"))
         assertFalse(WebCompatibility.firstParty("example.org", "fbcdn.net"))
     }
+    @org.junit.Test fun bottomChromeReservesOnlyVisiblePillAndSystemInset() {
+        org.junit.Assert.assertEquals(94, BrowserChromeGeometry.contentBottom(24, 54, 8, 8, true))
+        org.junit.Assert.assertEquals(24, BrowserChromeGeometry.contentBottom(24, 54, 8, 8, false))
+        org.junit.Assert.assertEquals(70, BrowserChromeGeometry.contentBottom(-1, 54, 8, 8, true))
+    }
 }

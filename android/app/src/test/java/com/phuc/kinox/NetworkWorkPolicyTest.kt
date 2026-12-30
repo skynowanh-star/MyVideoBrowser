@@ -44,4 +44,24 @@ class NetworkWorkPolicyTest {
         assertFalse(recoverInPlace(true, true, true, 0))
         assertFalse(recoverInPlace(true, false, false, 0))
     }
+    @Test fun compatibilityHintNeedsActualReadyAndExactNormalTabSource() {
+        val routes = PlaybackRouteMemory()
+        val tab = "tab"
+        val page = "https://site.test/episode"
+        val stream = "https://media.test/movie.mp4"
+        routes.beginNative(tab, page, stream, false)
+        routes.nativeFinished(true)
+        assertFalse(routes.prefersTheater(tab, page, stream, false))
+        routes.theaterReady(tab, page, false)
+        assertTrue(routes.prefersTheater(tab, page, stream, false))
+        assertFalse(routes.prefersTheater("other", page, stream, false))
+        assertFalse(routes.prefersTheater(tab, page + "2", stream, false))
+        assertFalse(routes.prefersTheater(tab, page, stream + "?quality=2", false))
+        assertFalse(routes.prefersTheater(tab, page, stream, true))
+        routes.reset()
+        routes.beginNative(tab, page, stream, true)
+        routes.nativeFinished(true)
+        routes.theaterReady(tab, page, true)
+        assertFalse(routes.prefersTheater(tab, page, stream, false))
+    }
 }

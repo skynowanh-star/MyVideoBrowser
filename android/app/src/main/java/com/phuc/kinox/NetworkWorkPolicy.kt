@@ -21,6 +21,12 @@ internal fun playerBufferProfile(offline: Boolean, profile: NetworkProfile): Pla
         else -> PlayerBufferProfile(15_000, 45_000, 700, 2500, -1, true)
     }
 
+/** The visible embedded target is fresher evidence than a sniffed CDN URL.
+ * Explicit source choices and unsupported WebViews retain the Native route. */
+internal fun preferInPlacePlayback(explicitSource: Boolean, agentAvailable: Boolean,
+                                   embeddedTarget: Boolean, rectAgeMs: Long): Boolean =
+    !explicitSource && agentAvailable && embeddedTarget && rectAgeMs in 0L..6500L
+
 // Buffering is not a user pause: keep the pause button stable during a short stall.
 internal fun playbackControlsPaused(playWhenReady: Boolean, ended: Boolean, failed: Boolean): Boolean =
     !playWhenReady || ended || failed

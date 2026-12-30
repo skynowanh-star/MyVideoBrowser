@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private var suggestionTask: Runnable? = null
     private var videoRect: FloatArray? = null // l,t,r,b,innerW,innerH
     private var videoRectPlaying = false
+    private var videoRectIsFrame = false
     private var videoRectAt = 0L
     private var stoppedAt = 0L
     private lateinit var suggestBox: LinearLayout
@@ -135,6 +136,12 @@ class MainActivity : AppCompatActivity() {
     private var theaterStartAt = 0.0
     private var theaterAttempt = 0L
     private var theaterTimeout: Runnable? = null
+    private var frameHandoffTimeout: Runnable? = null
+    private var frameHandoffToken: String? = null
+    private val frameAgentViews = java.util.Collections.newSetFromMap(java.util.WeakHashMap<WebView, Boolean>())
+    private val frameTheaterScript: String by lazy {
+        runCatching { assets.open("kinox_frame_theater.js").bufferedReader().use { it.readText() } }.getOrDefault("")
+    }
     private lateinit var theaterLoading: PlaybackLoadingView
     private lateinit var theaterWatchingTint: View
     private var theaterWatchingSite: String? = null
@@ -615,6 +622,16 @@ class MainActivity : AppCompatActivity() {
         webViewClient = client; webChromeClient = chrome
         addJavascriptInterface(Bridge(this), "KinoXBridge")
         addJavascriptInterface(TheaterBridge(), "KinoXTheaterBridge")
+        // The existing WebView's embedded documents get an inert, scoped
+        // playback listener before navigation. Unsupported WebViews keep
+        // the established fallback; no new WebView or duplicate network load.
+        if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)
+            && frameTheaterScript.isNotBlank()) {
+            runCatching {
+                androidx.webkit.WebViewCompat.addDocumentStartJavaScript(this, frameTheaterScript, setOf("*"))
+                frameAgentViews.add(this)
+            }
+        }
         // Không setLayerType HARDWARE cho WebView: ép buffer offscreen full màn,
         // WebView tự tăng tốc phần cứng, layer thừa gây lag/nhiệt.
         // Viewport căn giữa full width: không vệt đen lệch một bên.
@@ -1217,6 +1234,7 @@ class MainActivity : AppCompatActivity() {
         videoButtonCycle.reset(); videoRect = null; videoRectAt = 0; rectRequestedAt = -1000L
         val wasPlaying = videoRectPlaying
         videoRectPlaying = false
+        videoRectIsFrame = false
         NetworkWorkState.browserStreaming = false
         if (::floatingBtn.isInitialized) floatingBtn.visibility = View.GONE
         if (wasPlaying && ::addressBar.isInitialized) refreshBlurState()
@@ -1901,11 +1919,17 @@ class MainActivity : AppCompatActivity() {
         }
         if (streamUrl == null && videoDuration <= 0) { enterTheater(startAt); return }
         val session = ++playbackSessionId
+        // If the default button belongs to a fresh embedded-player rectangle,
+        // try its existing frame first rather than cold-starting Native then
+        // reloading the same iframe. Manual source picker remains Native.
+        val preferExistingFrame = preferInPlacePlayback(
+            selected != null, frameAgentViews.contains(webView), videoRectIsFrame,
+            android.os.SystemClock.uptimeMillis() - videoRectAt)
         // Vượt chặn bật vẫn mở ExoPlayer: PlayerActivity đi xuyên proxy, fail mới fallback.
-        val useTheater = streamUrl == null ||
+        val useTheater = preferExistingFrame || streamUrl == null ||
             page.contains("youtube.com") || page.contains("facebook.com") ||
             playbackRoute.prefersTheater(activeTab()?.id, page, streamUrl, isIncognitoActive())
-        if (useTheater) enterTheater(startAt)
+        if (useTheater) enterTheater(startAt, preferExistingFrame)
         else {
             val headers = HashMap(selected?.headers?.takeIf { it.isNotEmpty() } ?: detectedVideoHeaders)
             fun putIfMissing(key: String, value: String) {
@@ -1986,7 +2010,7 @@ class MainActivity : AppCompatActivity() {
         blurEnabledState = null
         if (!handoff) refreshBlurState()
     }
-    private fun enterTheater(startAt: Double) {
+    private fun enterTheater(startAt: Double, preferEmbedded: Boolean = false) {
         if (theater) return
         theater = true; NetworkWorkState.theaterStreaming = true; theaterStartAt = startAt; theaterReady = false; val attempt = ++theaterAttempt
         theaterStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -2019,12 +2043,14 @@ class MainActivity : AppCompatActivity() {
         // theaterWebView same-origin để phá khóa cross-origin (hhpanda/yeuhh3d).
         val probe = """(function() {
           var v = window.__kinoxBestVideo || window.__kinoxLastPlayedVideo || document.querySelector('video');
-          if (v && (v.currentSrc || v.src || (v.readyState>=2&&v.videoWidth>0)) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100)) return JSON.stringify({type: 'direct'});
-          var iframes = Array.from(document.querySelectorAll('iframe'));
-          var best = iframes.filter(f => f.src && f.src.startsWith('http') && f.clientWidth>=120 && f.clientHeight>=68 && !f.src.includes('google') && !f.src.includes('facebook') && !f.src.includes('chat'))
-                            .sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
+          var direct=v && (v.currentSrc || v.src || (v.readyState>=2&&v.videoWidth>0)) && (v.readyState >= 2 || v.getBoundingClientRect().width > 100);
+          if (direct && !$preferEmbedded) return JSON.stringify({type: 'direct'});
+          function visible(f){var r=f.getBoundingClientRect();return f.src&&/^https?:/.test(f.src)&&r.width>=120&&r.height>=68&&r.bottom>0&&r.top<innerHeight&&!/(google|facebook|chat|doubleclick|advert)/i.test(f.src);}
+          var preferred=Array.from(document.querySelectorAll('iframe[src*="/embed/"],[class*="player" i] iframe,[id*="player" i] iframe')).filter(visible);
+          var iframes=preferred.length?preferred:Array.from(document.querySelectorAll('iframe')).filter(visible);
+          var best = iframes.sort((a,b) => (b.clientWidth*b.clientHeight) - (a.clientWidth*a.clientHeight))[0];
           if (best) {try{if(new URL(best.src,location.href).origin===location.origin && best.contentDocument)return JSON.stringify({type:'direct'});}catch(e){} return JSON.stringify({type: 'iframe', src: best.src});}
-          return JSON.stringify({type: 'none'});
+          return JSON.stringify({type: direct?'direct':'none'});
         })();"""
         webView.evaluateJavascript(probe) { raw ->
             if (!theater || theaterAttempt != attempt) return@evaluateJavascript
@@ -2035,14 +2061,47 @@ class MainActivity : AppCompatActivity() {
                 type = obj.get("type")?.asString ?: "none"
                 src = obj.get("src")?.asString ?: ""
             } catch (e: Exception) { }
-            if (type == "iframe" && src.startsWith("http")) startTheaterWebView(src, startAt)
-            else {
+            if (type == "iframe" && LinkRouter.isHttp(src)) {
+                if (frameAgentViews.contains(webView)) tryExistingTheaterFrame(src, startAt, attempt)
+                else startTheaterWebView(src, startAt)
+            } else {
                 // Direct/none: container trong suốt để thấy webView chính bên dưới.
                 webView.evaluateJavascript(theaterJs(startAt), null)
             }
             theaterLoading.bringToFront()
         }
     }
+    private fun tryExistingTheaterFrame(src: String, startAt: Double, attempt: Long) {
+        frameHandoffTimeout?.let { handler.removeCallbacks(it) }
+        val token = java.util.UUID.randomUUID().toString()
+        frameHandoffToken = token
+        val fallback = Runnable {
+            frameHandoffTimeout = null
+            if (!theater || theaterAttempt != attempt || theaterReady) return@Runnable
+            // No acknowledged controllable video: restore iframe geometry
+            // before the existing legacy fallback. Never reload on success.
+            webView.evaluateJavascript("if(window.__kinoxRestoreTheater)window.__kinoxRestoreTheater();", null)
+            // Invalidate all already queued states from the old frame before
+            // starting the legacy WebView; its readiness must be independent.
+            frameHandoffToken = null
+            val legacyAttempt = ++theaterAttempt
+            theaterTimeout?.let { handler.removeCallbacks(it) }
+            val timeout = Runnable { if (theater && theaterAttempt == legacyAttempt && !theaterReady) failTheater() }
+            theaterTimeout = timeout; handler.postDelayed(timeout, 18000L)
+            startTheaterWebView(src, startAt)
+        }
+        frameHandoffTimeout = fallback
+        handler.postDelayed(fallback, 1600L)
+        val safeStart = if (startAt.isFinite()) startAt.coerceAtLeast(0.0) else 0.0
+        val js = "typeof window.__kinoxEnterFrameTheater==='function'&&" +
+            "window.__kinoxEnterFrameTheater($attempt,${Gson().toJson(token)},$safeStart,${Gson().toJson(src)});"
+        webView.evaluateJavascript(js) { result ->
+            if (result != "true" && theater && theaterAttempt == attempt && frameHandoffTimeout === fallback) {
+                handler.removeCallbacks(fallback); fallback.run()
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun startTheaterWebView(iframeSrc: String, startAt: Double) {
         destroyTheaterWebView()
@@ -2314,6 +2373,8 @@ class MainActivity : AppCompatActivity() {
         toast("Không thể phát nguồn này, vui lòng đổi server khác")
     }
     private fun exitTheater() {
+        frameHandoffTimeout?.let { handler.removeCallbacks(it) }; frameHandoffTimeout = null
+        frameHandoffToken = null
         theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
         playbackRoute.cancelPending()
         theaterAttempt++; theaterReady = false
@@ -2494,6 +2555,7 @@ class MainActivity : AppCompatActivity() {
                 videoRect = floatArrayOf(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(), iw.toFloat(), ih.toFloat())
                 val changed = videoRectPlaying != playing
                 videoRectPlaying = playing
+                videoRectIsFrame = frame
                 NetworkWorkState.browserStreaming = playing
                 videoRectAt = android.os.SystemClock.uptimeMillis()
                 if (changed) refreshBlurState()
@@ -2543,15 +2605,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
     inner class TheaterBridge {
-        @JavascriptInterface fun state(attempt: Long, time: Double, duration: Double, paused: Boolean, ready: Boolean) {
+        @JavascriptInterface fun frameAttached(attempt: Long, token: String) {
             runOnUiThread {
-                if (!theater || attempt != theaterAttempt) return@runOnUiThread
+                if (!theater || theaterAttempt != attempt || frameHandoffToken != token || frameHandoffTimeout == null) return@runOnUiThread
+                frameHandoffTimeout?.let { handler.removeCallbacks(it) }; frameHandoffTimeout = null
+            }
+        }
+        @JavascriptInterface fun state(attempt: Long, time: Double, duration: Double, paused: Boolean, ready: Boolean) =
+            receiveState(attempt, null, time, duration, paused, ready)
+
+        @JavascriptInterface fun frameState(attempt: Long, token: String, time: Double, duration: Double, paused: Boolean, ready: Boolean) =
+            receiveState(attempt, token, time, duration, paused, ready)
+
+        private fun receiveState(attempt: Long, token: String?, time: Double, duration: Double, paused: Boolean, ready: Boolean) {
+            runOnUiThread {
+                if (!theater || attempt != theaterAttempt || token != frameHandoffToken ||
+                    !time.isFinite() || !duration.isFinite()) return@runOnUiThread
                 if (ready && customView == null && !theaterProfileVideoAccessible) {
                     theaterProfileVideoAccessible = true
                     if (theaterReady) applyTheaterWatchingProfile()
                 }
                 if (!theaterReady) {
                     if (!ready) return@runOnUiThread
+                    frameHandoffTimeout?.let { handler.removeCallbacks(it) }; frameHandoffTimeout = null
                     theaterReady = true; theaterTimeout?.let { handler.removeCallbacks(it) }; theaterTimeout = null
                     playbackRoute.theaterReady(activeTab()?.id, webView.url, isIncognitoActive())
                     if (BuildConfig.DEBUG) android.util.Log.d("KinoX", "Theater ready startupMs=${android.os.SystemClock.elapsedRealtime() - theaterStartedAt} separateWebView=${theaterWebView != null}")
@@ -3790,6 +3866,8 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         }
     }
     override fun onDestroy() {
+        frameHandoffTimeout?.let { handler.removeCallbacks(it) }; frameHandoffTimeout = null
+        frameHandoffToken = null
         opticalPending?.let { handler.removeCallbacks(it) }; opticalPending = null
         handler.removeCallbacksAndMessages(null)
         NetworkWorkState.browserStreaming = false

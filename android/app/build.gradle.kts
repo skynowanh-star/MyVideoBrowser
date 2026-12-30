@@ -38,8 +38,8 @@ android {
         applicationId = "com.phuc.kinox"
         minSdk = 26
         targetSdk = 34
-        versionCode = 446
-        versionName = "1.3.19"
+        versionCode = 447
+        versionName = "1.3.20"
 
         externalNativeBuild {
             cmake {

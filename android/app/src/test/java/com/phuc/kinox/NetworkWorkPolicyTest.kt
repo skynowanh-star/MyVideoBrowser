@@ -32,6 +32,14 @@ class NetworkWorkPolicyTest {
         assertEquals(offline, offline.copy())
     }
 
+    @Test fun freshEmbeddedTargetUsesExistingFrameButDirectAndManualRemainNative() {
+        assertTrue(preferInPlacePlayback(false, true, true, 500))
+        assertFalse(preferInPlacePlayback(true, true, true, 500))
+        assertFalse(preferInPlacePlayback(false, false, true, 500))
+        assertFalse(preferInPlacePlayback(false, true, false, 500))
+        assertFalse(preferInPlacePlayback(false, true, true, 6501))
+    }
+
     @Test fun bufferingDoesNotFlipPlayPauseIcon() {
         assertFalse(playbackControlsPaused(true, false, false))
         assertTrue(playbackControlsPaused(false, false, false))

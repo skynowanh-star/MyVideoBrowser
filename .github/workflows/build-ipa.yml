@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - ios/qa13-player-pill-rearm
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -12,10 +13,14 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/ios/qa13-player-pill-rearm' || contains(github.event.head_commit.message, '[ios-qa13-build]') }}
     runs-on: macos-26-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Test player pill rearm
+        run: node Tools/test_player_pill_rearm.js
 
       - name: Install XcodeGen
         run: brew install xcodegen

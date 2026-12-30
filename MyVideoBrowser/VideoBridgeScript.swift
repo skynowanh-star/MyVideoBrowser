@@ -1045,6 +1045,11 @@ enum VideoBridgeScript {
       // QA8: nút kính hiện đầy đủ, sau 3s thu nhỏ/mờ, thêm 3s tự ẩn
       // khi video đang phát; chạm vào khung video hoặc pause thì hiện lại.
       let pillState = 'visible', dimTimer = null, hideTimer = null;
+      const iframePlaying = new WeakMap();
+      function targetPlaying(t) {
+        return !!t && (t.tagName === 'VIDEO'
+          ? !t.paused && !t.ended : iframePlaying.get(t) === true);
+      }
       function clearPillTimers() {
         if (dimTimer) { clearTimeout(dimTimer); dimTimer = null; }
         if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
@@ -1071,15 +1076,14 @@ enum VideoBridgeScript {
       function armPillAutoHide() {
         clearPillTimers();
         const t = currentTarget;
-        const playing = t && t.tagName === 'VIDEO' && !t.paused && !t.ended;
-        if (!playing) return; // pause/iframe: giữ nút để bấm
+        if (!targetPlaying(t)) return; // paused or unconfirmed iframe: keep available
         dimTimer = setTimeout(() => {
           dimTimer = null;
-          if (currentTarget !== t || t.paused || t.ended) return;
+          if (currentTarget !== t || !targetPlaying(t)) return;
           pillState = 'mini'; applyPillState();
           hideTimer = setTimeout(() => {
             hideTimer = null;
-            if (currentTarget !== t || t.paused || t.ended) return;
+            if (currentTarget !== t || !targetPlaying(t)) return;
             pillState = 'hidden'; applyPillState();
           }, 3000);
         }, 3000);
@@ -1345,22 +1349,57 @@ enum VideoBridgeScript {
         wakePill(); scheduleSoon();
       }, true);
       document.addEventListener('pause', () => { wakePill(); }, true);
-      document.addEventListener('touchstart', (e) => {
-        try {
-          const t = e.touches && e.touches[0];
-          if (!t) return;
-          if (currentTarget && currentTarget.isConnected) {
-            const r = currentTarget.getBoundingClientRect();
-            if (t.clientX >= r.left && t.clientX <= r.right &&
-                t.clientY >= r.top && t.clientY <= r.bottom) {
-              wakePill(); return;
-            }
-          }
-          // FB: chưa bám được target (blob/MSE) thì chạm màn hình
-          // quét lại một lần rồi hiện nút, không polling nặng.
-          if (IS_FB) { wakePill(); scheduleSoon(); }
-        } catch(err) {}
-      }, { passive: true, capture: true });
+      // A hidden pill has pointer-events:none; wake from the video itself.
+      // Re-select a valid hit if SPA/overlay replacement made our old target stale.
+      let lastWakeGesture = 0;
+      function wakeTarget(target) {
+        if (!target || !target.isConnected || !isValid(target)) return false;
+        ensureHost();
+        currentTarget = target;
+        wakePill();
+        const r = target.getBoundingClientRect();
+        placePill(r, r.height > r.width * 1.2);
+        return true;
+      }
+      function pointInside(target, x, y) {
+        if (!target || !target.isConnected) return false;
+        const r = target.getBoundingClientRect();
+        return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+      }
+      function wakeOnGesture(e) {
+        if (e.isTrusted === false) return;
+        const point = e.touches ? e.touches[0] : e;
+        if (!point || !Number.isFinite(point.clientX) || !Number.isFinite(point.clientY)) return;
+        const now = Date.now();
+        if (now - lastWakeGesture < 250) return;
+        lastWakeGesture = now;
+        const x = point.clientX, y = point.clientY;
+        if (pointInside(currentTarget, x, y) && wakeTarget(currentTarget)) return;
+        // A real tap is a bounded reason to re-scan, not continuous DOM polling.
+        let hits = collectTargets(false).filter(t => pointInside(t, x, y) && isValid(t));
+        if (!hits.length && IS_YT)
+          hits = collectTargets(true).filter(t => pointInside(t, x, y) && isValid(t));
+        hits.sort((a, b) => score(b) - score(a));
+        if (!wakeTarget(hits[0]) && IS_FB) scheduleSoon();
+      }
+      ['pointerdown', 'touchstart', 'click'].forEach(name =>
+        document.addEventListener(name, wakeOnGesture, { passive: true, capture: true }));
+      // All-frame script relays real video gestures, including nested cross-origin
+      // player frames. Only accept a currently attached, visible child frame.
+      // This message only wakes the UI; it cannot open a player, PiP or navigate.
+      window.addEventListener('message', e => {
+        const data = e.data;
+        if (!data || data.type !== 'KINOX_PILL_WAKE' ||
+            !['touch','play','pause'].includes(data.reason) ||
+            typeof data.playing !== 'boolean') return;
+        const frame = Array.from(document.querySelectorAll('iframe')).find(
+          f => f.isConnected && f.contentWindow === e.source && isValid(f));
+        if (!frame) return;
+        iframePlaying.set(frame, data.playing);
+        // A genuine touch can change targets, while background frame events cannot.
+        if (data.reason === 'touch' || frame === currentTarget || !currentTarget)
+          wakeTarget(frame);
+      });
       document.addEventListener('loadedmetadata', scheduleSoon, true);
       let mutTimer = null;
       new MutationObserver(() => {
@@ -1452,8 +1491,58 @@ enum VideoBridgeScript {
           }
         }
       }
+      // Safari does not bubble touch events across iframe document boundaries.
+      // Relay only video hit/state signals upward; never relay player commands.
+      function videoHit(v, x, y) {
+        try {
+          if (!v || v.tagName !== 'VIDEO' || !isVisible(v)) return false;
+          const r = v.getBoundingClientRect();
+          if (r.width < 120 || r.height < 68 ||
+              (typeof window.__kinoxIsAdBannerVideo === 'function' &&
+               window.__kinoxIsAdBannerVideo(v))) return false;
+          return x === undefined || (x >= r.left && x <= r.right &&
+                 y >= r.top && y <= r.bottom);
+        } catch(err) { return false; }
+      }
+      function relayPill(reason, playing) {
+        if (window === window.top) return;
+        try { window.parent.postMessage({type:'KINOX_PILL_WAKE',reason,playing}, '*'); }
+        catch(err) {}
+      }
+      let lastFrameGesture = 0;
+      function onFrameGesture(e) {
+        if (window === window.top || e.isTrusted === false) return;
+        const point = e.touches ? e.touches[0] : e;
+        if (!point || !Number.isFinite(point.clientX) || !Number.isFinite(point.clientY)) return;
+        const now = Date.now();
+        if (now - lastFrameGesture < 250) return;
+        let v = e.target && e.target.closest ? e.target.closest('video') : null;
+        if (!videoHit(v, point.clientX, point.clientY)) {
+          v = Array.from(document.querySelectorAll('video')).find(
+            video => videoHit(video, point.clientX, point.clientY));
+        }
+        if (!v) return;
+        lastFrameGesture = now;
+        relayPill('touch', !v.paused && !v.ended);
+      }
+      ['pointerdown','touchstart','click'].forEach(name =>
+        document.addEventListener(name, onFrameGesture, {passive:true,capture:true}));
+      ['play','pause','ended'].forEach(name => document.addEventListener(name, e => {
+        if (window !== window.top && videoHit(e.target))
+          relayPill(name === 'play' ? 'play' : 'pause', !e.target.paused && !e.target.ended);
+      }, true));
       window.addEventListener('message', e => {
         if (!e.data) return;
+        if (e.data.type === 'KINOX_PILL_WAKE') {
+          // Verify the immediate child WindowProxy; only nested frames relay.
+          if (window !== window.top && ['touch','play','pause'].includes(e.data.reason) &&
+              typeof e.data.playing === 'boolean' &&
+              Array.from(document.querySelectorAll('iframe')).some(
+                f => f.isConnected && f.contentWindow === e.source && isVisible(f))) {
+            relayPill(e.data.reason, e.data.playing);
+          }
+          return;
+        }
         if (e.data.type === 'KINOX_PAUSE_ALL') {
           document.querySelectorAll('video').forEach(v => {
             try { v.pause(); } catch(err) {}

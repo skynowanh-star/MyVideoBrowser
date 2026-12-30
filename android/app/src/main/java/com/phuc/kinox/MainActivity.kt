@@ -896,14 +896,26 @@ class MainActivity : AppCompatActivity() {
         val dark = Theme.dark(this)
         val titleColor = Theme.text(this)
         val subtitleColor = if (dark) 0xB8FFFFFF.toInt() else 0xFF475569.toInt()
+        lateinit var popup: PopupWindow
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            addView(label("Tiện ích", 17f, titleColor, true).apply {
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-            })
+            val header = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), 0, dp(2), 0)
+                addView(label("Tiện ích", 17f, titleColor, true),
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                addView(ImageButton(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_player_close); setColorFilter(titleColor)
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setPadding(dp(11), dp(11), dp(11), dp(11))
+                    contentDescription = "Đóng tiện ích"
+                    background = glassTouch(this@MainActivity, 22, dark)
+                    setOnClickListener { popup.dismiss() }
+                }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            }
+            addView(header, LinearLayout.LayoutParams(-1, dp(44)))
         }
-        lateinit var popup: PopupWindow
         fun row(icon: Int, title: String, subtitle: String? = null, tick: Boolean = false, click: () -> Unit) {
             val r = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -943,38 +955,35 @@ class MainActivity : AppCompatActivity() {
         row(R.drawable.ic_menu_download, "Phim đã tải") {
             startActivity(Intent(this, DownloadsActivity::class.java)) }
         row(R.drawable.ic_menu_history, "Lịch sử xem") { showHistory() }
-        // Chặn QC 3 nấc + OFF, nhớ theo host; luôn hiện kể cả ở Home.
+        // Context actions only appear on a loaded web page, not on Home.
         val pageForQc = webView.url ?: currentPageUrl
         val hasPage = pageForQc.startsWith("http") && home.visibility != View.VISIBLE
-        val qcLevel = if (hasPage) AdBlockManager.levelFor(pageForQc) else
-            KinoXVipGate.effectiveAdBlockLevel(Prefs.adBlockLevel, licenseManager.hasFullAdBlock())
-        row(R.drawable.ic_menu_shield, "Chặn quảng cáo — Trang này",
-            if (hasPage) "Nấc: ${qcLevel.label} (chạm để đổi)" else "Mở trang web để chọn nấc cho trang đó",
-            qcLevel != AdBlockLevel.OFF) {
-            if (!hasPage) { toast("Mở trang web rồi chọn nấc chặn QC cho trang đó"); return@row }
-            showAdBlockLevelDialog(pageForQc)
-        }
-        // Hồ sơ Vượt chặn theo host: lưu mode hiện tại, quay lại host tự áp (VIP bit12).
-        val profile = if (hasPage) ProxyProfiles.profileFor(pageForQc) else null
-        row(R.drawable.ic_menu_shield, "Hồ sơ Vượt chặn — Trang này",
-            when {
-                !hasPage -> "Mở trang web để lưu hồ sơ cho trang đó"
-                !licenseManager.hasBypassProxyRelay() -> "VIP — lưu hồ sơ vượt chặn theo trang"
-                profile != null -> "Đã lưu: ${profile.name} (chạm để đổi/xóa)"
-                else -> "Chưa lưu — chạm để lưu mode ${BypassManager.effectiveMode().name} cho host này"
-            }, profile != null && licenseManager.hasBypassProxyRelay()) {
-            if (!hasPage) { toast("Mở trang web rồi lưu hồ sơ Vượt chặn cho trang đó"); return@row }
-            if (!licenseManager.hasBypassProxyRelay()) {
-                openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
-                return@row
+        if (hasPage) {
+            val qcLevel = AdBlockManager.levelFor(pageForQc)
+            row(R.drawable.ic_menu_shield, "Chặn QC trang này",
+                qcLevel.label, qcLevel != AdBlockLevel.OFF) {
+                showAdBlockLevelDialog(pageForQc)
             }
-            showProxyProfileDialog(pageForQc)
+            // The same per-site VIP policy remains in force.
+            val profile = ProxyProfiles.profileFor(pageForQc)
+            row(R.drawable.ic_menu_shield, "Hồ sơ vượt chặn trang này",
+                when {
+                    !licenseManager.hasBypassProxyRelay() -> "VIP — lưu hồ sơ theo trang"
+                    profile != null -> "Đã lưu: ${profile.name}"
+                    else -> "Chưa lưu"
+                }, profile != null && licenseManager.hasBypassProxyRelay()) {
+                if (!licenseManager.hasBypassProxyRelay()) {
+                    openVipSheet(KinoXFeature.BYPASS_PROXY_RELAY)
+                    return@row
+                }
+                showProxyProfileDialog(pageForQc)
+            }
         }
         val visible = android.graphics.Rect()
         root.getWindowVisibleDisplayFrame(visible)
         val anchorPosition = IntArray(2)
         btnMoreMenu.getLocationOnScreen(anchorPosition)
-        val menuWidth = minOf(dp(320), (visible.width() - dp(24)).coerceAtLeast(dp(160)))
+        val menuWidth = minOf(dp(300), (visible.width() - dp(24)).coerceAtLeast(dp(160)))
         val menuMaxHeight = (anchorPosition[1] - visible.top - dp(12)).coerceAtLeast(dp(48))
         col.measure(View.MeasureSpec.makeMeasureSpec(menuWidth, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
@@ -3465,7 +3474,7 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
             setPadding(dp(18), dp(18), dp(18), dp(28)); setBackgroundColor(Theme.bg(this@MainActivity)) }
         // Tiêu đề Cài đặt + số hiệu phiên bản chữ nhỏ ở góc phải (chỉ UI)
         val settingsHeader = FrameLayout(this)
-        settingsHeader.addView(label("Cài đặt", 21f, Theme.text(this), true).apply { gravity = Gravity.CENTER },
+        settingsHeader.addView(label("Cài đặt", 19f, Theme.text(this), true).apply { gravity = Gravity.CENTER },
             FrameLayout.LayoutParams(-1, dp(48)))
         settingsHeader.addView(ImageButton(this).apply {
             setImageResource(R.drawable.ic_player_close); setColorFilter(Theme.text(this@MainActivity))
@@ -3620,6 +3629,19 @@ try{KinoXBridge.pageScrolled(Math.round(dy),Math.round(y));}catch(e){}},{passive
         scroll.addView(col); dialog.setContentView(scroll)
         dialog.setOnShowListener {
             dialog.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+            // A Material sheet owns a separate Window. Match its system bars
+            // to the selected app theme, including Android three-button nav.
+            dialog.window?.let { sheetWindow ->
+                sheetWindow.decorView.post {
+                    val dark = Theme.dark(this@MainActivity)
+                    sheetWindow.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                    sheetWindow.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
+                    if (Build.VERSION.SDK_INT >= 29) sheetWindow.isNavigationBarContrastEnforced = false
+                    sheetWindow.navigationBarColor = Theme.bg(this@MainActivity)
+                    WindowCompat.getInsetsController(sheetWindow, sheetWindow.decorView)
+                        .isAppearanceLightNavigationBars = !dark
+                }
+            }
         }
         dialog.show()
     }

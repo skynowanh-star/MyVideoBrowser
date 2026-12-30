@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 OUT = pathlib.Path("verify-out")
 OUT.mkdir(exist_ok=True)
-PREFIX = "kinox-v1.3.16"
+PREFIX = "kinox-v1.3.17"
 PORT = 8765
 
 
@@ -85,6 +85,12 @@ def close_settings():
 
 class FixtureHandler(http.server.SimpleHTTPRequestHandler):
     """Range-aware local-only fixture for Media3/WebView."""
+    visited = set()
+
+    def do_GET(self):
+        self.visited.add(self.path.split("?", 1)[0])
+        super().do_GET()
+
     def log_message(self, *_):
         pass
 
@@ -129,12 +135,38 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def make_fixture(path):
+    # Long static pages: actual browser content, fixed bottom web control,
+    # deliberately bright, dark and vibrant backgrounds. No external site.
+    palettes = {
+        "bright": ("#ffffff", "#18202a", "#eaf2ff", "#d1e3ff", "#1455ac"),
+        "dark": ("#121418", "#f3f5f8", "#222c3b", "#3b506b", "#23465b"),
+        "colour": ("#151d2b", "#ffffff", "#5b3b84", "#bf4260", "#124f68"),
+    }
+    for name, (bg, fg, card, header, footer) in palettes.items():
+        rows = "".join(
+            f'<article class="card"><h2>Khối nội dung {i}</h2>'
+            '<p>Kiểm tra khoảng cách, chữ và vùng bấm khi lướt web.</p>'
+            '<div class="sample"></div></article>' for i in range(1, 9))
+        page = f"""<!doctype html><html><head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KinoX QA15 - {name} web</title><style>
+body{{margin:0;background:{bg};color:{fg};font:16px sans-serif}}
+header{{padding:18px;background:{header};font-size:20px;font-weight:700}}
+main{{padding:12px 12px 64px}}
+.card{{border-radius:16px;margin:12px 0;padding:14px;background:{card}}}
+h2{{font-size:17px;margin:0 0 8px}}p{{line-height:1.4}}
+.sample{{height:108px;border-radius:12px;background:linear-gradient(115deg,#2f68bd,#f18555,#7d52a8,#1caba3)}}
+footer{{position:fixed;bottom:0;left:0;right:0;padding:13px;background:{footer};color:white;text-align:center}}
+</style></head><body><header>KinoX • {name.upper()} UI TEST</header>
+<main>{rows}</main><footer>Nút web cố định ở đáy • kiểm tra không bị che</footer></body></html>"""
+        (path / f"{name}.html").write_text(page, encoding="utf-8")
+
     # Original motion/color only: no external media, no audio.
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                     "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24",
                     "-t", "40", "-an", "-c:v", "libx264", "-preset", "ultrafast",
                     "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                    str(path / "kinox-fixture.mp4")], check=True, timeout=45)
+                    str(path / "kinox-fixture.mp4")], check=True, timeout=60)
     (path / "index.html").write_text("""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KinoX QA15 - UI fixture</title><style>
 :root{color-scheme:dark}body{margin:0;background:#15171c;color:#f6f7fa;font:16px sans-serif}
@@ -148,6 +180,34 @@ footer{position:fixed;bottom:0;left:0;right:0;padding:12px;background:#224b59;co
 <footer>Vùng điều khiển web dưới cùng</footer></body></html>""", encoding="utf-8")
 
 
+def go_page(path, already_focused=False):
+    if not already_focused:
+        tree, _ = dump()
+        addr = None
+        if tree is not None:
+            for n in tree.iter("node"):
+                if n.get("class") == "android.widget.EditText" and "127.0.0.1" in n.get("text", ""):
+                    addr = node(tree, n.get("text"))
+                    if addr:
+                        break
+        if addr:
+            tap(*addr)
+        else:
+            w, h = dimensions()
+            tap(w // 3, int(h * .073))
+        time.sleep(.5)
+    FixtureHandler.visited.discard(path)
+    adb("shell", "input", "text", f"http://127.0.0.1:{PORT}{path}")
+    adb("shell", "input", "keyevent", "66")
+    for _ in range(12):
+        if path in FixtureHandler.visited:
+            time.sleep(1.4)
+            return
+        time.sleep(.5)
+    capture("navigation-error")
+    raise AssertionError(f"fixture page did not load: {path}")
+
+
 def main():
     w, h = dimensions()
     if not tap_ui("Menu tiện ích"):
@@ -157,7 +217,13 @@ def main():
     assert tap_ui("Cài đặt"), "settings row missing"
     time.sleep(1.5)
     capture("settings", "Đóng cài đặt")
+    assert tap_ui("Sáng"), "light theme segment missing"
+    time.sleep(1.4)
+    capture("settings-light", "Đóng cài đặt")
+    assert tap_ui("Tối"), "dark theme segment missing"
+    time.sleep(1.4)
     close_settings()
+    # Return to the normal start page using its own navigation button.
     assert tap_ui("Trang chủ"), "home navigation missing"
     time.sleep(.5)
     assert tap_ui("Tìm kiếm hoặc nhập URL"), "home search missing"
@@ -170,10 +236,28 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
-            adb("shell", "input", "text", f"http://127.0.0.1:{PORT}/index.html")
-            adb("shell", "input", "keyevent", "66")
-            time.sleep(5)
-            capture("browser")
+            go_page("/bright.html", already_focused=True)
+            capture("browser-light")
+            go_page("/dark.html")
+            capture("browser-dark")
+            go_page("/colour.html")
+            capture("browser-colour")
+            w, h = dimensions()
+            adb("shell", "input", "swipe", str(w//2), str(int(h*.76)), str(w//2), str(int(h*.30)), "540")
+            time.sleep(.7)
+            capture("browser-scroll-down")
+            adb("shell", "input", "swipe", str(w//2), str(int(h*.35)), str(w//2), str(int(h*.68)), "500")
+            time.sleep(.7)
+            capture("browser-scroll-up")
+            assert tap_ui("Menu tiện ích"), "browser menu missing after scrolling up"
+            time.sleep(.5)
+            capture("browser-colour-menu", "Tiện ích")
+            if not tap_ui("Đóng tiện ích"):
+                adb("shell", "input", "keyevent", "4")
+            time.sleep(.5)
+            go_page("/index.html")
+            time.sleep(2)
+            capture("browser-video")
             # The player button has a deliberate 3+3 second cycle. Tap the
             # existing video to rearm it, then select it via accessibility.
             entered = False
@@ -185,10 +269,8 @@ def main():
                     entered = True
                     break
             if not entered:
-                print("SCREENSHOT player=NOT_CAPTURED (video button unavailable)", flush=True)
-                return
-            # Wait a bounded time for actual rendered controls, not a loading
-            # screen. Re-show controls with a normal center tap when hidden.
+                capture("video-button-missing")
+                raise AssertionError("video button unavailable on local fixture")
             for _ in range(5):
                 time.sleep(1.5)
                 w, h = dimensions()
@@ -201,11 +283,15 @@ def main():
                     tree, raw = dump()
                 if node(tree, "Phát/Tạm dừng"):
                     capture("player", "Phát/Tạm dừng", (tree, raw))
-                    if tap_ui("Menu", attempts=1):
-                        time.sleep(.4)
-                        capture("player-menu", "Cài đặt trình phát")
+                    menu_point = node(tree, "Menu")
+                    if not menu_point:
+                        raise AssertionError("player menu missing")
+                    tap(*menu_point)
+                    time.sleep(.4)
+                    capture("player-menu", "Cài đặt trình phát")
                     return
-            print("SCREENSHOT player=NOT_CAPTURED (no playback controls)", flush=True)
+            capture("player-no-controls")
+            raise AssertionError("no playback controls in bounded fixture attempt")
         finally:
             adb("reverse", "--remove", f"tcp:{PORT}", check=False)
             server.shutdown(); server.server_close()

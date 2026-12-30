@@ -83,8 +83,8 @@ private class LiquidGlassSurface(
         val w = shape.width().coerceAtLeast(1f); val h = shape.height().coerceAtLeast(1f)
         val lens = style == GlassStyle.LENS
         val fillColors = when {
-            style == GlassStyle.REGULAR && dark -> intArrayOf(0xEC242424.toInt(), 0xE6151518.toInt(), 0xF21B1B20.toInt())
-            style == GlassStyle.REGULAR -> intArrayOf(0xF8FFFFFF.toInt(), 0xF1F3F3F5.toInt(), 0xF6E4E5E8.toInt())
+            style == GlassStyle.REGULAR && dark -> intArrayOf(0xFA24262B.toInt(), 0xF8202126.toInt(), 0xFA222328.toInt())
+            style == GlassStyle.REGULAR -> intArrayOf(0xFDFFFFFF.toInt(), 0xFAF3F4F6.toInt(), 0xFCECEEF1.toInt())
             lens && dark -> intArrayOf(0xA524252A.toInt(), 0x7B202126, 0x98202025.toInt())
             dark -> intArrayOf(0xA72D2E33.toInt(), 0x8B212226.toInt(), 0xA12B2C30.toInt())
             else -> intArrayOf(0xBBFFFFFF.toInt(), 0xA6F6F6F9.toInt(), 0xAFE4E4E9.toInt())
@@ -95,8 +95,8 @@ private class LiquidGlassSurface(
         // Neutral glass with opposing soft specular lobes and inner edge depth.
         // Gradients are created only when the drawable changes size, never per frame.
         gleam = RadialGradient(x + w * .20f, y - h * .06f, maxOf(h * .78f, w * .22f),
-            intArrayOf(if (lens) 0x5FFFFFFF else 0x36FFFFFF,
-                if (lens) 0x1BFFFFFF else 0x12FFFFFF, Color.TRANSPARENT),
+            intArrayOf(if (lens) 0x5FFFFFFF else if (style == GlassStyle.REGULAR) 0x18FFFFFF else 0x36FFFFFF,
+                if (lens) 0x1BFFFFFF else if (style == GlassStyle.REGULAR) 0x08FFFFFF else 0x12FFFFFF, Color.TRANSPARENT),
             floatArrayOf(0f, .32f, 1f), Shader.TileMode.CLAMP)
         lowerLight = RadialGradient(x + w * .78f, y + h * 1.06f, maxOf(h * .62f, w * .18f),
             intArrayOf(if (lens) 0x36FFFFFF else 0x24FFFFFF,
